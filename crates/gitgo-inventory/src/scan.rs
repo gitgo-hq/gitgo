@@ -779,7 +779,7 @@ fn detect_utf16_le(bytes: &[u8]) -> Option<bool> {
     let pairs = sample_len / 2;
     let mut le_ascii = 0usize;
     let mut be_ascii = 0usize;
-    for pair in bytes[..sample_len].chunks_exact(2) {
+    for &pair in bytes[..sample_len].as_chunks::<2>().0 {
         if pair[0] == 0 && pair[1] == 0 {
             return None;
         }
@@ -805,15 +805,15 @@ fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
         } else {
             bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes)
         };
-        let chunks = body.chunks_exact(2);
-        if !chunks.remainder().is_empty() {
+        let (chunks, remainder) = body.as_chunks::<2>();
+        if !remainder.is_empty() {
             return None;
         }
-        let units = chunks.map(|p| {
+        let units = chunks.iter().map(|&p| {
             if is_le {
-                u16::from_le_bytes([p[0], p[1]])
+                u16::from_le_bytes(p)
             } else {
-                u16::from_be_bytes([p[0], p[1]])
+                u16::from_be_bytes(p)
             }
         });
         let mut out = String::with_capacity(body.len() / 2);

@@ -106,8 +106,10 @@ impl BomlessCandidate {
 /// CJK punctuation, kana, Hangul or fullwidth forms present.
 fn bomless_candidate(sample: &[u8], read: fn([u8; 2]) -> u16) -> Option<BomlessCandidate> {
     let mut units: Vec<u16> = sample
-        .chunks_exact(2)
-        .map(|pair| read([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| read(pair))
         .collect();
     // A sample cut inside a surrogate pair ends with a lone high surrogate.
     if matches!(units.last(), Some(0xD800..=0xDBFF)) {
@@ -235,18 +237,18 @@ fn decode_utf16(bytes: &[u8], encoding: TextEncoding) -> DecodedText {
         TextEncoding::Utf8 | TextEncoding::Utf8Bom => bytes,
     };
 
-    let chunks = body.chunks_exact(2);
-    let has_trailing_byte = !chunks.remainder().is_empty();
+    let (chunks, remainder) = body.as_chunks::<2>();
+    let has_trailing_byte = !remainder.is_empty();
     let is_le = encoding == TextEncoding::Utf16Le;
 
     let mut text = String::with_capacity(body.len() / 2);
     let mut lossy = false;
 
-    let units = chunks.map(|pair| {
+    let units = chunks.iter().map(|&pair| {
         if is_le {
-            u16::from_le_bytes([pair[0], pair[1]])
+            u16::from_le_bytes(pair)
         } else {
-            u16::from_be_bytes([pair[0], pair[1]])
+            u16::from_be_bytes(pair)
         }
     });
 
