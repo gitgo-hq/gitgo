@@ -5559,16 +5559,28 @@ fn render_text(report: &CheckReport) -> String {
             .count();
         let _ = writeln!(
             out,
-            "  security: {} files scanned, {} blocking, {} warning",
-            report.files_scanned, sec_blocking, sec_warnings
+            "  security: {} {} scanned, {} blocking, {} warning",
+            report.files_scanned,
+            if report.files_scanned == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            sec_blocking,
+            sec_warnings
         );
     }
     if let Some(ref deps) = report.dependencies {
         if let Some(ref delta) = deps.delta {
             let _ = writeln!(
                 out,
-                "  deps: {} changed lockfile(s), +{} introduced, -{} fixed, {} preexisting{}",
+                "  deps: {} changed {}, +{} introduced, -{} fixed, {} preexisting{}",
                 delta.changed_lockfiles,
+                if delta.changed_lockfiles == 1 {
+                    "lockfile"
+                } else {
+                    "lockfiles"
+                },
                 delta.introduced,
                 delta.fixed,
                 delta.preexisting,
@@ -5577,10 +5589,25 @@ fn render_text(report: &CheckReport) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "  deps: {} manifests/lockfiles, {} packages, {} advisories{}",
+                "  deps: {} {}, {} {}, {} {}{}",
                 deps.manifests,
+                if deps.manifests == 1 {
+                    "manifest/lockfile"
+                } else {
+                    "manifests/lockfiles"
+                },
                 deps.packages,
+                if deps.packages == 1 {
+                    "package"
+                } else {
+                    "packages"
+                },
                 deps.advisories.len(),
+                if deps.advisories.len() == 1 {
+                    "advisory"
+                } else {
+                    "advisories"
+                },
                 if report.offline { " (offline)" } else { "" }
             );
         }
@@ -6799,8 +6826,22 @@ mod tests {
             "api findings should be counted under apis: {rendered}"
         );
         assert!(
-            rendered.contains("+1 introduced, -2 fixed, 3 preexisting"),
+            rendered.contains("deps: 1 changed lockfile, +1 introduced, -2 fixed, 3 preexisting"),
             "deps delta summary missing: {rendered}"
+        );
+        let mut singular_report = report;
+        singular_report.files_scanned = 1;
+        if let Some(ref mut d) = singular_report.dependencies {
+            d.delta = None;
+        }
+        let singular_rendered = render_text(&singular_report);
+        assert!(
+            singular_rendered.contains("security: 1 file scanned, 0 blocking, 0 warning"),
+            "singular file wording missing: {singular_rendered}"
+        );
+        assert!(
+            singular_rendered.contains("deps: 1 manifest/lockfile, 1 package, 1 advisory"),
+            "singular deps wording missing: {singular_rendered}"
         );
         assert!(
             rendered.contains(

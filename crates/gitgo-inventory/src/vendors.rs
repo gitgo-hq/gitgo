@@ -9,6 +9,20 @@ use serde::{Deserialize, Serialize};
 use crate::ecosystem::{Ecosystem, Package};
 use crate::manifest::ManifestSummary;
 
+/// One concrete source file & line where a repository references an external
+/// API host or imports a vendor SDK.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VendorCallSite {
+    /// Repository-relative file path.
+    pub path: String,
+    /// 1-indexed line number in `path`.
+    pub line: usize,
+    /// Matched host or SDK package/import token (e.g. `api.stripe.com`, `stripe`).
+    pub symbol: String,
+    /// `"api_host"` or `"sdk_import"`.
+    pub kind: String,
+}
+
 /// One detected external API vendor in a repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedVendor {
@@ -20,6 +34,9 @@ pub struct DetectedVendor {
     pub confidence: String,
     /// Distinct evidence entries (package names, lockfiles, or API host URLs).
     pub evidence: Vec<String>,
+    /// Bounded source-file call sites / SDK imports with exact line numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sites: Vec<VendorCallSite>,
 }
 
 struct VendorRule {
@@ -227,12 +244,21 @@ const RULES: &[VendorRule] = &[
     },
 ];
 
+const MAX_SITES_PER_VENDOR: usize = 24;
+
+type VendorHit = (
+    &'static str,
+    bool,
+    BTreeSet<String>,
+    BTreeSet<VendorCallSite>,
+);
+
 /// Streaming accumulator for external API vendor detection so large
 /// repositories can scan every source file without retaining source text in RAM.
 #[derive(Default)]
 pub(crate) struct VendorScanner {
-    /// `slug -> (display_name, has_package_or_manifest_match, evidence)`
-    hits: BTreeMap<&'static str, (&'static str, bool, BTreeSet<String>)>,
+    /// `slug -> (display_name, has_package_or_manifest_match, evidence, sites)`
+    hits: BTreeMap<&'static str, VendorHit>,
 }
 
 impl VendorScanner {
@@ -244,7 +270,7 @@ impl VendorScanner {
         let entry = self
             .hits
             .entry(rule.slug)
-            .or_insert_with(|| (rule.name, false, BTreeSet::new()));
+            .or_insert_with(|| (rule.name, false, BTreeSet::new(), BTreeSet::new()));
         if from_pkg {
             entry.1 = true;
         }
@@ -253,13 +279,68 @@ impl VendorScanner {
         }
     }
 
-    /// Scan a single source file for vendor API host cues.
+    fn record_site(
+        &mut self,
+        rule: &VendorRule,
+        path: &str,
+        line: usize,
+        symbol: &str,
+        kind: &str,
+    ) {
+        let entry = self
+            .hits
+            .entry(rule.slug)
+            .or_insert_with(|| (rule.name, false, BTreeSet::new(), BTreeSet::new()));
+        if entry.3.len() < MAX_SITES_PER_VENDOR {
+            entry.3.insert(VendorCallSite {
+                path: path.to_owned(),
+                line,
+                symbol: symbol.to_owned(),
+                kind: kind.to_owned(),
+            });
+        }
+    }
+
+    /// Scan a single source file for vendor API host cues and SDK imports,
+    /// capturing exact 1-indexed line numbers without retaining file contents.
     pub(crate) fn scan_source(&mut self, path: &str, content: &str) {
         let lower = content.to_ascii_lowercase();
+        let mut matched_hosts: Vec<(&VendorRule, &str)> = Vec::new();
         for rule in RULES {
             for host in rule.url_hosts {
                 if lower.contains(host) {
                     self.record(rule, false, format!("{host} ({path})"));
+                    matched_hosts.push((rule, host));
+                }
+            }
+        }
+        // Only scan line-by-line when we hit a host or an import/require/use line
+        // mentioning a known vendor package, keeping the non-matching fast path O(n).
+        let has_import_kw = lower.contains("import")
+            || lower.contains("require(")
+            || lower.contains("use ")
+            || lower.contains("from ");
+        if matched_hosts.is_empty() && !has_import_kw {
+            return;
+        }
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            let line_lower = trimmed.to_ascii_lowercase();
+            for &(rule, host) in &matched_hosts {
+                if line_lower.contains(host) {
+                    self.record_site(rule, path, line_no, host, "api_host");
+                }
+            }
+            if has_import_kw && is_import_line(&line_lower) {
+                for rule in RULES {
+                    if let Some(pkg) = matched_import_package(rule, &line_lower) {
+                        self.record(rule, false, format!("{pkg} ({path})"));
+                        self.record_site(rule, path, line_no, pkg, "sdk_import");
+                    }
                 }
             }
         }
@@ -296,14 +377,56 @@ impl VendorScanner {
 
         self.hits
             .into_iter()
-            .map(|(slug, (name, has_pkg, ev))| DetectedVendor {
+            .map(|(slug, (name, has_pkg, ev, sites))| DetectedVendor {
                 vendor: slug.to_owned(),
                 name: name.to_owned(),
                 confidence: if has_pkg { "high" } else { "medium" }.to_owned(),
                 evidence: ev.into_iter().collect(),
+                sites: sites.into_iter().collect(),
             })
             .collect()
     }
+}
+
+fn is_import_line(line_lower: &str) -> bool {
+    line_lower.starts_with("import ")
+        || line_lower.starts_with("import{")
+        || line_lower.starts_with("from ")
+        || line_lower.starts_with("use ")
+        || line_lower.starts_with("require ")
+        || line_lower.contains("require(")
+        || line_lower.contains(" from '")
+        || line_lower.contains(" from \"")
+}
+
+fn matched_import_package<'a>(rule: &'a VendorRule, line_lower: &str) -> Option<&'a str> {
+    for &(_, pkg) in rule.packages {
+        let pkg_lower = pkg;
+        if pkg_lower.len() < 4 {
+            continue;
+        }
+        // Quoted JS/TS/Go/Ruby/PHP import (`"stripe"`, `'@anthropic-ai/sdk'`),
+        // Python (`from stripe import`, `import openai`), or Rust (`use async_stripe::`).
+        let double_quoted = format!("\"{pkg_lower}");
+        let single_quoted = format!("'{pkg_lower}");
+        if line_lower.contains(&double_quoted) || line_lower.contains(&single_quoted) {
+            return Some(pkg);
+        }
+        let rust_ident = pkg_lower.replace('-', "_");
+        if line_lower.starts_with(&format!("use {rust_ident}::"))
+            || line_lower.starts_with(&format!("use {rust_ident};"))
+            || line_lower.starts_with(&format!("from {rust_ident} "))
+            || line_lower.starts_with(&format!("from {rust_ident}."))
+            || line_lower.starts_with(&format!("import {rust_ident}"))
+                && line_lower
+                    .as_bytes()
+                    .get("import ".len() + rust_ident.len())
+                    .is_none_or(|b| matches!(b, b' ' | b'.' | b',' | b';'))
+        {
+            return Some(pkg);
+        }
+    }
+    None
 }
 
 /// Identify external API vendors from manifests, lockfiles, and optional source

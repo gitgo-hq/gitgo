@@ -57,7 +57,7 @@ use gitgo_spec::{DiffOptions, Document, SpecError, diff_documents, field_owner};
 #[command(
     name = "gitgo",
     version,
-    about = "Keep parallel branches and coding agents shipping safely: local merge train, deterministic checks, API impact scanner, and MCP server."
+    about = "Self-maintaining APIs. Verified upgrade PRs before prod breaks — API impact scanner, deterministic security/dependency checks, local merge train, and MCP server."
 )]
 struct Cli {
     #[command(subcommand)]

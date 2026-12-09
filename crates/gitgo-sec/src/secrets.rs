@@ -1470,7 +1470,7 @@ fn find_env_secret_span(line: &str) -> Option<(usize, usize)> {
     {
         return None;
     }
-    let key_upper = raw_key.to_ascii_uppercase().replace(['-', '.'], "_");
+    let key_upper = normalize_secret_key_name(raw_key);
     let is_meta_key = key_upper.starts_with("ENV_")
         || [
             "_ID", "_NAME", "_PATH", "_FILE", "_HOST", "_PORT", "_URL", "_URI", "_HEADER", "_ENV",
@@ -1542,6 +1542,27 @@ fn find_env_secret_span(line: &str) -> Option<(usize, usize)> {
     }
     let val_start = body_offset + idx + 1 + rhs_lead + usize::from(is_quoted);
     Some((val_start, val_start + val.len()))
+}
+
+/// Normalize `snake_case`, `kebab-case`, dotted, and `camelCase` identifier
+/// names (e.g. `clientSecret` -> `CLIENT_SECRET`, `apiKeyId` -> `API_KEY_ID`)
+/// so both `is_meta_key` and `is_secret_key` match uniformly across languages.
+fn normalize_secret_key_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    let mut prev: Option<u8> = None;
+    for b in raw.bytes() {
+        if matches!(b, b'-' | b'.') {
+            out.push('_');
+            prev = Some(b'_');
+            continue;
+        }
+        if b.is_ascii_uppercase() && prev.is_some_and(|p| p.is_ascii_lowercase()) {
+            out.push('_');
+        }
+        out.push(b.to_ascii_uppercase() as char);
+        prev = Some(b);
+    }
+    out
 }
 
 /// Identifies `SCREAMING_SNAKE_CASE` environment-variable name constants such as
@@ -1875,5 +1896,36 @@ DB_PASSWORD = \"unsuppressed_secret_112233\"
             scan_line(&spanning).is_some(),
             "missed spanning bypass: {spanning}"
         );
+    }
+
+    #[test]
+    fn detects_camel_case_js_ts_secret_assignments_without_meta_key_false_positives() {
+        for secret_line in [
+            "export const customSecret = \"p9Qx8Lm2Zr7Vk4Wn1Jc6Yb5Hd3Tf0Ga\";",
+            "const apiKey = \"live9876543210abcdef\";",
+            "const clientSecret = \"x8Lm2Zr7Vk4Wn1Jc6Yb5\";",
+            "let dbPassword = \"P4ssw0rd99887766!\";",
+            "authToken: \"tok_9876543210abcdef\"",
+        ] {
+            assert!(
+                scan_line(secret_line).is_some(),
+                "missed camelCase secret: {secret_line}"
+            );
+        }
+        for safe_line in [
+            "const apiKeyId = \"key_1234567890abcdef\";",
+            "const secretName = \"prod_stripe_secret_v1\";",
+            "const tokenHash = \"a1b2c3d4e5f60718293a4b5c6d7e8f90\";",
+            "const passwordLength = 32;",
+            "const maxToken = 4096;",
+            "const apiKey = process.env.API_KEY;",
+            "const apiKey = \"<YOUR_API_KEY>\";",
+            "const clientSecret = \"STRIPE_CLIENT_SECRET\";",
+        ] {
+            assert!(
+                scan_line(safe_line).is_none(),
+                "false positive on camelCase safe line: {safe_line}"
+            );
+        }
     }
 }

@@ -18,4 +18,4 @@ pub use ecosystem::{
 pub use lockfile::{dedupe, parse_lockfile, parse_lockfile_distinct};
 pub use manifest::{DirectDep, ManifestSummary, parse_manifest};
 pub use scan::{KeyFile, LanguageStat, LicenseSummary, RepoInventory, ScanLimits, scan_directory};
-pub use vendors::{DetectedVendor, detect_vendors};
+pub use vendors::{DetectedVendor, VendorCallSite, detect_vendors};

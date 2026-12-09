@@ -1212,7 +1212,7 @@ mod tests {
         .unwrap();
         std::fs::write(pnpm_dir.join("pnpm-lock.yaml"), "lockfileVersion: '6.0'\n").unwrap();
         init_git(&pnpm_dir);
-        init(&InitArgs {
+        let _ = init(&InitArgs {
             repo: pnpm_dir.clone(),
             format: Format::Json,
             dry_run: false,
@@ -1241,7 +1241,7 @@ mod tests {
         .unwrap();
         std::fs::write(stub_dir.join("package-lock.json"), "{}\n").unwrap();
         init_git(&stub_dir);
-        init(&InitArgs {
+        let _ = init(&InitArgs {
             repo: stub_dir.clone(),
             format: Format::Json,
             dry_run: false,
@@ -1274,7 +1274,7 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
 
-        init(&InitArgs {
+        let _ = init(&InitArgs {
             repo: dir.clone(),
             format: Format::Json,
             dry_run: false,

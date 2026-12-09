@@ -194,8 +194,17 @@ pub fn detect_check_commands(repo_root: Option<&Path>, inv: &RepoInventory) -> V
 
 fn render_with_root(repo_root: Option<&Path>, inv: &RepoInventory, target_branch: &str) -> String {
     let toml_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
-    let toml_list =
-        |items: &[&str]| serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned());
+    let toml_list = |items: &[&str]| {
+        let mut s = String::from("[");
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&toml_str(item));
+        }
+        s.push(']');
+        s
+    };
 
     let mut out = String::new();
     let _ = writeln!(out, "# GitGo repository configuration (https://gitgo.dev)");
@@ -456,6 +465,26 @@ mod tests {
         let rendered = RepoConfig::render_from_inventory(&inv, "main");
         assert!(rendered.contains("# ignore_paths = []"));
         assert!(rendered.contains("# allow_patterns = []"));
+        let mut inv_vendors = RepoInventory::default();
+        inv_vendors.vendors.push(crate::DetectedVendor {
+            vendor: "openai".to_owned(),
+            name: "OpenAI".to_owned(),
+            confidence: "high".to_owned(),
+            evidence: Vec::new(),
+            sites: Vec::new(),
+        });
+        inv_vendors.vendors.push(crate::DetectedVendor {
+            vendor: "stripe".to_owned(),
+            name: "Stripe".to_owned(),
+            confidence: "high".to_owned(),
+            evidence: Vec::new(),
+            sites: Vec::new(),
+        });
+        let rendered_vendors = RepoConfig::render_from_inventory(&inv_vendors, "main");
+        assert!(
+            rendered_vendors.contains("vendors = [\"openai\", \"stripe\"]"),
+            "{rendered_vendors}"
+        );
         let parsed = RepoConfig::parse_bytes(rendered.as_bytes()).unwrap();
         assert_eq!(parsed.merge.target, "main");
         assert!(parsed.security.enabled);
