@@ -5883,13 +5883,15 @@ mod tests {
             "module.exports = {};\n",
         )
         .unwrap();
-        // Malicious `.gitmodules` and non-8.3 alias `.gitmodules.` in working tree & staged.
+        // Malicious `.gitmodules` and non-8.3 alias `.gitmodule\u{17f}` (placed in a subdir
+        // so case-insensitive APFS does not fold `.gitmodule\u{17f}` onto root `.gitmodules`).
         std::fs::write(
             dir.join(".gitmodules"),
             "[submodule \"evil\"]\n\tpath = sub\n\turl = ext::sh -c id\n",
         )
         .unwrap();
-        std::fs::write(dir.join(".gitmodule\u{17f}"), "[submodule \"a\"]\n").unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/.gitmodule\u{17f}"), "[submodule \"a\"]\n").unwrap();
 
         let repo = crate::Repo::open(&dir).unwrap();
         let policy = crate::Policy::default();
@@ -5933,12 +5935,13 @@ mod tests {
         assert!(
             wt.problems
                 .iter()
-                .any(|p| p.code == "gitmodules" && p.path.as_deref() == Some(".gitmodule\u{17f}")),
+                .any(|p| p.code == "gitmodules"
+                    && p.path.as_deref() == Some("nested/.gitmodule\u{17f}")),
             "working tree must flag non-8.3 .gitmodules alias: {wt:?}"
         );
 
         // Staged check ALSO catches `.gitmodules` content and non-8.3 alias.
-        git(&["add", ".gitmodules", ".gitmodule\u{17f}"]);
+        git(&["add", ".gitmodules", "nested/.gitmodule\u{17f}"]);
         let staged = super::check_scope(&repo, &policy, super::CheckScope::Staged).unwrap();
         assert!(
             staged
@@ -5951,7 +5954,8 @@ mod tests {
             staged
                 .problems
                 .iter()
-                .any(|p| p.code == "gitmodules" && p.path.as_deref() == Some(".gitmodule\u{17f}")),
+                .any(|p| p.code == "gitmodules"
+                    && p.path.as_deref() == Some("nested/.gitmodule\u{17f}")),
             "staged check must flag non-8.3 .gitmodules alias: {staged:?}"
         );
 

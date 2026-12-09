@@ -157,8 +157,7 @@ enum MergeCommand {
     /// only (rolling back automatically on a push race or unpinned landing).
     Ship(crate::ship::ShipArgs),
     /// Conflict-resolution jobs.
-    #[command(subcommand)]
-    Resolve(ResolveCommand),
+    Resolve(ResolveArgs),
     /// Keep a branch out of the train until released.
     Hold {
         /// The branch to keep out.
@@ -277,6 +276,18 @@ struct TrainArgs {
     /// all branch checks strictly serially.
     #[arg(long = "no-parallel-gates")]
     no_parallel_gates: bool,
+    /// Do not append a GitGo `Co-authored-by` trailer to merge commits.
+    #[arg(long)]
+    no_co_author: bool,
+}
+
+#[derive(Debug, Args)]
+struct ResolveArgs {
+    /// Do not append a GitGo `Co-authored-by` trailer to the resolution commit.
+    #[arg(long, global = true)]
+    no_co_author: bool,
+    #[command(subcommand)]
+    command: ResolveCommand,
 }
 
 #[derive(Debug, Subcommand)]
@@ -390,6 +401,7 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
         }
         policy.exclude_prefixes = cfg.merge.exclude_prefixes;
         policy.security_scan = cfg.security.enabled;
+        policy.co_author = cfg.git.effective_co_author_trailer();
         cfg_check_commands = cfg.merge.check_commands;
         cfg_deps_enabled = cfg.deps.enabled;
         cfg_vendors = cfg.apis.vendors;
@@ -410,7 +422,10 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
         &args.command,
         MergeCommand::Map { .. }
             | MergeCommand::Train(_)
-            | MergeCommand::Resolve(ResolveCommand::Start { .. } | ResolveCommand::Finish { .. })
+            | MergeCommand::Resolve(ResolveArgs {
+                command: ResolveCommand::Start { .. } | ResolveCommand::Finish { .. },
+                ..
+            })
     );
     if needs_target || !named.is_empty() {
         check_branches(&repo, &policy.target, needs_target, &named)?;
@@ -457,6 +472,9 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
             }
             policy.allow_breaking |= t.allow_breaking;
             policy.allow_ci |= t.allow_ci;
+            if t.no_co_author {
+                policy.co_author = None;
+            }
             let effective_check = build_train_check(
                 &repo,
                 &policy,
@@ -527,7 +545,12 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
             })
         }
         MergeCommand::Ship(s) => crate::ship::run(&repo, &policy, s, json),
-        MergeCommand::Resolve(sub) => resolve_cmd(&repo, &policy, sub, json, &cmd),
+        MergeCommand::Resolve(r) => {
+            if r.no_co_author {
+                policy.co_author = None;
+            }
+            resolve_cmd(&repo, &policy, &r.command, json, &cmd)
+        }
         MergeCommand::Hold { branch, reason } => {
             let reason = if reason.is_empty() {
                 "held by hand".to_owned()
@@ -2704,5 +2727,164 @@ mod tests {
             other => panic!("expected Merge, got {other:?}"),
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn canonical_co_author_constants_stay_in_sync_across_crates() {
+        assert_eq!(
+            gitgo_merge::policy::DEFAULT_CO_AUTHOR_TRAILER,
+            gitgo_core::attribution::DEFAULT_CO_AUTHOR_TRAILER
+        );
+        assert_eq!(
+            gitgo_inventory::config::DEFAULT_CO_AUTHOR_TRAILER,
+            gitgo_core::attribution::DEFAULT_CO_AUTHOR_TRAILER
+        );
+    }
+
+    #[test]
+    fn cli_merge_train_and_resolve_respect_default_config_and_no_co_author_flag() {
+        use clap::Parser as _;
+
+        let dir = scratch("coauthor-cli");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git(&dir, &["add", "base.txt"]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+
+        // Branch 1: default merge train adds co-author trailer.
+        git(&dir, &["checkout", "-q", "-b", "feat/one"]);
+        std::fs::write(dir.join("one.txt"), "one\n").unwrap();
+        git(&dir, &["add", "one.txt"]);
+        git(&dir, &["commit", "-q", "-m", "add one"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("m1.txt"), "m1\n").unwrap();
+        git(&dir, &["add", "m1.txt"]);
+        git(&dir, &["commit", "-q", "-m", "main 1"]);
+
+        let parsed = crate::Cli::try_parse_from([
+            "gitgo",
+            "merge",
+            "--json",
+            "--repo",
+            dir.to_str().unwrap(),
+            "train",
+            "--no-check",
+            "--only",
+            "feat/one",
+        ])
+        .unwrap();
+        let crate::Command::Merge(args) = parsed.command else {
+            panic!("expected Merge");
+        };
+        assert_eq!(super::dispatch(&args).unwrap(), ExitCode::SUCCESS);
+        let msg = git_stdout(&dir, &["log", "-1", "--format=%B", "main"]);
+        assert!(
+            msg.contains(gitgo_core::attribution::DEFAULT_CO_AUTHOR_TRAILER),
+            "expected default co-author in train merge commit:\n{msg}"
+        );
+
+        // Branch 2: `--no-co-author` omits the trailer on train.
+        git(&dir, &["checkout", "-q", "-b", "feat/two"]);
+        std::fs::write(dir.join("two.txt"), "two\n").unwrap();
+        git(&dir, &["add", "two.txt"]);
+        git(&dir, &["commit", "-q", "-m", "add two"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("m2.txt"), "m2\n").unwrap();
+        git(&dir, &["add", "m2.txt"]);
+        git(&dir, &["commit", "-q", "-m", "main 2"]);
+
+        let parsed2 = crate::Cli::try_parse_from([
+            "gitgo",
+            "merge",
+            "--json",
+            "--repo",
+            dir.to_str().unwrap(),
+            "train",
+            "--no-check",
+            "--no-co-author",
+            "--only",
+            "feat/two",
+        ])
+        .unwrap();
+        let crate::Command::Merge(args2) = parsed2.command else {
+            panic!("expected Merge");
+        };
+        assert_eq!(super::dispatch(&args2).unwrap(), ExitCode::SUCCESS);
+        let msg2 = git_stdout(&dir, &["log", "-1", "--format=%B", "main"]);
+        assert!(
+            !msg2.contains("Co-authored-by:"),
+            "expected --no-co-author to omit trailer:\n{msg2}"
+        );
+
+        // Branch 3: `.gitgo/config.toml` `[git] co_author = false` omits trailer.
+        git(&dir, &["checkout", "-q", "-b", "feat/three"]);
+        std::fs::write(dir.join("three.txt"), "three\n").unwrap();
+        git(&dir, &["add", "three.txt"]);
+        git(&dir, &["commit", "-q", "-m", "add three"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        std::fs::create_dir_all(dir.join(".gitgo")).unwrap();
+        std::fs::write(dir.join(".gitgo/config.toml"), "[git]\nco_author = false\n").unwrap();
+        git(&dir, &["add", ".gitgo/config.toml"]);
+        git(&dir, &["commit", "-q", "-m", "disable co_author"]);
+
+        let parsed3 = crate::Cli::try_parse_from([
+            "gitgo",
+            "merge",
+            "--json",
+            "--repo",
+            dir.to_str().unwrap(),
+            "train",
+            "--no-check",
+            "--only",
+            "feat/three",
+        ])
+        .unwrap();
+        let crate::Command::Merge(args3) = parsed3.command else {
+            panic!("expected Merge");
+        };
+        assert_eq!(super::dispatch(&args3).unwrap(), ExitCode::SUCCESS);
+        let msg3 = git_stdout(&dir, &["log", "-1", "--format=%B", "main"]);
+        assert!(
+            !msg3.contains("Co-authored-by:"),
+            "expected config co_author = false to omit trailer:\n{msg3}"
+        );
+
+        // Verify `gitgo merge resolve finish --no-co-author` and `gitgo merge resolve --no-co-author finish` both parse.
+        assert!(
+            crate::Cli::try_parse_from([
+                "gitgo",
+                "merge",
+                "resolve",
+                "finish",
+                "feat/conflict",
+                "--no-co-author",
+            ])
+            .is_ok()
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "gitgo",
+                "merge",
+                "resolve",
+                "--no-co-author",
+                "finish",
+                "feat/conflict",
+            ])
+            .is_ok()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 }

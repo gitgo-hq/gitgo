@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Default Git `Co-authored-by` trailer appended to `GitGo`-aided commits.
+pub const DEFAULT_CO_AUTHOR_TRAILER: &str =
+    "Co-authored-by: gitgo-hq[bot] <365745435+gitgo-hq[bot]@users.noreply.github.com>";
+
 /// Limits and rules for the map, the train and the gates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,10 +45,19 @@ pub struct Policy {
     /// Custom bounded literal substring pattern rules enforced on added lines.
     #[serde(default)]
     pub pattern_rules: Vec<crate::security_gate::PatternRule>,
+    /// `Co-authored-by` trailer appended to merge and conflict-resolution
+    /// commits created by `GitGo` (default: `Some(DEFAULT_CO_AUTHOR_TRAILER)`).
+    /// Set to `None` to opt out (`--no-co-author` or `[git] co_author = false`).
+    #[serde(default = "default_co_author")]
+    pub co_author: Option<String>,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+fn default_co_author() -> Option<String> {
+    Some(DEFAULT_CO_AUTHOR_TRAILER.to_owned())
 }
 
 impl Default for Policy {
@@ -62,8 +75,96 @@ impl Default for Policy {
             allow_ci: false,
             security_scan: true,
             pattern_rules: Vec::new(),
+            co_author: default_co_author(),
         }
     }
+}
+
+/// Appends a Git `Co-authored-by` trailer to `message` cleanly and idempotently.
+///
+/// Joins an existing trailing Git trailer block with a single `\n`, starts a new
+/// trailer block after `\n\n` otherwise, deduplicates case-insensitively by exact
+/// trailer line or matching `<email>` in an existing `Co-authored-by:` line, and
+/// preserves all existing human `Co-authored-by:` trailers verbatim.
+pub fn append_co_author_trailer(message: &str, trailer: &str) -> String {
+    let target = trailer.trim();
+    if target.is_empty() {
+        return message.to_owned();
+    }
+    let target_email = extract_co_author_email(target);
+    for raw_line in message.split('\n') {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.eq_ignore_ascii_case(target) {
+            return message.to_owned();
+        }
+        if let Some(want_email) = target_email
+            && extract_co_author_email(line)
+                .is_some_and(|found| found.eq_ignore_ascii_case(want_email))
+        {
+            return message.to_owned();
+        }
+    }
+
+    let normalized = if message.contains('\r') {
+        message.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        message.to_owned()
+    };
+    let trimmed = normalized.trim_end();
+    if trimmed.is_empty() {
+        return format!("{target}\n");
+    }
+
+    let lines: Vec<&str> = trimmed.split('\n').collect();
+    let joins_existing_trailers = lines
+        .iter()
+        .rposition(|line| line.trim().is_empty())
+        .is_some_and(|blank_idx| is_trailer_block(&lines[blank_idx + 1..]));
+
+    if joins_existing_trailers {
+        format!("{trimmed}\n{target}\n")
+    } else {
+        format!("{trimmed}\n\n{target}\n")
+    }
+}
+
+fn extract_co_author_email(line: &str) -> Option<&str> {
+    const PREFIX: &str = "Co-authored-by:";
+    let trimmed = line.trim();
+    let head = trimmed.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let rest = &trimmed[PREFIX.len()..];
+    let (_, after_lt) = rest.rsplit_once('<')?;
+    let (email, _) = after_lt.split_once('>')?;
+    let email = email.trim();
+    (!email.is_empty()).then_some(email)
+}
+
+fn is_trailer_line(line: &str) -> bool {
+    let Some((key, val)) = line.split_once(':') else {
+        return false;
+    };
+    if key.is_empty() || !val.starts_with([' ', '\t']) || val.trim().is_empty() {
+        return false;
+    }
+    let mut bytes = key.bytes();
+    let first_ok = bytes.next().is_some_and(|b| b.is_ascii_alphabetic());
+    let rest_ok = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    (first_ok && rest_ok) || key.eq_ignore_ascii_case("BREAKING CHANGE")
+}
+
+fn is_trailer_block(lines: &[&str]) -> bool {
+    let Some((first, rest)) = lines.split_first() else {
+        return false;
+    };
+    if !is_trailer_line(first) {
+        return false;
+    }
+    rest.iter().all(|line| {
+        is_trailer_line(line) || (line.starts_with([' ', '\t']) && !line.trim().is_empty())
+    })
 }
 
 /// Prefixes that name a branch as work (`feat/…`): their names are read

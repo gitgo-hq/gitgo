@@ -1457,6 +1457,9 @@ fn merge_message(repo: &Repo, policy: &Policy, c: &Candidate, acc: &Oid) -> Resu
         msg.push_str("* ...\n");
     }
     let _ = write!(msg, "\nGitgo-Branch: {}\nGitgo-Tip: {}\n", c.name, c.tip);
+    if let Some(trailer) = policy.co_author.as_deref() {
+        msg = crate::policy::append_co_author_trailer(&msg, trailer);
+    }
     Ok(msg)
 }
 

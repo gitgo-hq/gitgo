@@ -4,6 +4,7 @@
 //! produces it from vendor API descriptions; the AST scanner, patch synthesizer,
 //! replay sandbox and server event stream consume it.
 
+pub mod attribution;
 mod code;
 mod diff;
 pub mod encoding;

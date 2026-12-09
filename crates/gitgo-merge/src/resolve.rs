@@ -1208,6 +1208,9 @@ pub fn finish(
         "\nGitgo-Branch: {branch}\nGitgo-Tip: {}\nGitgo-Target: {}\n",
         job.tip, job.target_tip
     );
+    if let Some(trailer) = policy.co_author.as_deref() {
+        message = crate::policy::append_co_author_trailer(&message, trailer);
+    }
     // The target first: when the train fast-forwards the target to this
     // commit, the target's first-parent history stays its own.
     let commit = repo.commit_tree(&tree, &[&job.target_tip, &job.ours], &message)?;

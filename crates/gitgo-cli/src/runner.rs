@@ -2416,11 +2416,18 @@ fn build_seatbelt_profile(
            (literal \"/dev/zero\")\n\
            (literal \"/dev/urandom\")\n\
            (literal \"/private/var/select/sh\")\n\
+           (literal \"/private/var/select/developer_dir\")\n\
            (subpath \"/usr/lib\")\n\
            (subpath \"/usr/bin\")\n\
            (subpath \"/usr/share\")\n\
+           (subpath \"/usr/local/bin\")\n\
+           (subpath \"/usr/local/Cellar\")\n\
+           (subpath \"/usr/local/lib\")\n\
+           (subpath \"/usr/local/opt\")\n\
            (subpath \"/bin\")\n\
            (subpath \"/System/Library\")\n\
+           (subpath \"/Library/Developer/CommandLineTools\")\n\
+           (subpath \"/Applications/Xcode.app/Contents/Developer\")\n\
            (subpath \"/opt/homebrew/bin\")\n\
            (subpath \"/opt/homebrew/Cellar\")\n\
            (subpath \"/opt/homebrew/lib\")\n\
@@ -2429,19 +2436,30 @@ fn build_seatbelt_profile(
            (literal \"/\")\n\
            (literal \"/dev\")\n\
            (literal \"/usr\")\n\
+           (literal \"/usr/local\")\n\
            (literal \"/opt\")\n\
            (literal \"/opt/homebrew\")\n\
            (literal \"/System\")\n\
+           (literal \"/Library\")\n\
+           (literal \"/Library/Developer\")\n\
+           (literal \"/Applications\")\n\
            (literal \"/var\")\n\
            (literal \"/private\")\n\
            (literal \"/private/var\")\n\
            (literal \"/private/var/select\")\n\
            (literal \"/private/var/select/sh\")\n\
+           (literal \"/private/var/select/developer_dir\")\n\
            (subpath \"/usr/lib\")\n\
            (subpath \"/usr/bin\")\n\
            (subpath \"/usr/share\")\n\
+           (subpath \"/usr/local/bin\")\n\
+           (subpath \"/usr/local/Cellar\")\n\
+           (subpath \"/usr/local/lib\")\n\
+           (subpath \"/usr/local/opt\")\n\
            (subpath \"/bin\")\n\
            (subpath \"/System/Library\")\n\
+           (subpath \"/Library/Developer/CommandLineTools\")\n\
+           (subpath \"/Applications/Xcode.app/Contents/Developer\")\n\
            (subpath \"/opt/homebrew/bin\")\n\
            (subpath \"/opt/homebrew/Cellar\")\n\
            (subpath \"/opt/homebrew/lib\")\n\

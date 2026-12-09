@@ -108,6 +108,9 @@ pub(crate) struct ShipArgs {
     /// running branch checks (disabled by default).
     #[arg(long)]
     pub(crate) hydrate_partial: bool,
+    /// Do not append a GitGo `Co-authored-by` trailer to merge commits.
+    #[arg(long)]
+    pub(crate) no_co_author: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -249,14 +252,16 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
         (local_tip, None)
     };
 
-    // Load `.gitgo/config.toml` `merge.check_commands` AFTER `sync_target_with_remote`
-    // so a fast-forwarded target's updated check commands are picked up.
+    // Load `.gitgo/config.toml` AFTER `sync_target_with_remote` so a
+    // fast-forwarded target's updated check commands and git attribution
+    // settings are picked up.
+    let post_ff_cfg = gitgo_inventory::RepoConfig::load(repo.dir()).map_err(Error::Invalid)?;
     let effective_check: String = if let Some(cmd) = args.check.as_deref() {
         cmd.to_owned()
     } else {
-        let cfg_cmds = gitgo_inventory::RepoConfig::load(repo.dir())
-            .map_err(Error::Invalid)?
-            .map(|c| c.merge.check_commands)
+        let cfg_cmds = post_ff_cfg
+            .as_ref()
+            .map(|c| c.merge.check_commands.clone())
             .unwrap_or_default();
         compose_check_commands(&cfg_cmds).ok_or_else(|| {
             Error::Invalid(
@@ -380,6 +385,14 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
     }
 
     let mut policy = base_policy.clone();
+    if fast_forwarded_to.is_some()
+        && let Some(cfg) = post_ff_cfg.as_ref()
+    {
+        policy.co_author = cfg.git.effective_co_author_trailer();
+    }
+    if args.no_co_author {
+        policy.co_author = None;
+    }
     if let Some(days) = args.stale_days {
         policy.stale_days = (days > 0).then_some(days);
     }
@@ -1800,6 +1813,7 @@ mod tests {
             pr_title: None,
             cleanup: false,
             hydrate_partial: false,
+            no_co_author: false,
         }
     }
 
@@ -2546,6 +2560,59 @@ mod tests {
         let code2 = run(&repo, &Policy::default(), &args, true).unwrap();
         assert_eq!(code2, ExitCode::SUCCESS);
         assert!(local.join("shipped.txt").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ship_appends_co_author_by_default_and_honors_no_co_author_flag() {
+        let (root, _origin, local) = setup_with_origin("ship-coauthor");
+
+        // Diverge `feat/with-coauthor` from `main` so `ship` creates a merge commit.
+        let tip1 = feature(&local, "feat/with-coauthor", "f1.txt");
+        std::fs::write(local.join("m1.txt"), "m1\n").unwrap();
+        git(&local, &["add", "m1.txt"]);
+        git(&local, &["commit", "-q", "-m", "main 1"]);
+
+        let repo = Repo::open(&local).unwrap();
+        let mut args1 = base_args(
+            vec![format!("feat/with-coauthor@{}", &tip1[..8])],
+            "test -f f1.txt",
+        );
+        args1.no_fetch = true;
+        args1.no_push = true;
+        assert_eq!(
+            run(&repo, &Policy::default(), &args1, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let msg1 = git(&local, &["log", "-1", "--format=%B", "main"]);
+        assert!(
+            msg1.contains(gitgo_core::attribution::DEFAULT_CO_AUTHOR_TRAILER),
+            "expected default co-author trailer in ship merge commit:\n{msg1}"
+        );
+
+        // With `--no-co-author`, the merge commit omits the trailer.
+        let tip2 = feature(&local, "feat/without-coauthor", "f2.txt");
+        std::fs::write(local.join("m2.txt"), "m2\n").unwrap();
+        git(&local, &["add", "m2.txt"]);
+        git(&local, &["commit", "-q", "-m", "main 2"]);
+
+        let mut args2 = base_args(
+            vec![format!("feat/without-coauthor@{}", &tip2[..8])],
+            "test -f f2.txt",
+        );
+        args2.no_fetch = true;
+        args2.no_push = true;
+        args2.no_co_author = true;
+        assert_eq!(
+            run(&repo, &Policy::default(), &args2, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let msg2 = git(&local, &["log", "-1", "--format=%B", "main"]);
+        assert!(
+            !msg2.contains("Co-authored-by:"),
+            "expected --no-co-author to omit trailer:\n{msg2}"
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

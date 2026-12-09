@@ -10,14 +10,81 @@ use crate::scan::{RepoInventory, read_text_file};
 /// Relative path of the repository config file.
 pub const CONFIG_REL_PATH: &str = ".gitgo/config.toml";
 
+/// Default Git `Co-authored-by` trailer for `GitGo`-aided commits.
+pub const DEFAULT_CO_AUTHOR_TRAILER: &str =
+    "Co-authored-by: gitgo-hq[bot] <365745435+gitgo-hq[bot]@users.noreply.github.com>";
+
 /// Unified repository configuration loaded from `.gitgo/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RepoConfig {
+    pub git: GitConfig,
     pub merge: MergeConfig,
     pub security: SecurityConfig,
     pub deps: DepsConfig,
     pub apis: ApisConfig,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Git commit attribution settings under `[git]` in `.gitgo/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    /// Append a `GitGo` `Co-authored-by` trailer to `GitGo`-aided commits (default: `true`).
+    #[serde(default = "default_true")]
+    pub co_author: bool,
+    /// Optional custom `Co-authored-by:` trailer override (for self-hosted GitHub Apps).
+    #[serde(default)]
+    pub co_author_trailer: Option<String>,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            co_author: true,
+            co_author_trailer: None,
+        }
+    }
+}
+
+impl GitConfig {
+    /// Validate `co_author_trailer` when set: single line, no control characters,
+    /// starts with `Co-authored-by:`, and includes a non-empty identity.
+    pub fn validate(&self) -> Result<(), String> {
+        let Some(raw) = self.co_author_trailer.as_deref() else {
+            return Ok(());
+        };
+        if raw.contains(['\n', '\r']) || raw.chars().any(char::is_control) {
+            return Err(
+                "git.co_author_trailer must be a single line with no control characters".to_owned(),
+            );
+        }
+        let trimmed = raw.trim();
+        let Some(prefix) = trimmed.get(..15) else {
+            return Err("git.co_author_trailer must start with `Co-authored-by:`".to_owned());
+        };
+        if !prefix.eq_ignore_ascii_case("co-authored-by:") {
+            return Err("git.co_author_trailer must start with `Co-authored-by:`".to_owned());
+        }
+        if trimmed[15..].trim().is_empty() {
+            return Err("git.co_author_trailer must include a co-author identity".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Resolve the effective `Co-authored-by` trailer, or `None` when disabled.
+    pub fn effective_co_author_trailer(&self) -> Option<String> {
+        if !self.co_author {
+            return None;
+        }
+        Some(self.co_author_trailer.as_deref().map_or_else(
+            || DEFAULT_CO_AUTHOR_TRAILER.to_owned(),
+            |s| s.trim().to_owned(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +193,9 @@ impl RepoConfig {
         let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let text =
             std::str::from_utf8(body).map_err(|e| format!("config is not valid UTF-8: {e}"))?;
-        toml::from_str(text).map_err(|e| format!("invalid TOML: {e}"))
+        let cfg: Self = toml::from_str(text).map_err(|e| format!("invalid TOML: {e}"))?;
+        cfg.git.validate()?;
+        Ok(cfg)
     }
 
     /// Load `.gitgo/config.toml` from `repo_root`, or return `Ok(None)` when
@@ -212,6 +281,15 @@ fn render_with_root(repo_root: Option<&Path>, inv: &RepoInventory, target_branch
         out,
         "# Checked by `gitgo check`, `gitgo merge`, and GitGo CI.\n"
     );
+
+    let _ = writeln!(out, "[git]");
+    let _ = writeln!(out, "co_author = true");
+    let _ = writeln!(
+        out,
+        "# co_author_trailer = {}",
+        toml_str(DEFAULT_CO_AUTHOR_TRAILER)
+    );
+    let _ = writeln!(out);
 
     let _ = writeln!(out, "[merge]");
     let _ = writeln!(out, "target = {}", toml_str(target_branch));
@@ -486,6 +564,11 @@ mod tests {
             "{rendered_vendors}"
         );
         let parsed = RepoConfig::parse_bytes(rendered.as_bytes()).unwrap();
+        assert!(parsed.git.co_author);
+        assert_eq!(
+            parsed.git.effective_co_author_trailer().as_deref(),
+            Some(DEFAULT_CO_AUTHOR_TRAILER)
+        );
         assert_eq!(parsed.merge.target, "main");
         assert!(parsed.security.enabled);
         assert!(
@@ -494,6 +577,45 @@ mod tests {
             parsed.security.allow_patterns
         );
         assert!(parsed.deps.enabled);
+    }
+
+    #[test]
+    fn git_co_author_defaults_on_and_validates_overrides() {
+        // Omitting [git] keeps co_author enabled by default.
+        let empty = RepoConfig::parse_bytes(b"").unwrap();
+        assert!(empty.git.co_author);
+        assert_eq!(
+            empty.git.effective_co_author_trailer().as_deref(),
+            Some(DEFAULT_CO_AUTHOR_TRAILER)
+        );
+
+        // Clean opt-out via `[git] co_author = false`.
+        let disabled = RepoConfig::parse_bytes(b"[git]\nco_author = false\n").unwrap();
+        assert!(!disabled.git.co_author);
+        assert_eq!(disabled.git.effective_co_author_trailer(), None);
+
+        // Custom self-hosted bot trailer override.
+        let custom = RepoConfig::parse_bytes(
+            b"[git]\nco_author = true\nco_author_trailer = \"Co-authored-by: acme[bot] <99+acme[bot]@users.noreply.github.com>\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            custom.git.effective_co_author_trailer().as_deref(),
+            Some("Co-authored-by: acme[bot] <99+acme[bot]@users.noreply.github.com>")
+        );
+
+        // Invalid trailers are rejected fail-closed.
+        for bad in [
+            "[git]\nco_author_trailer = \"Signed-off-by: Alice <a@example.com>\"\n",
+            "[git]\nco_author_trailer = \"Co-authored-by:   \"\n",
+            "[git]\nco_author_trailer = \"Co-authored-by: A <a@b>\\nInjected: yes\"\n",
+            "[git]\nco_author_trailer = \"Co-authored-by: A\\u0007 <a@b>\"\n",
+        ] {
+            assert!(
+                RepoConfig::parse_bytes(bad.as_bytes()).is_err(),
+                "expected invalid trailer to fail: {bad}"
+            );
+        }
     }
 
     #[test]
