@@ -14,7 +14,8 @@ use std::process::{Command, ExitCode};
 
 use clap::{Args, Subcommand};
 
-use crate::{CliError, write_stdout};
+use crate::CliError;
+use crate::cli_common::{exit_findings, exit_ok, resolve_repo_path, write_stdout};
 
 const BLOCK_START: &str = "# >>> gitgo pre-commit";
 const BLOCK_END: &str = "# <<< gitgo pre-commit";
@@ -69,11 +70,6 @@ pub(crate) enum HooksCommand {
         #[arg(value_name = "PATH", conflicts_with = "repo")]
         path: Option<PathBuf>,
     },
-}
-
-fn resolve_repo_path<'a>(repo: Option<&'a PathBuf>, path: Option<&'a PathBuf>) -> &'a Path {
-    repo.or(path)
-        .map_or_else(|| Path::new("."), PathBuf::as_path)
 }
 
 pub(crate) fn run(args: &HooksArgs) -> Result<ExitCode, CliError> {
@@ -514,7 +510,7 @@ fn install(
         "installed gitgo pre-commit hook at {}\n",
         hook_path.display()
     ))?;
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_ok())
 }
 
 fn uninstall(repo_path: &Path, hooks_path_ok: bool) -> Result<ExitCode, CliError> {
@@ -523,7 +519,7 @@ fn uninstall(repo_path: &Path, hooks_path_ok: bool) -> Result<ExitCode, CliError
     let hook_path = dir.join("pre-commit");
     if !ensure_regular_or_missing(&hook_path)? {
         write_stdout("no pre-commit hook installed\n")?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(exit_ok());
     }
     let existing = fs::read_to_string(&hook_path)
         .map_err(|e| CliError::Git(format!("cannot read {}: {e}", hook_path.display())))?;
@@ -533,7 +529,7 @@ fn uninstall(repo_path: &Path, hooks_path_ok: bool) -> Result<ExitCode, CliError
             "{} does not contain a gitgo hook block; left untouched\n",
             hook_path.display()
         ))?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(exit_ok());
     }
     if has_own_commands(&cleaned) {
         fs::write(&hook_path, cleaned)
@@ -551,7 +547,7 @@ fn uninstall(repo_path: &Path, hooks_path_ok: bool) -> Result<ExitCode, CliError
                 "removed gitgo pre-commit hook at {} and restored the hook saved by --force\n",
                 hook_path.display()
             ))?;
-            return Ok(ExitCode::SUCCESS);
+            return Ok(exit_ok());
         }
         fs::remove_file(&hook_path)
             .map_err(|e| CliError::Git(format!("cannot remove {}: {e}", hook_path.display())))?;
@@ -560,7 +556,7 @@ fn uninstall(repo_path: &Path, hooks_path_ok: bool) -> Result<ExitCode, CliError
             hook_path.display()
         ))?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_ok())
 }
 
 fn status(repo_path: &Path) -> Result<ExitCode, CliError> {
@@ -572,7 +568,7 @@ fn status(repo_path: &Path) -> Result<ExitCode, CliError> {
             "not installed (expected {})\n",
             hook_path.display()
         ))?;
-        return Ok(ExitCode::from(1));
+        return Ok(exit_findings());
     }
     let content = fs::read_to_string(&hook_path)
         .map_err(|e| CliError::Git(format!("cannot read {}: {e}", hook_path.display())))?;
@@ -582,7 +578,7 @@ fn status(repo_path: &Path) -> Result<ExitCode, CliError> {
             "custom pre-commit hook present at {}, without gitgo block\n",
             hook_path.display()
         ))?;
-        return Ok(ExitCode::from(1));
+        return Ok(exit_findings());
     }
     #[cfg(unix)]
     {
@@ -596,11 +592,11 @@ fn status(repo_path: &Path) -> Result<ExitCode, CliError> {
                 "gitgo block present at {}, but hook is not executable (run `gitgo hooks install`)\n",
                 hook_path.display()
             ))?;
-            return Ok(ExitCode::from(1));
+            return Ok(exit_findings());
         }
     }
     write_stdout(&format!("installed at {}\n", hook_path.display()))?;
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_ok())
 }
 
 #[cfg(test)]

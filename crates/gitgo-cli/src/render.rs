@@ -15,7 +15,7 @@ const INFORMATION_URI: &str = "https://github.com/gitgo-hq/gitgo";
 
 /// `1 file`, `2 files`.
 pub(crate) fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
+    crate::cli_common::plural(count, one, many)
 }
 
 /// `text` with each terminal control character (C0 including newline and

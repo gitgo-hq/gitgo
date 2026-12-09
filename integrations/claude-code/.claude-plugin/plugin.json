@@ -1,6 +1,6 @@
 {
   "name": "gitgo",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Self-maintaining APIs. Verified upgrade PRs before prod breaks. Adds the GitGo MCP server (API diff/scan, security and dependency checks, local merge train, and cloud account tools) and a skill for safe API and SDK upgrades.",
   "author": { "name": "GitGo" },
   "license": "Apache-2.0",

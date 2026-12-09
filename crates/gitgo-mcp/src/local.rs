@@ -228,22 +228,25 @@ fn branch_map_tool() -> Value {
 fn check_tool() -> Value {
     json!({
         "name": "gitgo_check",
-        "title": "Run deterministic pre-commit safety and security checks",
+        "title": "Run deterministic safety, secret, dependency, and security checks",
         "description": "Runs GitGo's offline deterministic gates (secrets, private keys, unresolved \
     conflict markers, Trojan Source BiDi characters, disabled TLS verification, SQL/shell injection, \
     wildcard credentialed CORS, unsafe HTML sinks, weak auth hashes, duplicate imports/TOML keys, \
-    oversized files, and symlink escapes) on uncommitted working-tree changes, staged changes, \
-    committed branch changes (`base..HEAD`), or — when `changeset_file` is supplied — a VCS-agnostic \
-    JSON changeset file with zero git requirement (ideal for colocated `jj`, Perforce, or custom \
-    agent changesets). Zero model tokens, read-only, never modifies git state. Fix blocking findings \
-    until gate is \"pass\".",
+    oversized files, symlink escapes, Dockerfile/Terraform/K8s/SQL migration checks, dependency \
+    inventory, and API fingerprinting) on uncommitted working-tree changes, staged changes, \
+    committed branch changes (`base..HEAD`), the entire directory tree (`full: true`), or — when \
+    `changeset_file` is supplied — a VCS-agnostic JSON changeset file with zero git requirement \
+    (ideal for colocated `jj`, Perforce, or custom agent changesets). Zero model tokens, read-only, \
+    never modifies git state. Fix blocking findings until gate is \"pass\".",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "A directory in the repository. Default: the working directory."},
-                "staged": {"type": "boolean", "description": "Check only staged index changes (`--cached`) instead of the working tree. Cannot be combined with `base` or `changeset_file`."},
-                "base": {"type": "string", "description": "Check committed changes `base..HEAD` (for example `main`) instead of uncommitted files. Cannot be combined with `staged` or `changeset_file`."},
-                "changeset_file": {"type": "string", "description": "Path to a VCS-agnostic changeset JSON file to evaluate offline via `gitgo check --changeset` (zero git requirement). Cannot be combined with `path`, `staged`, or `base`."}
+                "staged": {"type": "boolean", "description": "Check only staged index changes (`--cached`) instead of the working tree. Cannot be combined with `base`, `full`, or `changeset_file`."},
+                "base": {"type": "string", "description": "Check committed changes `base..HEAD` (for example `main`) instead of uncommitted files. Cannot be combined with `staged`, `full`, or `changeset_file`."},
+                "full": {"type": "boolean", "description": "Audit the entire directory tree offline via `gitgo check --full --offline`. Cannot be combined with `staged`, `base`, or `changeset_file`."},
+                "allowlist": {"type": "array", "items": {"type": "string"}, "description": "Repeatable path/glob or line-pattern allowlist entries passed as `--allowlist` (private keys, BiDi trojans, and conflict markers are never suppressed)."},
+                "changeset_file": {"type": "string", "description": "Path to a VCS-agnostic changeset JSON file to evaluate offline via `gitgo check --changeset` (zero git requirement). Cannot be combined with `path`, `staged`, `base`, or `full`."}
             },
             "additionalProperties": false
         },
@@ -635,7 +638,17 @@ fn branch_map_cli(args: &Args) -> Result<Vec<OsString>, String> {
 }
 
 fn check_cli(args: &Args) -> Result<Vec<OsString>, String> {
-    check_keys(args, &["path", "staged", "base", "changeset_file"])?;
+    check_keys(
+        args,
+        &[
+            "path",
+            "staged",
+            "base",
+            "full",
+            "allowlist",
+            "changeset_file",
+        ],
+    )?;
     let raw_path = string_arg(args, "path")?;
     if let Some(p) = raw_path
         && p.chars().any(|c| c.is_control() || crate::hidden(c))
@@ -644,11 +657,22 @@ fn check_cli(args: &Args) -> Result<Vec<OsString>, String> {
     }
     let staged = bool_arg(args, "staged")?;
     let base = string_arg(args, "base")?;
+    let full = bool_arg(args, "full")?;
+    let allowlist = string_array_arg(args, "allowlist")?;
+    for entry in &allowlist {
+        if entry.trim().is_empty() || entry.chars().any(|c| c.is_control() || crate::hidden(c)) {
+            return Err(
+                "`allowlist` entries must be non-empty and contain no control or hidden Unicode characters"
+                    .into(),
+            );
+        }
+    }
     let changeset_file = string_arg(args, "changeset_file")?;
     if let Some(file) = changeset_file {
-        if staged || base.is_some() || raw_path.is_some() {
+        if staged || base.is_some() || raw_path.is_some() || full {
             return Err(
-                "`changeset_file` cannot be combined with `path`, `staged`, or `base`".into(),
+                "`changeset_file` cannot be combined with `path`, `staged`, `base`, or `full`"
+                    .into(),
             );
         }
         if file == "-" {
@@ -662,16 +686,42 @@ fn check_cli(args: &Args) -> Result<Vec<OsString>, String> {
                 "`changeset_file` must not contain control or hidden Unicode characters".into(),
             );
         }
-        return Ok(vec![
+        let mut cli: Vec<OsString> = vec![
             "check".into(),
             "--format=json".into(),
             "--offline".into(),
             format!("--changeset={file}").into(),
-        ]);
+        ];
+        for entry in allowlist {
+            cli.push(format!("--allowlist={entry}").into());
+        }
+        return Ok(cli);
     }
     let path = raw_path.unwrap_or(".");
     if staged && base.is_some() {
         return Err("`staged` and `base` cannot be used together".into());
+    }
+    if full && (staged || base.is_some()) {
+        return Err("`full` cannot be combined with `staged` or `base`".into());
+    }
+    if full || !allowlist.is_empty() {
+        let mut cli: Vec<OsString> =
+            vec!["check".into(), "--format=json".into(), "--offline".into()];
+        if full {
+            cli.push("--full".into());
+        }
+        if staged {
+            cli.push("--staged".into());
+        }
+        if let Some(base) = base {
+            safe_ref_name(base, "base")?;
+            cli.push(format!("--base={base}").into());
+        }
+        for entry in allowlist {
+            cli.push(format!("--allowlist={entry}").into());
+        }
+        cli.extend(["--".into(), path.into()]);
+        return Ok(cli);
     }
     let mut cli: Vec<OsString> = vec![
         "merge".into(),

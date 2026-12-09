@@ -30,6 +30,7 @@ mod auth;
 mod badge;
 mod bump;
 mod check;
+mod cli_common;
 mod hooks;
 mod merge;
 mod model;
@@ -40,7 +41,6 @@ mod setup;
 mod ship;
 mod watch;
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -53,11 +53,31 @@ use gitgo_core::{
 use gitgo_graphql::{GraphqlError, Schema};
 use gitgo_spec::{DiffOptions, Document, SpecError, diff_documents, field_owner};
 
+use cli_common::{exit_error, exit_findings, exit_ok};
+pub(crate) use cli_common::{one_line, write_stdout};
+
+const ROOT_AFTER_HELP: &str = "\
+Quick start:
+  gitgo check                      Run deterministic security, deps, and API checks
+  gitgo check --full --offline     Audit the entire directory tree with zero network calls
+  gitgo init                       Create .gitgo/config.toml and take an initial snapshot
+  gitgo doctor                     Inspect git, snapshots, cloud auth, and agent MCP setup
+  gitgo bump --base main           Find vendor SDK & API version changes since main
+  gitgo usages                     List detected vendor API calls in the repository
+  gitgo merge status               Show branch readiness, overlaps, and dirty worktrees
+  gitgo mcp                        Start the MCP server on stdio for coding agents
+
+Exit codes:
+  0   Clean run / gate passed
+  1   Findings reached --fail-on, gate refused, or status check not ready
+  2   Usage error, I/O or git error, or incomplete --strict / model scan";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "gitgo",
     version,
-    about = "Self-maintaining APIs. Verified upgrade PRs before prod breaks — API impact scanner, deterministic security/dependency checks, local merge train, and MCP server."
+    about = "Self-maintaining APIs. Verified upgrade PRs before prod breaks — API impact scanner, deterministic security/dependency checks, local merge train, and MCP server.",
+    after_help = ROOT_AFTER_HELP
 )]
 struct Cli {
     #[command(subcommand)]
@@ -160,6 +180,9 @@ struct ScanArgs {
     to: PathBuf,
     #[arg(long, value_enum, default_value_t = ScanFormat::Text)]
     format: ScanFormat,
+    /// Shorthand for `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    json: bool,
     /// Exit 1 when an impact is at or above this severity.
     #[arg(long, value_enum, default_value_t = FailOn::Breaking)]
     fail_on: FailOn,
@@ -217,6 +240,9 @@ struct DiffArgs {
     new: PathBuf,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+    /// Shorthand for `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    json: bool,
     /// Exit 1 when a change is at or above this severity.
     #[arg(long, value_enum, default_value_t = FailOn::Breaking)]
     fail_on: FailOn,
@@ -229,6 +255,9 @@ struct UsagesArgs {
     path: PathBuf,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+    /// Shorthand for `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    json: bool,
     #[command(flatten)]
     walk: WalkArgs,
 }
@@ -277,7 +306,7 @@ fn main() -> ExitCode {
             ) =>
         {
             let _ignored = err.print();
-            return ExitCode::SUCCESS;
+            return exit_ok();
         }
         Err(err) if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
             if std::env::args_os().len() > 1 {
@@ -289,7 +318,7 @@ fn main() -> ExitCode {
                     "gitgo: a command is required (check, scan, diff, usages, bump, merge, mcp, auth, doctor, init, runner, hooks, watch or replay); see `gitgo --help`"
                 );
             }
-            return ExitCode::from(2);
+            return exit_error();
         }
         Err(err) => {
             // clap's first paragraph, on one line: the error and its detail
@@ -297,7 +326,7 @@ fn main() -> ExitCode {
             let rendered = err.render().to_string();
             let first = rendered.split("\n\n").next().unwrap_or("invalid arguments");
             eprintln!("gitgo: {}", one_line(first.trim_start_matches("error: ")));
-            return ExitCode::from(2);
+            return exit_error();
         }
     };
     let result = match &cli.command {
@@ -320,7 +349,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("gitgo: {}", one_line(&err.to_string()));
-            ExitCode::from(2)
+            exit_error()
         }
     }
 }
@@ -332,22 +361,16 @@ fn mcp() -> ExitCode {
         Ok(exe) => exe,
         Err(err) => {
             eprintln!("gitgo: cannot find the gitgo executable: {err}");
-            return ExitCode::from(2);
+            return exit_error();
         }
     };
     match gitgo_mcp::serve_stdio(&gitgo_mcp::Subprocess::new(exe)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => exit_ok(),
         Err(err) => {
             eprintln!("gitgo: {}", one_line(&err.to_string()));
-            ExitCode::from(2)
+            exit_error()
         }
     }
-}
-
-/// One line, with any control character left escaped: error text can quote
-/// a spec or a path.
-fn one_line(text: &str) -> String {
-    render::clean(&text.split_whitespace().collect::<Vec<_>>().join(" ")).into_owned()
 }
 
 /// The largest API description read unless `GITGO_MAX_SPEC_BYTES` says
@@ -511,17 +534,6 @@ fn check_root(path: &Path) -> Result<(), CliError> {
         })
 }
 
-fn write_stdout(text: &str) -> Result<(), CliError> {
-    let mut stdout = std::io::stdout().lock();
-    match stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
-        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => Err(CliError::Write(err)),
-        _ => Ok(()),
-    }
-}
-
 fn warn_file_errors(report: &ScanReport) {
     for error in &report.errors {
         let path = if error.path.is_empty() {
@@ -555,13 +567,13 @@ fn strict_failure(report: &ScanReport, strict: bool) -> Option<ExitCode> {
         render::plural(unreadable, "path", "paths"),
         render::plural(skipped, "source file was", "source files were"),
     );
-    Some(ExitCode::from(2))
+    Some(exit_error())
 }
 
 fn exit_code(worst: Option<Severity>, fail_on: FailOn) -> ExitCode {
     match (worst, fail_on.threshold()) {
-        (Some(worst), Some(threshold)) if worst >= threshold => ExitCode::from(1),
-        _ => ExitCode::SUCCESS,
+        (Some(worst), Some(threshold)) if worst >= threshold => exit_findings(),
+        _ => exit_ok(),
     }
 }
 
@@ -605,7 +617,7 @@ fn scan(args: &ScanArgs) -> Result<ExitCode, CliError> {
         let matched = gitgo_graphql::match_impacts_bounded(old, &diff, &usages);
         if !matched.is_complete() {
             eprintln!("gitgo: {}", graphql_cut(&matched));
-            return Ok(ExitCode::from(2));
+            return Ok(exit_error());
         }
         report.impacts = matched.impacts;
         if !unsure.is_empty() {
@@ -628,7 +640,12 @@ fn scan(args: &ScanArgs) -> Result<ExitCode, CliError> {
         reword(docs.as_ref(), &mut impact.change);
     }
     warn_file_errors(&report);
-    let output = match args.format {
+    let format = if args.json {
+        ScanFormat::Json
+    } else {
+        args.format
+    };
+    let output = match format {
         ScanFormat::Text => render::scan_text(&diff, &report),
         ScanFormat::Json => render::scan_json(&diff, &report)?,
         ScanFormat::Sarif => render::sarif(&args.path, &report)?,
@@ -641,7 +658,7 @@ fn scan(args: &ScanArgs) -> Result<ExitCode, CliError> {
             "gitgo: the model scan could not check every file: {}",
             gap.reason
         );
-        return Ok(ExitCode::from(2));
+        return Ok(exit_error());
     }
     if let Some(code) = strict_failure(&report, args.walk.strict) {
         return Ok(code);
@@ -887,7 +904,8 @@ fn diff(args: &DiffArgs) -> Result<ExitCode, CliError> {
     for change in &mut diff.changes {
         reword(docs.as_ref(), change);
     }
-    let output = match args.format {
+    let format = if args.json { Format::Json } else { args.format };
+    let output = match format {
         Format::Text => render::diff_text(&diff),
         Format::Json => render::diff_json(&diff)?,
     };
@@ -904,10 +922,11 @@ fn usages(args: &UsagesArgs) -> Result<ExitCode, CliError> {
     };
     let report = scan_repo(&args.path, &options, &NullSink);
     warn_file_errors(&report);
-    let output = match args.format {
+    let format = if args.json { Format::Json } else { args.format };
+    let output = match format {
         Format::Text => render::usages_text(&report),
         Format::Json => render::usages_json(&report)?,
     };
     write_stdout(&output)?;
-    Ok(strict_failure(&report, args.walk.strict).unwrap_or(ExitCode::SUCCESS))
+    Ok(strict_failure(&report, args.walk.strict).unwrap_or_else(exit_ok))
 }

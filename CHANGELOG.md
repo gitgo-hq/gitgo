@@ -4,6 +4,22 @@ Self-maintaining APIs. Verified upgrade PRs before prod breaks.
 
 All notable changes to GitGo are documented here.
 
+## v1.1.1 — 2026-12-09
+
+### Attribution & Co-Authoring
+- Enabled default GitGo co-author attribution (`Co-authored-by: gitgo-hq[bot] <365745435+gitgo-hq[bot]@users.noreply.github.com>`) on GitGo-aided merge train, conflict resolution, ship, and hosted upgrade PR commits so teams can see GitGo-aided commits directly in Git history (configurable via `[git] co_author = true` in `.gitgo/config.toml` or `--no-co-author`).
+- Added idempotent PR attribution footers and minimal GitGo-aided badges in the Dashboard commit and contributor views.
+
+### CLI Ergonomics & Architecture
+- Unified exit-code handling, `NO_COLOR`-aware terminal styling, JSON serialization, pluralization, and hardened Git execution in a shared CLI core (`cli_common`).
+- Added positional `[PATH]` support to `gitgo doctor` and `gitgo init`, and `--json` shorthand across `doctor`, `init`, `scan`, `diff`, `usages`, `bump`, `auth status`, and `replay`.
+- Improved `gitgo check` summaries for repositories with manifests but no lockfile, added actionable `hint:` next-step lines on blocking runs, and added `full` and `allowlist` parity to the MCP `gitgo_check` tool.
+
+### Security & Action Precision
+- Replaced Dockerfile `curl | sh` substring matching with a quote-aware `RUN` pipeline parser (eliminating false positives on `sha256sum`-verified installs while keeping real pipe-to-shell, exec-form, process-substitution, and `eval` catches strict).
+- Added fail-closed static constant-interpolation verification for Python `.exec(f"...")` and JS/TS SQL template literals, plus single-line quoted PEM stub filtering and camelCase secret assignment detection.
+- Fixed GitHub Action cross-platform shell edge cases on Windows (`RUNNER_TEMP` backslash handling in `awk`) and Linux (`stat -c` vs BSD `stat -f`).
+
 ## v1.1.0 — 2026-12-07
 
 ### Vendor upgrades

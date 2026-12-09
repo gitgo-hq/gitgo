@@ -16,7 +16,8 @@ use gitgo_mcp::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{CliError, Format, write_stdout};
+use crate::cli_common::{exit_findings, exit_gate, exit_ok, write_json, write_stdout};
+use crate::{CliError, Format};
 
 #[derive(Debug, Args)]
 pub(crate) struct AuthArgs {
@@ -45,6 +46,9 @@ enum AuthCommand {
     Status {
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
+        /// Shorthand for `--format json`.
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
         /// Check local configuration only without making a network request.
         #[arg(long)]
         offline: bool,
@@ -60,7 +64,11 @@ pub(crate) fn run(args: &AuthArgs) -> Result<ExitCode, CliError> {
             api_key_stdin,
             no_verify,
         } => login(url, *api_key_stdin, *no_verify),
-        AuthCommand::Status { format, offline } => status(*format, *offline),
+        AuthCommand::Status {
+            format,
+            json,
+            offline,
+        } => status(if *json { Format::Json } else { *format }, *offline),
         AuthCommand::Logout => logout(),
     }
 }
@@ -131,7 +139,7 @@ fn login(raw_url: &str, api_key_stdin: bool, no_verify: bool) -> Result<ExitCode
         "Connected GitGo account{org_note}.\n  API:    {url}\n  Key:    {}\n  Stored: {stored_in}\n\n`gitgo mcp` will now use this account automatically in Claude Code, Codex, Cursor, Windsurf, and Gemini CLI.\n",
         mask_key(&key),
     ))?;
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_ok())
 }
 
 #[allow(
@@ -171,7 +179,7 @@ fn status(format: Format, offline: bool) -> Result<ExitCode, CliError> {
             })
         };
         match format {
-            Format::Json => write_stdout(&format!("{}\n", serde_json::to_string_pretty(&report)?))?,
+            Format::Json => write_json(&report)?,
             Format::Text => {
                 if agent_keys.is_empty() {
                     write_stdout(
@@ -196,7 +204,7 @@ fn status(format: Format, offline: bool) -> Result<ExitCode, CliError> {
                 }
             }
         }
-        return Ok(ExitCode::from(1));
+        return Ok(exit_findings());
     };
 
     let (verified, org_id, tier, verify_error) = if offline {
@@ -220,7 +228,7 @@ fn status(format: Format, offline: bool) -> Result<ExitCode, CliError> {
     });
 
     match format {
-        Format::Json => write_stdout(&format!("{}\n", serde_json::to_string_pretty(&report)?))?,
+        Format::Json => write_json(&report)?,
         Format::Text => {
             use std::fmt::Write as _;
             let state = match verified {
@@ -254,11 +262,7 @@ fn status(format: Format, offline: bool) -> Result<ExitCode, CliError> {
             write_stdout(&text)?;
         }
     }
-    Ok(if verified == Some(false) {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(exit_gate(verified == Some(false)))
 }
 
 /// Terminal echo turned off with `stty -echo` while a key is typed, and on
@@ -302,7 +306,7 @@ fn logout() -> Result<ExitCode, CliError> {
     };
     text.push_str(env_key_note(std::env::var("GITGO_API_KEY").ok().as_deref()));
     write_stdout(&text)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_ok())
 }
 
 /// A note for `logout` when `GITGO_API_KEY` still holds a key.

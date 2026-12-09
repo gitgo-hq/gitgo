@@ -640,7 +640,10 @@ fn has_pem_private_key_header(trimmed: &str) -> bool {
                     let after_ch = trimmed.as_bytes().get(end_pos).copied();
                     let bare_quoted_const =
                         matches!(before_ch, Some(b'"' | b'\'' | b'`')) && before_ch == after_ch;
-                    if !bare_quoted_const && !is_anchored_regex_pem_pattern(trimmed, start) {
+                    if !bare_quoted_const
+                        && !is_anchored_regex_pem_pattern(trimmed, start)
+                        && !is_quoted_pem_stub_literal(trimmed, start, end_pos)
+                    {
                         return true;
                     }
                 }
@@ -649,6 +652,68 @@ fn has_pem_private_key_header(trimmed: &str) -> bool {
         from = after_begin;
     }
     false
+}
+
+/// Exempt single-line quoted documentation/test stub literals that carry no
+/// real key material:
+/// 1. Ellipsis placeholder (a quoted PEM header followed by `\n...`), ending at the matching quote.
+/// 2. Closed single-line stub (quoted PEM `BEGIN` + short stub + `END` on one line)
+///    where both `BEGIN` and `END` sit inside the same single-line quoted literal
+///    and the body between them has no contiguous base64 run of 32+ characters
+///    (the shortest real PEM private key is Ed25519 PKCS#8 at 64 base64 chars).
+///
+/// Multi-line PEM blocks, unclosed headers with non-ellipsis text, and any
+/// single-line PEM containing >= 32 contiguous base64 chars STILL BLOCK.
+fn is_quoted_pem_stub_literal(trimmed: &str, start: usize, end_pos: usize) -> bool {
+    let bytes = trimmed.as_bytes();
+    // Locate the enclosing quote opening immediately before `start` (allowing an
+    // escaped newline prefix like `b"\n-----BEGIN ..."` or `KEY='-----BEGIN ...'`).
+    let quote = match start.checked_sub(1).and_then(|i| bytes.get(i)).copied() {
+        Some(q @ (b'"' | b'\'' | b'`')) => q,
+        Some(b'n')
+            if start >= 3
+                && bytes[start - 2] == b'\\'
+                && matches!(bytes[start - 3], b'"' | b'\'' | b'`') =>
+        {
+            bytes[start - 3]
+        }
+        _ => return false,
+    };
+    let tail = &trimmed[end_pos..];
+    let Some(close_rel) = find_unescaped_quote(tail, quote) else {
+        return false;
+    };
+    let inside = &tail[..close_rel];
+    // Case 1: Ellipsis doc placeholder immediately after the header (`\n...`, `\\n...`, `...`).
+    let norm = inside.trim_start_matches(['\\', 'n', 'r', ' ']);
+    if norm == "..." {
+        return true;
+    }
+    // Case 2: Closed single-line stub (`-----END ...-----` inside the same quote)
+    // with no >= 32-char base64 run in the body.
+    if let Some(end_marker_pos) = inside.find("-----END ") {
+        let body = &inside[..end_marker_pos];
+        if !has_long_base64_run(body, 32) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_unescaped_quote(s: &str, quote: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn is_anchored_regex_pem_pattern(trimmed: &str, start: usize) -> bool {
@@ -1896,6 +1961,46 @@ DB_PASSWORD = \"unsuppressed_secret_112233\"
             scan_line(&spanning).is_some(),
             "missed spanning bypass: {spanning}"
         );
+    }
+
+    #[test]
+    fn pem_stub_literals_exempt_docs_and_short_tests_but_block_real_single_line_and_multiline_keys()
+    {
+        let begin = "-----BEGIN ";
+        let end = "PRIVATE KEY-----";
+
+        // Documentation/error ellipsis placeholders and closed tiny test stubs are NOT real keys.
+        for safe in [
+            format!("ASSERTION_PRIVATE_KEY='{begin}{end}\\n...'"),
+            format!("ASSERTION_PRIVATE_KEY='{begin}{end}\\nMII...\\n-----END {end}\\n'"),
+            format!("msg = \"wrap in quotes: KEY='{begin}{end}\\\\n...'\""),
+            format!("from_pem(\"{begin}RSA {end}\\nAAAA\\n-----END RSA {end}\")"),
+            format!("b\"\\n{begin}RSA {end}\\nabc\\n-----END RSA {end}\\n\""),
+        ] {
+            assert!(
+                scan_line(&safe).is_none(),
+                "false positive on PEM doc/test stub: {safe}"
+            );
+        }
+
+        // Adversarial real keys MUST STILL BLOCK:
+        // 1. Single-line closed PEM containing a real >= 32-char base64 key body (e.g. Ed25519 PKCS#8).
+        let ed25519_b64 = "MC4CAQAwBQYDK2VwBCIEIH7pQ8xR2vK9mN4wL1zT6jF3cB5hA0dE8gU7yS2qW1xP";
+        let single_line_real =
+            format!("const K = \"{begin}{end}\\n{ed25519_b64}\\n-----END {end}\";");
+        assert!(
+            scan_line(&single_line_real).is_some(),
+            "missed real single-line PEM key"
+        );
+        // 2. Unclosed single-line header with non-ellipsis content.
+        let unclosed_real = format!("const K = \"{begin}{end}\\nMC4CAQAw\";");
+        assert!(
+            scan_line(&unclosed_real).is_some(),
+            "missed unclosed PEM header"
+        );
+        // 3. Multi-line PEM block (even with short body on next line).
+        let multiline = format!("{begin}RSA {end}\nAAAA\n-----END RSA {end}\n");
+        assert_eq!(scan_content("src/key.pem", &multiline).len(), 1);
     }
 
     #[test]

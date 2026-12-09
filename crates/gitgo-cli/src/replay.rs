@@ -18,7 +18,8 @@ use gitgo_spec::Document;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{CliError, Format, read_spec, write_stdout};
+use crate::cli_common::{Style, exit_gate, plural, write_json, write_stdout};
+use crate::{CliError, Format, read_spec};
 
 const MAX_CASSETTE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FIXTURE_FILES: usize = 1000;
@@ -38,6 +39,9 @@ pub(crate) struct ReplayArgs {
     pub(crate) baseline: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     pub(crate) format: Format,
+    /// Shorthand for `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,20 +186,27 @@ pub(crate) fn run(args: &ReplayArgs) -> Result<ExitCode, CliError> {
         violations,
     };
 
-    match args.format {
-        Format::Json => {
-            let text = serde_json::to_string_pretty(&report)?;
-            write_stdout(&format!("{text}\n"))?;
-        }
+    let format = if args.json { Format::Json } else { args.format };
+    match format {
+        Format::Json => write_json(&report)?,
         Format::Text => {
+            let style = Style::stdout();
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "gitgo replay: {} interaction(s) across {} cassette(s) — {} passed, {} failed",
-                report.interactions_checked, report.cassettes_checked, report.passed, report.failed
+                "{} {} across {} — {} passed, {} failed",
+                style.bold("gitgo replay:"),
+                plural(report.interactions_checked, "interaction", "interactions"),
+                plural(report.cassettes_checked, "cassette", "cassettes"),
+                report.passed,
+                report.failed
             );
             for v in &report.violations {
-                let tag = if v.regression { "REGRESSION" } else { "DRIFT" };
+                let tag = if v.regression {
+                    style.red_bold("REGRESSION")
+                } else {
+                    style.yellow("DRIFT")
+                };
                 let _ = writeln!(
                     out,
                     "  [{tag}] {} {} ({} / {}) {}: {}",
@@ -216,11 +227,7 @@ pub(crate) fn run(args: &ReplayArgs) -> Result<ExitCode, CliError> {
     } else {
         report.failed > 0
     };
-    Ok(if should_fail {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(exit_gate(should_fail))
 }
 
 fn collect_fixture_files(path: &Path) -> Result<Vec<PathBuf>, CliError> {

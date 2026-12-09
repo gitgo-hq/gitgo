@@ -27,8 +27,12 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::cli_common::{
+    GitEnvPolicy, Style, canonical_dir, exit_gate, gitgo_cache_dir, hardened_git, hook_index_file,
+    plural, write_json, write_stdout,
+};
 use crate::render::clean;
-use crate::{CliError, ScanFormat, write_stdout};
+use crate::{CliError, ScanFormat};
 
 const OSV_QUERYBATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
 const OSV_VULN_URL_PREFIX: &str = "https://api.osv.dev/v1/vulns/";
@@ -45,32 +49,6 @@ const MAX_CHANGESET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHANGESET_BYTES_U64: u64 = 4 * 1024 * 1024;
 const MAX_CHANGESET_FILES: usize = 200;
 const MAX_DROPPED_SAMPLES: usize = 5;
-
-const GIT_SAFE_PINS: [&str; 23] = [
-    "--no-pager",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "safe.bareRepository=explicit",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.sshCommand=false",
-    "-c",
-    "protocol.file.allow=never",
-    "-c",
-    "protocol.http.allow=never",
-    "-c",
-    "protocol.https.allow=never",
-    "-c",
-    "protocol.ssh.allow=never",
-    "-c",
-    "protocol.ext.allow=never",
-    "-c",
-    "core.pager=cat",
-    "-c",
-    "core.attributesFile=/dev/null",
-];
 
 const CHECK_AFTER_HELP: &str = "\
 Allowlisting false positives:
@@ -97,45 +75,7 @@ Allowlisting false positives:
 /// ambient `GIT_*` environment variables, except the index git named for
 /// this run ([`hook_index_file`]).
 fn safe_git_command(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(&key);
-        }
-    }
-    if let Some(index) = hook_index_file() {
-        cmd.env("GIT_INDEX_FILE", index);
-    }
-    cmd.args(GIT_SAFE_PINS)
-        .current_dir(dir)
-        .env("LC_ALL", "C")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_PAGER", "cat");
-    cmd
-}
-
-/// `GIT_INDEX_FILE` as gitgo got it, made absolute against the directory
-/// it started in. Git sets it for a pre-commit hook: `git commit -a` and
-/// `git commit <path>` stage into a temporary index, so the staged changes
-/// are only there, not in `.git/index`.
-fn hook_index_file() -> Option<&'static Path> {
-    static INDEX: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    INDEX
-        .get_or_init(|| {
-            let raw = PathBuf::from(std::env::var_os("GIT_INDEX_FILE")?);
-            if raw.as_os_str().is_empty() {
-                None
-            } else if raw.is_absolute() {
-                Some(raw)
-            } else {
-                std::env::current_dir().ok().map(|cwd| cwd.join(raw))
-            }
-        })
-        .as_deref()
+    hardened_git(dir, GitEnvPolicy::ScrubAllExceptHookIndex)
 }
 
 /// Variables dropped from the advisory lookup's `curl`. Proxy and CA
@@ -329,22 +269,16 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode, CliError> {
         args.format
     };
     match format {
-        ScanFormat::Json => {
-            let text = serde_json::to_string_pretty(&report)?;
-            write_stdout(&format!("{text}\n"))?;
-        }
+        ScanFormat::Json => write_json(&report)?,
         ScanFormat::Sarif => {
             let sarif = gitgo_sec::sarif::to_sarif_with_notes(
                 env!("CARGO_PKG_VERSION"),
                 &report.findings,
                 &report.notes,
             );
-            let text = serde_json::to_string_pretty(&sarif)?;
-            write_stdout(&format!("{text}\n"))?;
+            write_json(&sarif)?;
         }
-        ScanFormat::Text => {
-            write_stdout(&render_text(&report))?;
-        }
+        ScanFormat::Text => write_stdout(&render_text(&report))?,
     }
 
     let failed = match args.fail_on {
@@ -352,11 +286,7 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode, CliError> {
         CheckFailOn::Warn => report.blocking > 0 || report.warnings > 0,
         CheckFailOn::Never => false,
     };
-    Ok(if failed {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(exit_gate(failed))
 }
 
 #[allow(
@@ -375,16 +305,7 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
     let run_deps = args.deps || !explicit_any;
     let run_api = args.api || !explicit_any;
 
-    let root = args.path.canonicalize().map_err(|source| CliError::Root {
-        path: args.path.display().to_string(),
-        source,
-    })?;
-    if !root.is_dir() {
-        return Err(CliError::Git(format!(
-            "`{}` is not a directory",
-            args.path.display()
-        )));
-    }
+    let root = canonical_dir(&args.path)?;
     if let Some(ref base) = args.base
         && (base.is_empty() || base.starts_with('-'))
     {
@@ -1543,12 +1464,28 @@ fn changeset_lines<'a>(base: Option<&'a str>, text: &'a str) -> Vec<(usize, &'a 
 
 fn push_security_gate_hits(
     hits: Vec<security_gate::SecurityHit>,
+    lines: Option<&[&str]>,
     only_non_suppressible: bool,
     seen: &mut HashSet<(String, String, usize, String)>,
     findings: &mut Vec<Finding>,
 ) {
     for ch in hits {
         if only_non_suppressible && !is_non_suppressible_rule(&ch.rule_code) {
+            continue;
+        }
+        if let Some(file_lines) = lines
+            && matches!(
+                ch.rule_code.as_str(),
+                "sec:shell_injection" | "sec:sql_injection"
+            )
+            && gitgo_sec::const_eval::is_provably_constant_interpolation(
+                &ch.path,
+                file_lines,
+                ch.line,
+                &ch.rule_code,
+                &ch.detail,
+            )
+        {
             continue;
         }
         let sev = match ch.severity {
@@ -1585,6 +1522,7 @@ fn scan_changeset_security_lines(
     } else {
         gitgo_sec::strip_rust_cfg_test(rel, head)
     };
+    let scan_lines: Vec<&str> = scan_text.lines().collect();
     let hits = security_gate::scan_lines_with_policy(
         rel,
         changeset_lines(base, &scan_text),
@@ -1592,7 +1530,7 @@ fn scan_changeset_security_lines(
         true,
         false,
     );
-    push_security_gate_hits(hits, is_test, seen, findings);
+    push_security_gate_hits(hits, Some(&scan_lines), is_test, seen, findings);
     // Non-suppressible rules (e.g. Trojan Source BiDi controls) must still be
     // enforced inside stripped Rust `#[cfg(test)]` blocks.
     if matches!(scan_text, std::borrow::Cow::Owned(_)) {
@@ -1603,7 +1541,7 @@ fn scan_changeset_security_lines(
             true,
             false,
         );
-        push_security_gate_hits(raw_hits, true, seen, findings);
+        push_security_gate_hits(raw_hits, None, true, seen, findings);
     }
 }
 
@@ -1940,9 +1878,29 @@ fn drop_allowed_gate_secrets(
         return;
     }
     let lines: Vec<&str> = content.lines().collect();
+    let real_pem_lines: Option<HashSet<usize>> = findings
+        .iter()
+        .any(|f| f.path == clean_rel && is_gate_secret(f) && f.detail.contains("private key"))
+        .then(|| {
+            gitgo_sec::secrets::scan_pem_private_keys(rel, content)
+                .into_iter()
+                .map(|hit| hit.line)
+                .collect()
+        });
     findings.retain(|f| {
         if f.path != clean_rel || !is_gate_secret(f) {
             return true;
+        }
+        if f.detail.contains("private key")
+            && let Some(ref pem_lines) = real_pem_lines
+        {
+            if let Some(n) = parse_line_hint(&f.detail) {
+                if !pem_lines.contains(&n) {
+                    return false;
+                }
+            } else if pem_lines.is_empty() {
+                return false;
+            }
         }
         if let Some(n) = parse_line_hint(&f.detail) {
             let Some(line) = lines.get(n.saturating_sub(1)) else {
@@ -2090,6 +2048,8 @@ fn run_git_gate(
     };
     let rep = gate::check_scope_in(&repo, &policy, scope, sub)
         .map_err(|e| CliError::Git(format!("the git checks did not finish: {e}")))?;
+    let mut const_eval_cache: HashMap<String, Option<String>> = HashMap::new();
+    let git_top = git_root.unwrap_or(root);
     for p in rep.problems {
         let (path, repo_rel) = match (p.path, sub) {
             (None, _) => (".".to_owned(), ".".to_owned()),
@@ -2124,6 +2084,21 @@ fn run_git_gate(
             GateSeverity::Warn => SecSeverity::Warn,
         };
         let line = parse_line_hint(&p_detail).unwrap_or(1);
+        if matches!(p.code.as_str(), "sec:shell_injection" | "sec:sql_injection")
+            && let Some(text) =
+                read_gate_file_text(&mut const_eval_cache, root, git_top, &path, &repo_rel, args)
+        {
+            let file_lines: Vec<&str> = text.lines().collect();
+            if gitgo_sec::const_eval::is_provably_constant_interpolation(
+                &path,
+                &file_lines,
+                line,
+                &p.code,
+                &p_detail,
+            ) {
+                continue;
+            }
+        }
         let title = gitgo_merge::security_gate::builtin_rules()
             .iter()
             .find(|r| r.code == p.code)
@@ -2153,6 +2128,40 @@ fn run_git_gate(
         );
     }
     Ok((rep.files_checked, Some(repo)))
+}
+
+/// Lazily reads bounded UTF-8/UTF-16 text for a file flagged by the git gate
+/// so static constant-interpolation verification has exact parity across
+/// working-tree, `--staged`, `--base`, and `--full` scans.
+fn read_gate_file_text<'a>(
+    cache: &'a mut HashMap<String, Option<String>>,
+    root: &Path,
+    git_top: &Path,
+    path: &str,
+    repo_rel: &str,
+    args: &CheckArgs,
+) -> Option<&'a str> {
+    if !cache.contains_key(repo_rel) {
+        let bytes = if args.staged {
+            match git_read_blob_bounded(git_top, &format!(":0:{repo_rel}")) {
+                Ok(Blob::Bytes(b)) => Some(b),
+                _ => None,
+            }
+        } else if args.base.is_some() {
+            match git_read_blob_bounded(git_top, &format!("HEAD:{repo_rel}")) {
+                Ok(Blob::Bytes(b)) => Some(b),
+                _ => None,
+            }
+        } else {
+            read_file_bounded(&root.join(path), MAX_SCAN_FILE_BYTES).ok()
+        };
+        let text = bytes.and_then(|b| match decode_scannable_bytes(path, &b) {
+            ScannedContent::Text { text, .. } => Some(text),
+            ScannedContent::EmbeddedNul { .. } | ScannedContent::Binary => None,
+        });
+        cache.insert(repo_rel.to_owned(), text);
+    }
+    cache.get(repo_rel).and_then(Option::as_deref)
 }
 
 #[allow(
@@ -2723,7 +2732,10 @@ fn scan_tree(
                 ".",
                 1,
                 "Merge gate finding",
-                &format!("contains {nm_count} path(s) under node_modules"),
+                &format!(
+                    "contains {} under node_modules",
+                    plural(nm_count, "path", "paths")
+                ),
                 false,
                 seen,
                 findings,
@@ -3064,6 +3076,18 @@ fn push_full_security_hits(
         if only_non_suppressible && !is_non_suppressible_rule(&ch.rule_code) {
             continue;
         }
+        if matches!(
+            ch.rule_code.as_str(),
+            "sec:shell_injection" | "sec:sql_injection"
+        ) && gitgo_sec::const_eval::is_provably_constant_interpolation(
+            &ch.path,
+            lines,
+            ch.line,
+            &ch.rule_code,
+            &ch.detail,
+        ) {
+            continue;
+        }
         if !is_non_suppressible_rule(&ch.rule_code)
             && !config.security.allow_patterns.is_empty()
             && (matches_allow_pattern(&ch.detail, &config.security.allow_patterns)
@@ -3343,9 +3367,10 @@ fn push_coverage_findings(
             .map(String::as_str)
             .collect();
         let mut detail = format!(
-            "{} text file(s) over {} KiB were not checked: {}",
-            too_large.len(),
+            "{} over {} KiB {} not checked: {}",
+            plural(too_large.len(), "text file", "text files"),
             MAX_SCAN_FILE_BYTES / 1024,
+            if too_large.len() == 1 { "was" } else { "were" },
             shown.join(", ")
         );
         let more = too_large.len().saturating_sub(shown.len());
@@ -4179,16 +4204,7 @@ fn pick_fixed_version(
 }
 
 fn osv_cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|h| h.join(".cache"))
-        })?;
-    Some(base.join("gitgo").join("osv"))
+    gitgo_cache_dir("osv")
 }
 
 fn load_cached_osv_json(id: &str) -> Option<Value> {
@@ -4742,7 +4758,12 @@ fn note_osv_hydration_gaps(res: &OsvQueryResult, notes: &mut Vec<String>) {
     let failed = res.unhydrated.saturating_sub(res.hydration_truncated);
     if failed > 0 {
         notes.push(format!(
-            "{failed} OSV advisory detail lookup(s) failed; their severity is unknown and counts as high"
+            "{} failed; their severity is unknown and counts as high",
+            plural(
+                failed,
+                "OSV advisory detail lookup",
+                "OSV advisory detail lookups"
+            )
         ));
     }
 }
@@ -5369,9 +5390,9 @@ fn render_changeset_summary(out: &mut String, report: &CheckReport) {
         let total_lines: usize = report.dropped_edits.iter().map(|d| d.dropped_lines).sum();
         let _ = writeln!(
             out,
-            "  dropped_edits: {} file(s), {} target line(s) overwritten",
-            report.dropped_edits.len(),
-            total_lines
+            "  dropped_edits: {}, {} overwritten",
+            plural(report.dropped_edits.len(), "file", "files"),
+            plural(total_lines, "target line", "target lines")
         );
     }
     if !report.api_changes.is_empty() {
@@ -5387,8 +5408,8 @@ fn render_changeset_summary(out: &mut String, report: &CheckReport) {
             .count();
         let _ = writeln!(
             out,
-            "  api_changes: {} change(s) ({br} breaking, {rk} risky)",
-            report.api_changes.len()
+            "  api_changes: {} ({br} breaking, {rk} risky)",
+            plural(report.api_changes.len(), "change", "changes")
         );
     }
 }
@@ -5514,7 +5535,8 @@ fn render_grouped_dep_advisories(out: &mut String, advisories: &[DepAdvisory]) {
             if hidden > 0 {
                 let _ = writeln!(
                     out,
-                    "    ... and {hidden} more advisory(ies) (run with `--json` for full list)"
+                    "    ... and {} (run with `--json` for full list)",
+                    plural(hidden, "more advisory", "more advisories")
                 );
             }
         }
@@ -5526,8 +5548,14 @@ fn render_grouped_dep_advisories(out: &mut String, advisories: &[DepAdvisory]) {
     reason = "formats unified text summary across security, grouped deps, and API findings"
 )]
 fn render_text(report: &CheckReport) -> String {
+    let style = Style::stdout();
     let mut out = String::new();
-    let _ = writeln!(out, "gitgo check: {}", clean(&report.path));
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("gitgo check:"),
+        clean(&report.path)
+    );
     if let Some(ref vcs) = report.vcs_kind {
         if let Some(ref cid) = report.changeset_id {
             let _ = writeln!(out, "  changeset: vcs={} id={}", clean(vcs), clean(cid));
@@ -5559,22 +5587,18 @@ fn render_text(report: &CheckReport) -> String {
             .count();
         let _ = writeln!(
             out,
-            "  security: {} {} scanned, {} blocking, {} warning",
-            report.files_scanned,
-            if report.files_scanned == 1 {
-                "file"
-            } else {
-                "files"
-            },
+            "  security: {} scanned, {} blocking, {}",
+            plural(report.files_scanned, "file", "files"),
             sec_blocking,
-            sec_warnings
+            plural(sec_warnings, "warning", "warnings")
         );
     }
     if let Some(ref deps) = report.dependencies {
+        let offline_suffix = if report.offline { " (offline)" } else { "" };
         if let Some(ref delta) = deps.delta {
             let _ = writeln!(
                 out,
-                "  deps: {} changed {}, +{} introduced, -{} fixed, {} preexisting{}",
+                "  deps: {} changed {}, +{} introduced, -{} fixed, {} preexisting{offline_suffix}",
                 delta.changed_lockfiles,
                 if delta.changed_lockfiles == 1 {
                     "lockfile"
@@ -5584,32 +5608,32 @@ fn render_text(report: &CheckReport) -> String {
                 delta.introduced,
                 delta.fixed,
                 delta.preexisting,
-                if report.offline { " (offline)" } else { "" }
             );
         } else {
-            let _ = writeln!(
-                out,
-                "  deps: {} {}, {} {}, {} {}{}",
-                deps.manifests,
-                if deps.manifests == 1 {
-                    "manifest/lockfile"
-                } else {
-                    "manifests/lockfiles"
-                },
-                deps.packages,
-                if deps.packages == 1 {
-                    "package"
-                } else {
-                    "packages"
-                },
-                deps.advisories.len(),
-                if deps.advisories.len() == 1 {
-                    "advisory"
-                } else {
-                    "advisories"
-                },
-                if report.offline { " (offline)" } else { "" }
-            );
+            let declared_without_lockfile: usize = if deps.packages == 0
+                && !deps.manifest_summaries.is_empty()
+                && deps.manifest_summaries.iter().all(|m| !m.lockfile)
+            {
+                deps.manifest_summaries.iter().map(|m| m.dependencies).sum()
+            } else {
+                0
+            };
+            if declared_without_lockfile > 0 {
+                let _ = writeln!(
+                    out,
+                    "  deps: {} ({declared_without_lockfile} declared, no lockfile — pin with a lockfile for advisory checks), {}{offline_suffix}",
+                    plural(deps.manifests, "manifest", "manifests"),
+                    plural(deps.advisories.len(), "advisory", "advisories"),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  deps: {}, {}, {}{offline_suffix}",
+                    plural(deps.manifests, "manifest/lockfile", "manifests/lockfiles"),
+                    plural(deps.packages, "package", "packages"),
+                    plural(deps.advisories.len(), "advisory", "advisories"),
+                );
+            }
         }
     }
     if report.api_checked {
@@ -5638,7 +5662,8 @@ fn render_text(report: &CheckReport) -> String {
         if api_blocking > 0 || api_warnings > 0 {
             let _ = writeln!(
                 out,
-                "  apis: {vendor_str} ({api_blocking} blocking, {api_warnings} warning)"
+                "  apis: {vendor_str} ({api_blocking} blocking, {})",
+                plural(api_warnings, "warning", "warnings")
             );
         } else {
             let _ = writeln!(out, "  apis: {vendor_str}");
@@ -5660,13 +5685,17 @@ fn render_text(report: &CheckReport) -> String {
             by_file.entry(f.path.as_str()).or_default().push(f);
         }
         for (path, items) in by_file {
-            let _ = writeln!(out, "{}:", clean(path));
+            let clean_path = clean(path);
+            let _ = writeln!(out, "{}:", style.bold(&clean_path));
             for f in items {
+                let sev = match f.severity {
+                    SecSeverity::Block => style.red_bold(f.severity.as_str()),
+                    SecSeverity::Warn => style.yellow(f.severity.as_str()),
+                };
                 if f.rule_code == "dep:lockfile_without_manifest" {
                     let _ = writeln!(
                         out,
-                        "  [{}] ({}): {} — {}",
-                        f.severity.as_str(),
+                        "  [{sev}] ({}): {} — {}",
                         clean(&f.rule_code),
                         clean(&f.title),
                         clean(&f.detail)
@@ -5674,8 +5703,7 @@ fn render_text(report: &CheckReport) -> String {
                 } else {
                     let _ = writeln!(
                         out,
-                        "  [{}] line {} ({}): {} — {}",
-                        f.severity.as_str(),
+                        "  [{sev}] line {} ({}): {} — {}",
                         f.line,
                         clean(&f.rule_code),
                         clean(&f.title),
@@ -5695,8 +5723,15 @@ fn render_text(report: &CheckReport) -> String {
     if !report.notes.is_empty() {
         let _ = writeln!(out);
         for note in &report.notes {
-            let _ = writeln!(out, "note: {}", clean(note));
+            let _ = writeln!(out, "{} {}", style.dim("note:"), clean(note));
         }
+    }
+    if report.blocking > 0 {
+        let _ = writeln!(
+            out,
+            "\n{} fix blocking findings above, or allowlist verified false positives via `--allowlist` or `.gitgo/config.toml` (see `gitgo check --help`).",
+            style.cyan("hint:")
+        );
     }
     if let Some(line) = crate::badge::check_line(report.blocking, report.warnings) {
         let _ = writeln!(out, "\n{line}");
@@ -6818,11 +6853,11 @@ mod tests {
         };
         let rendered = render_text(&report);
         assert!(
-            rendered.contains("security: 0 files scanned, 0 blocking, 0 warning"),
+            rendered.contains("security: 0 files scanned, 0 blocking, 0 warnings"),
             "api:* must not be counted under security: {rendered}"
         );
         assert!(
-            rendered.contains("apis: none detected (1 blocking, 0 warning)"),
+            rendered.contains("apis: none detected (1 blocking, 0 warnings)"),
             "api findings should be counted under apis: {rendered}"
         );
         assert!(
@@ -6836,7 +6871,7 @@ mod tests {
         }
         let singular_rendered = render_text(&singular_report);
         assert!(
-            singular_rendered.contains("security: 1 file scanned, 0 blocking, 0 warning"),
+            singular_rendered.contains("security: 1 file scanned, 0 blocking, 0 warnings"),
             "singular file wording missing: {singular_rendered}"
         );
         assert!(

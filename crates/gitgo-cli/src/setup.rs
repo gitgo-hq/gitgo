@@ -11,25 +11,39 @@ use gitgo_merge::snapshot::{self, Snapshot, SnapshotOptions};
 use gitgo_merge::{Policy, Repo};
 use serde::Serialize;
 
-use crate::{CliError, Format, write_stdout};
+use crate::cli_common::{
+    Style, exit_gate, exit_ok, plural, resolve_repo_path, write_json, write_stdout,
+};
+use crate::{CliError, Format};
 
 #[derive(Debug, Args)]
 pub(crate) struct DoctorArgs {
-    /// Repository directory to inspect (optional: outside a git repo, only
-    /// tool versions and agent MCP registrations are checked).
-    #[arg(long, default_value = ".")]
-    pub(crate) repo: PathBuf,
+    /// Repository directory to inspect (equivalent to passing positional PATH).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) repo: Option<PathBuf>,
+    /// Repository directory to inspect (defaults to `.` when `--repo` is not passed).
+    #[arg(value_name = "PATH", conflicts_with = "repo")]
+    pub(crate) path: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     pub(crate) format: Format,
+    /// Shorthand for `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct InitArgs {
-    /// Repository directory to initialize.
-    #[arg(long, default_value = ".")]
-    pub(crate) repo: PathBuf,
+    /// Repository directory to initialize (equivalent to passing positional PATH).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) repo: Option<PathBuf>,
+    /// Repository directory to initialize (defaults to `.` when `--repo` is not passed).
+    #[arg(value_name = "PATH", conflicts_with = "repo")]
+    pub(crate) path: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     pub(crate) format: Format,
+    /// Shorthand for `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    pub(crate) json: bool,
     /// Show what `gitgo init` would do without creating files or snapshots.
     #[arg(long)]
     pub(crate) dry_run: bool,
@@ -138,22 +152,15 @@ Register GitGo with your coding agent over MCP:
 ";
 
 pub(crate) fn doctor(args: &DoctorArgs) -> Result<ExitCode, CliError> {
+    let repo_path = resolve_repo_path(args.repo.as_ref(), args.path.as_ref());
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let report = collect_doctor(&args.repo, home.as_deref());
-    match args.format {
-        Format::Json => {
-            let text = serde_json::to_string_pretty(&report)?;
-            write_stdout(&format!("{text}\n"))?;
-        }
-        Format::Text => {
-            write_stdout(&render_doctor(&report))?;
-        }
+    let report = collect_doctor(repo_path, home.as_deref());
+    let format = if args.json { Format::Json } else { args.format };
+    match format {
+        Format::Json => write_json(&report)?,
+        Format::Text => write_stdout(&render_doctor(&report))?,
     }
-    Ok(if report.git_ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
+    Ok(exit_gate(!report.git_ok))
 }
 
 #[allow(
@@ -161,16 +168,17 @@ pub(crate) fn doctor(args: &DoctorArgs) -> Result<ExitCode, CliError> {
     reason = "initializes .gitgo/ directory, config.toml, snapshot, and MCP onboarding steps"
 )]
 pub(crate) fn init(args: &InitArgs) -> Result<ExitCode, CliError> {
-    if !args.repo.is_dir() {
+    let repo_path = resolve_repo_path(args.repo.as_ref(), args.path.as_ref());
+    if !repo_path.is_dir() {
         return Err(CliError::Git(format!(
-            "{}: no such directory (pass --repo with a path inside a git repository)",
-            args.repo.display()
+            "{}: no such directory (pass a PATH or --repo inside a git repository)",
+            repo_path.display()
         )));
     }
-    let repo = Repo::open(&args.repo).map_err(|e| match e {
+    let repo = Repo::open(repo_path).map_err(|e| match e {
         gitgo_merge::Error::Git(m) if m.contains("not a git repository") => CliError::Git(format!(
-            "{} is not inside a git repository (pass --repo with a path inside one)",
-            args.repo.display()
+            "{} is not inside a git repository (pass a PATH or --repo inside one)",
+            repo_path.display()
         )),
         other => CliError::Git(other.to_string()),
     })?;
@@ -293,16 +301,12 @@ pub(crate) fn init(args: &InitArgs) -> Result<ExitCode, CliError> {
         next_steps,
     };
 
-    match args.format {
-        Format::Json => {
-            let text = serde_json::to_string_pretty(&report)?;
-            write_stdout(&format!("{text}\n"))?;
-        }
-        Format::Text => {
-            write_stdout(&render_init(&report))?;
-        }
+    let format = if args.json { Format::Json } else { args.format };
+    match format {
+        Format::Json => write_json(&report)?,
+        Format::Text => write_stdout(&render_init(&report))?,
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_ok())
 }
 
 #[allow(
@@ -365,13 +369,23 @@ fn collect_doctor(repo_path: &Path, home: Option<&Path>) -> DoctorReport {
 
             if stale_scratch_files > 0 {
                 warnings.push(format!(
-                    "{stale_scratch_files} stale snapshot scratch file(s) in {}/gitgo-merge (next `gitgo merge snapshot` cleans them automatically).",
+                    "{} in {}/gitgo-merge (next `gitgo merge snapshot` cleans them automatically).",
+                    plural(
+                        stale_scratch_files,
+                        "stale snapshot scratch file",
+                        "stale snapshot scratch files"
+                    ),
                     repo.common_dir().display()
                 ));
             }
             if dirty_overlaps > 0 {
                 warnings.push(format!(
-                    "{dirty_overlaps} uncommitted file overlap(s) across worktrees/branches; run `gitgo merge status`."
+                    "{} across worktrees/branches; run `gitgo merge status`.",
+                    plural(
+                        dirty_overlaps,
+                        "uncommitted file overlap",
+                        "uncommitted file overlaps"
+                    )
                 ));
             }
             Some(RepoDoctor {
@@ -703,40 +717,9 @@ fn extract_hardcoded_repo(cmd: &str) -> Option<String> {
     }
 }
 
-fn render_doctor(r: &DoctorReport) -> String {
-    let mut s = String::new();
-    let _ = writeln!(s, "gitgo {}", r.gitgo_version);
-    if let Some(bin) = &r.gitgo_binary {
-        let _ = writeln!(s, "  binary: {bin}");
-    }
-    match &r.git_version {
-        Some(v) => {
-            let status = if r.git_ok {
-                "ok"
-            } else {
-                "too old (need >= 2.42)"
-            };
-            let _ = writeln!(s, "  git:    {v} [{status}]");
-        }
-        None => {
-            let _ = writeln!(s, "  git:    not found");
-        }
-    }
-    if r.cloud_auth.configured {
-        let api = r.cloud_auth.api_url.as_deref().unwrap_or("unknown");
-        let key = r.cloud_auth.key_masked.as_deref().unwrap_or("***");
-        let src = r.cloud_auth.source.unwrap_or("unknown");
-        let _ = writeln!(s, "  cloud:  configured ({api}, {key} via {src})");
-    } else if let Some(err) = &r.cloud_auth.error {
-        let _ = writeln!(s, "  cloud:  error ({err})");
-    } else {
-        let _ = writeln!(
-            s,
-            "  cloud:  not connected (local-only mode; run `gitgo auth login` for Cloud MCP tools)"
-        );
-    }
+fn render_doctor_repo(s: &mut String, r: &DoctorReport, style: Style) {
     if let Some(repo) = &r.repo {
-        let _ = writeln!(s, "\nRepository: {}", repo.root);
+        let _ = writeln!(s, "\n{} {}", style.bold("Repository:"), repo.root);
         let _ = writeln!(
             s,
             "  branch:          {}",
@@ -746,9 +729,9 @@ fn render_doctor(r: &DoctorReport) -> String {
             s,
             "  .gitgo/:         {}",
             if repo.gitgo_dir {
-                "present"
+                style.green("present")
             } else {
-                "not initialized"
+                style.dim("not initialized")
             }
         );
         let _ = writeln!(s, "  dirty worktrees: {}", repo.dirty_worktrees);
@@ -757,16 +740,74 @@ fn render_doctor(r: &DoctorReport) -> String {
         if repo.stale_scratch_files > 0 {
             let _ = writeln!(s, "  stale scratch:   {}", repo.stale_scratch_files);
         }
+    } else if r
+        .warnings
+        .iter()
+        .any(|w| w.contains("blocked by gitgo merge safety check"))
+    {
+        let _ = writeln!(
+            s,
+            "\n{} {}",
+            style.bold("Repository:"),
+            style.yellow("unavailable (blocked by safety check — see Warnings)")
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "\n{} {}",
+            style.bold("Repository:"),
+            style.dim("none (not inside a git repository)")
+        );
     }
+}
+
+fn render_doctor(r: &DoctorReport) -> String {
+    let style = Style::stdout();
+    let mut s = String::new();
+    let _ = writeln!(s, "{}", style.bold(&format!("gitgo {}", r.gitgo_version)));
+    if let Some(bin) = &r.gitgo_binary {
+        let _ = writeln!(s, "  binary: {bin}");
+    }
+    match &r.git_version {
+        Some(v) => {
+            let status = if r.git_ok {
+                style.green("ok")
+            } else {
+                style.red_bold("too old (need >= 2.42)")
+            };
+            let _ = writeln!(s, "  git:    {v} [{status}]");
+        }
+        None => {
+            let _ = writeln!(s, "  git:    {}", style.red_bold("not found"));
+        }
+    }
+    if r.cloud_auth.configured {
+        let api = r.cloud_auth.api_url.as_deref().unwrap_or("unknown");
+        let key = r.cloud_auth.key_masked.as_deref().unwrap_or("***");
+        let src = r.cloud_auth.source.unwrap_or("unknown");
+        let _ = writeln!(
+            s,
+            "  cloud:  {} ({api}, {key} via {src})",
+            style.green("configured")
+        );
+    } else if let Some(err) = &r.cloud_auth.error {
+        let _ = writeln!(s, "  cloud:  {} ({err})", style.yellow("error"));
+    } else {
+        let _ = writeln!(
+            s,
+            "  cloud:  not connected (local-only mode; run `gitgo auth login` for Cloud MCP tools)"
+        );
+    }
+    render_doctor_repo(&mut s, r, style);
     if !r.agents.is_empty() {
-        let _ = writeln!(s, "\nCoding agent MCP configs:");
+        let _ = writeln!(s, "\n{}", style.bold("Coding agent MCP configs:"));
         for a in &r.agents {
             let state = if a.gitgo_mcp_registered {
-                "registered"
+                style.green("registered")
             } else if a.detected {
-                "detected (not registered)"
+                style.yellow("detected (not registered)")
             } else {
-                "not installed"
+                style.dim("not installed")
             };
             let _ = writeln!(s, "  {:<13} {state}", a.agent);
         }
@@ -777,16 +818,16 @@ fn render_doctor(r: &DoctorReport) -> String {
             (true, None) => "configured".to_owned(),
             (true, Some(p)) => format!("configured (hardcoded to {p})"),
         };
-        let _ = writeln!(s, "\nClaude snapshot hook: {state}");
+        let _ = writeln!(s, "\n{} {state}", style.bold("Claude snapshot hook:"));
     }
     if !r.warnings.is_empty() {
-        let _ = writeln!(s, "\nWarnings:");
+        let _ = writeln!(s, "\n{}", style.yellow("Warnings:"));
         for w in &r.warnings {
             let _ = writeln!(s, "  - {w}");
         }
     }
     if !r.next_steps.is_empty() {
-        let _ = writeln!(s, "\nNext steps:");
+        let _ = writeln!(s, "\n{}", style.cyan("Next steps:"));
         for step in &r.next_steps {
             let _ = writeln!(s, "  - {step}");
         }
@@ -795,9 +836,14 @@ fn render_doctor(r: &DoctorReport) -> String {
 }
 
 fn render_init(r: &InitReport) -> String {
+    let style = Style::stdout();
     let mut s = String::new();
     let prefix = if r.dry_run { "[dry-run] " } else { "" };
-    let _ = writeln!(s, "{prefix}gitgo init: {}", r.repo);
+    let _ = writeln!(
+        s,
+        "{}",
+        style.bold(&format!("{prefix}gitgo init: {}", r.repo))
+    );
     if r.created_gitgo_dir {
         let _ = writeln!(
             s,
@@ -1023,8 +1069,10 @@ mod tests {
         // `init` must fail cleanly if `.gitgo` is a regular file, not a directory.
         std::fs::write(dir.join(".gitgo"), "not a dir\n").unwrap();
         let err = init(&InitArgs {
-            repo: dir.clone(),
+            repo: Some(dir.clone()),
+            path: None,
             format: Format::Json,
+            json: false,
             dry_run: true,
         })
         .unwrap_err();
@@ -1046,8 +1094,10 @@ mod tests {
         // `init` outside a git repository fails with a clear guidance message instead of raw git stderr.
         let non_repo = scratch("non-repo");
         let non_repo_err = init(&InitArgs {
-            repo: non_repo.clone(),
+            repo: Some(non_repo.clone()),
+            path: None,
             format: Format::Text,
+            json: false,
             dry_run: true,
         })
         .unwrap_err();
@@ -1213,8 +1263,10 @@ mod tests {
         std::fs::write(pnpm_dir.join("pnpm-lock.yaml"), "lockfileVersion: '6.0'\n").unwrap();
         init_git(&pnpm_dir);
         let _ = init(&InitArgs {
-            repo: pnpm_dir.clone(),
+            repo: Some(pnpm_dir.clone()),
+            path: None,
             format: Format::Json,
+            json: false,
             dry_run: false,
         })
         .expect("init pnpm repo");
@@ -1242,8 +1294,10 @@ mod tests {
         std::fs::write(stub_dir.join("package-lock.json"), "{}\n").unwrap();
         init_git(&stub_dir);
         let _ = init(&InitArgs {
-            repo: stub_dir.clone(),
+            repo: Some(stub_dir.clone()),
+            path: None,
             format: Format::Json,
+            json: false,
             dry_run: false,
         })
         .expect("init stub repo");
@@ -1275,8 +1329,10 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
 
         let _ = init(&InitArgs {
-            repo: dir.clone(),
+            repo: Some(dir.clone()),
+            path: None,
             format: Format::Json,
+            json: false,
             dry_run: false,
         })
         .expect("init unborn master repo");

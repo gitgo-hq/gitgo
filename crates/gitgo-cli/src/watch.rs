@@ -17,7 +17,8 @@ use ignore::WalkBuilder;
 use serde::Serialize;
 
 use crate::check::{self, CheckArgs, CheckFailOn, CheckReport};
-use crate::{CliError, ScanFormat, write_stdout};
+use crate::cli_common::{Style, canonical_dir, exit_gate, plural, write_stdout};
+use crate::{CliError, ScanFormat};
 
 const MAX_WATCHED_FILES: usize = 10_000;
 
@@ -207,13 +208,16 @@ fn emit_cycle(
         let line = serde_json::to_string(&ev)?;
         write_stdout(&format!("{line}\n"))?;
     } else {
+        let style = Style::stdout();
         let mut out = String::new();
+        let header = format!("[gitgo watch #{cycle}]");
         let _ = writeln!(
             out,
-            "[gitgo watch #{cycle}] {} files scanned — {} blocking, {} warning(s) (+{} new, -{} resolved)",
-            report.files_scanned,
+            "{} {} scanned — {} blocking, {} (+{} new, -{} resolved)",
+            style.bold(&header),
+            plural(report.files_scanned, "file", "files"),
             report.blocking,
-            report.warnings,
+            plural(report.warnings, "warning", "warnings"),
             added.len(),
             resolved
         );
@@ -223,10 +227,13 @@ fn emit_cycle(
             added
         };
         for f in to_show {
+            let sev = match f.severity {
+                gitgo_sec::Severity::Block => style.red_bold(f.severity.as_str()),
+                gitgo_sec::Severity::Warn => style.yellow(f.severity.as_str()),
+            };
             let _ = writeln!(
                 out,
-                "  [{}] {}:{} {} — {}",
-                f.severity.as_str(),
+                "  [{sev}] {}:{} {} — {}",
                 crate::render::clean(&f.path),
                 f.line,
                 crate::render::clean(&f.rule_code),
@@ -253,16 +260,7 @@ fn load_watch_ignores(root: &Path, toplevel: Option<&Path>) -> Vec<String> {
 }
 
 pub(crate) fn run(args: &WatchArgs) -> Result<ExitCode, CliError> {
-    let root = args.path.canonicalize().map_err(|source| CliError::Root {
-        path: args.path.display().to_string(),
-        source,
-    })?;
-    if !root.is_dir() {
-        return Err(CliError::Git(format!(
-            "`{}` is not a directory",
-            args.path.display()
-        )));
-    }
+    let root = canonical_dir(&args.path)?;
     let check_args = build_check_args(args, &root);
     let interval = Duration::from_secs(args.interval.max(1));
     let toplevel = check::git_toplevel(&root);
@@ -277,11 +275,7 @@ pub(crate) fn run(args: &WatchArgs) -> Result<ExitCode, CliError> {
     let mut last_blocking = first.blocking;
 
     if args.once || args.max_iterations == 1 {
-        return Ok(if last_blocking > 0 {
-            ExitCode::from(1)
-        } else {
-            ExitCode::SUCCESS
-        });
+        return Ok(exit_gate(last_blocking > 0));
     }
 
     let mut polls = 1u64;
@@ -310,11 +304,7 @@ pub(crate) fn run(args: &WatchArgs) -> Result<ExitCode, CliError> {
         }
     }
 
-    Ok(if last_blocking > 0 {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(exit_gate(last_blocking > 0))
 }
 
 #[cfg(test)]

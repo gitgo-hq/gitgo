@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-ast"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "gitgo-core",
  "gitgo-graphql",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-bump"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "gitgo-core",
  "gitgo-spec",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "blake3",
  "clap",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-graphql"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "flate2",
  "gitgo-core",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-inventory"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ignore",
  "serde",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-llmscan"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "aho-corasick",
  "futures-util",
@@ -409,14 +409,14 @@ dependencies = [
 
 [[package]]
 name = "gitgo-mcp"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "gitgo-merge"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "pretty_assertions",
  "saphyr-parser",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-sec"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "gitgo-spec"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "blake3",
  "gitgo-core",

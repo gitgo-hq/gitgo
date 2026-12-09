@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command as Process, ExitCode};
+use std::process::ExitCode;
 
 use clap::{Args, ValueEnum};
 use gitgo_ast::{EXCLUDED_DIRS, OperationIndex, ScanOptions, ScanReport, scan_repo};
@@ -33,8 +33,11 @@ use gitgo_spec::{DiffOptions, diff_documents, field_owner};
 use ignore::WalkBuilder;
 use serde::Serialize;
 
+use crate::cli_common::{
+    GitEnvPolicy, exit_gate, gitgo_cache_dir, hardened_git, one_line, write_stdout,
+};
 use crate::render::{clean, plural};
-use crate::{CliError, FailOn, one_line, read_spec, write_stdout};
+use crate::{CliError, FailOn, read_spec};
 
 /// Files larger than this are not read for versions.
 const MAX_FILE_BYTES: u64 = 8 << 20;
@@ -45,6 +48,10 @@ const MAX_CODE_FILES: usize = 50;
 const MAX_VERSION_FILES: usize = 100;
 
 #[derive(Debug, Clone, Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI flags for bump output and scanning modes"
+)]
 pub(crate) struct BumpArgs {
     /// The repository, checked out at `--head`.
     #[arg(default_value = ".")]
@@ -65,6 +72,9 @@ pub(crate) struct BumpArgs {
     list_specs: bool,
     #[arg(long, value_enum, default_value_t = BumpFormat::Text)]
     format: BumpFormat,
+    /// Shorthand for `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    json: bool,
     /// Exit 1 when an impact is at or above this severity.
     #[arg(long, value_enum, default_value_t = FailOn::Breaking)]
     fail_on: FailOn,
@@ -88,44 +98,16 @@ pub(crate) enum BumpFormat {
     Json,
 }
 
-/// Config for every git call on a checkout that may come from anyone, set on
-/// the command line, which beats the checkout's `.git/config`: no fsmonitor
-/// or hook, no bare repository found by searching, no external diff, and no
-/// transport of any kind, each protocol by name too (the checkout's
-/// `protocol.ext.allow=always` beats `protocol.allow=never`). A partial
-/// clone's lazy fetch would run its promisor remote's `uploadpack`, and
-/// `GIT_NO_LAZY_FETCH` stops that only in git 2.44 and later.
-const UNTRUSTED_GIT: [&str; 11] = [
-    "core.fsmonitor=false",
-    "core.hooksPath=/dev/null",
-    "safe.bareRepository=explicit",
-    "diff.external=",
-    "protocol.allow=never",
-    "protocol.file.allow=never",
-    "protocol.git.allow=never",
-    "protocol.ssh.allow=never",
-    "protocol.http.allow=never",
-    "protocol.https.allow=never",
-    "protocol.ext.allow=never",
-];
-
 /// Runs git read-only in a checkout that may come from anyone, so its
-/// `.git/config` must not get to run a program ([`UNTRUSTED_GIT`], no lazy
-/// fetch, no replace refs). Every `diff` also passes `--no-ext-diff
-/// --no-textconv`, and every revision or object comes after
-/// `--end-of-options`. The global and system config stay: they are this
+/// `.git/config` must not get to run a program (no fsmonitor, hooks, external
+/// diff, transport protocols, lazy fetch, or replace refs). Every `diff` also
+/// passes `--no-ext-diff --no-textconv`, and every revision or object comes
+/// after `--end-of-options`. The global and system config stay: they are this
 /// machine's, not the checkout's, and CI sets `safe.directory` there for a
 /// checkout another user owns.
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, CliError> {
-    let mut command = Process::new("git");
-    command.arg("--no-pager").arg("-C").arg(repo);
-    for setting in UNTRUSTED_GIT {
-        command.args(["-c", setting]);
-    }
-    let out = command
+    let out = hardened_git(repo, GitEnvPolicy::PreserveMachineConfig)
         .args(args)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .output()
         .map_err(|e| CliError::Git(format!("cannot run git: {e}")))?;
     if out.status.success() {
@@ -143,15 +125,8 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, CliError> {
 fn git_with_stdin(repo: &Path, args: &[&str], input: Vec<u8>) -> Result<Vec<u8>, CliError> {
     use std::io::Write as _;
     use std::process::Stdio;
-    let mut command = Process::new("git");
-    command.arg("--no-pager").arg("-C").arg(repo);
-    for setting in UNTRUSTED_GIT {
-        command.args(["-c", setting]);
-    }
-    let mut child = command
+    let mut child = hardened_git(repo, GitEnvPolicy::PreserveMachineConfig)
         .args(args)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1887,12 +1862,7 @@ fn active_stripe_versions_for_file(
 }
 
 fn default_specs_cache_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("gitgo/specs"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".cache/gitgo/specs"))
+    gitgo_cache_dir("specs")
 }
 
 fn load_active_stripe_index(version: &str, specs_dir: Option<&Path>) -> Option<OperationIndex> {
@@ -2055,11 +2025,7 @@ fn markdown(
 pub(crate) fn bump(args: &BumpArgs) -> Result<ExitCode, CliError> {
     let (output, conclusion) = bump_run(args)?;
     write_stdout(&output)?;
-    Ok(if conclusion == Conclusion::Failure {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(exit_gate(conclusion == Conclusion::Failure))
 }
 
 #[allow(clippy::similar_names)] // `changed` paths and their `changes`.
@@ -2100,8 +2066,13 @@ fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion), CliError> {
 
     let mut results = compare_all(args, repo, resolved)?;
     drop_reported(&mut results);
+    let format = if args.json {
+        BumpFormat::Json
+    } else {
+        args.format
+    };
     let conformance = conformance_for_bump(args, &changed, &results)?;
-    let warnings = not_covered(&mut results, &unpinned, skipped, args.format);
+    let warnings = not_covered(&mut results, &unpinned, skipped, format);
     let findings: Vec<Finding<'_>> = results
         .iter()
         .map(|(change, checked)| Finding {
@@ -2126,7 +2097,7 @@ fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion), CliError> {
     let mut rendered = report::render(&findings, &ctx);
     apply_conformance(&conformance, args.fail_on, &mut rendered);
     skipped.mark(&mut rendered);
-    let output = match args.format {
+    let output = match format {
         BumpFormat::Text => text(&results, &conformance, &rendered, &unpinned) + &skipped.text(),
         // Markdown keeps its lines; what is on them is escaped.
         BumpFormat::Markdown => markdown(&results, &conformance, &rendered),
@@ -2196,7 +2167,7 @@ mod tests {
         /// `git args` here, as the test's own setup: none of this machine's
         /// config, a fixed identity.
         fn run(&self, args: &[&str]) -> String {
-            let out = Process::new("git")
+            let out = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&self.0)
                 .args(args)
@@ -2246,6 +2217,7 @@ mod tests {
             specs: None,
             list_specs: false,
             format: BumpFormat::Text,
+            json: false,
             fail_on: FailOn::Breaking,
             link_base: None,
             include_heuristic: false,

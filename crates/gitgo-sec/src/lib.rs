@@ -11,6 +11,7 @@
 //!   `nftables`).
 //! * [`sarif`]: SARIF 2.1.0 formatter for GitHub Code Scanning and CI tools.
 
+pub mod const_eval;
 pub mod infra;
 pub mod sarif;
 pub mod secrets;

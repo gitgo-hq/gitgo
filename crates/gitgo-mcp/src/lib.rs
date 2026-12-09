@@ -2413,4 +2413,50 @@ mod tests {
             .to_owned();
         assert!(!text.chars().any(hidden), "{text:?}");
     }
+
+    #[test]
+    fn gitgo_check_supports_full_and_allowlist_and_rejects_conflicts() {
+        let runner = fake(0, r#"{"blocking":0,"warnings":0,"findings":[]}"#, "");
+        let reply = call(
+            &runner,
+            "gitgo_check",
+            &json!({"path": "repo", "full": true, "allowlist": ["*.example", "pattern:demo"]}),
+        );
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(reply["result"]["structuredContent"]["gate"], "pass");
+        assert_eq!(
+            runner.calls.borrow()[0],
+            [
+                "check",
+                "--format=json",
+                "--offline",
+                "--full",
+                "--allowlist=*.example",
+                "--allowlist=pattern:demo",
+                "--",
+                "repo",
+            ]
+        );
+
+        let conflict = call(
+            &runner,
+            "gitgo_check",
+            &json!({"full": true, "staged": true}),
+        );
+        assert_eq!(conflict["result"]["isError"], true);
+
+        let cs_conflict = call(
+            &runner,
+            "gitgo_check",
+            &json!({"full": true, "changeset_file": "cs.json"}),
+        );
+        assert_eq!(cs_conflict["result"]["isError"], true);
+
+        let bad_allow = call(
+            &runner,
+            "gitgo_check",
+            &json!({"full": true, "allowlist": ["bad\nline"]}),
+        );
+        assert_eq!(bad_allow["result"]["isError"], true);
+    }
 }

@@ -8,7 +8,7 @@
 class Gitgo < Formula
   desc "Self-maintaining APIs: verified upgrade PRs, security gates, and merge train"
   homepage "https://gitgo.dev"
-  version "1.1.0"
+  version "1.1.1"
   license "Apache-2.0"
 
   on_macos do
