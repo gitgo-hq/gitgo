@@ -56,6 +56,10 @@ const fn default_true() -> bool {
     true
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "serde default signature for Option<String>"
+)]
 fn default_co_author() -> Option<String> {
     Some(DEFAULT_CO_AUTHOR_TRAILER.to_owned())
 }
