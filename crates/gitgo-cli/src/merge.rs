@@ -2742,6 +2742,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end CLI co-author flag integration test"
+    )]
     fn cli_merge_train_and_resolve_respect_default_config_and_no_co_author_flag() {
         use clap::Parser as _;
 

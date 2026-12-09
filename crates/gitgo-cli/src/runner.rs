@@ -2360,6 +2360,10 @@ fn seatbelt_escape(path: &Path) -> String {
 ///   `file-read-metadata` under `$HOME` (blocks probing `~/.ssh` etc.) while
 ///   allowing literal ancestor traversal and read/write ONLY on the job's own dirs.
 #[cfg(any(target_os = "macos", test))]
+#[allow(
+    clippy::too_many_lines,
+    reason = "declarative macOS Seatbelt sandbox profile template"
+)]
 fn build_seatbelt_profile(
     job_root: &Path,
     files_dir: &Path,
