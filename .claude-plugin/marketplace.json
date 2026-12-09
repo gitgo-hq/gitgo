@@ -1,0 +1,16 @@
+{
+  "name": "gitgo",
+  "owner": {
+    "name": "GitGo"
+  },
+  "metadata": {
+    "description": "Self-maintaining APIs. Verified upgrade PRs before prod breaks."
+  },
+  "plugins": [
+    {
+      "name": "gitgo",
+      "source": "./integrations/claude-code",
+      "description": "Self-maintaining APIs. Verified upgrade PRs before prod breaks — API diff/scan, security checks, merge train, and MCP server."
+    }
+  ]
+}

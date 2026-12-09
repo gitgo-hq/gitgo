@@ -1,0 +1,42 @@
+# GitGo checks this repository with its own config (`gitgo check`, `gitgo merge`, and the
+# gitgo-check job in .github/workflows/ci.yml).
+
+[merge]
+target = "main"
+batch = 8
+allow_ci = false
+check_commands = ["cargo test -p gitgo-sec -p gitgo-inventory --lib"]
+ignore_paths = ["crates/gitgo-ast/tests/fixtures", "crates/gitgo-spec/tests/fixtures"]
+
+[security]
+enabled = true
+secrets = true
+sql_migrations = true
+infra_config = true
+ignore_paths = [
+    # Test fixtures: fake keys, compressed GraphQL schemas, OpenAPI descriptions.
+    "crates/gitgo-graphql/tests/fixtures",
+    "crates/gitgo-ast/tests/fixtures",
+    "crates/gitgo-spec/tests/fixtures",
+    "crates/gitgo-llmscan/tests",
+    # Scanners, redactors and the gitleaks rules hold detector patterns and their tests.
+    "crates/gitgo-merge/src/gate.rs",
+    "crates/gitgo-merge/src/security_gate.rs",
+    "crates/gitgo-llmscan/src/redact.rs",
+    "crates/gitgo-llmscan/src/select.rs",
+    ".gitleaks.toml",
+]
+# Skipped only on whole-tree scans; `--staged` and `--base` always scan them.
+full_scan_ignore_paths = [
+    # Reviewed: fixed argv and static paths for the local job runner, no shell interpolation.
+    "crates/gitgo-cli/src/runner.rs",
+]
+
+[deps]
+enabled = true
+fail_on_severity = "high"
+ecosystems = ["crates.io"]
+ignore_advisories = []
+
+[apis]
+vendors = ["stripe", "github", "anthropic", "openai", "osv"]

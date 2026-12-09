@@ -1,0 +1,19 @@
+[package]
+name = "gitgo-inventory"
+description = "Unified polyglot lockfile & manifest parser, external API vendor fingerprinter, repository inventory scanner, and `.gitgo/config.toml` loader."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,164 @@
+openapi: 3.0.3
+info:
+  title: Orders API
+  version: 2.3.0
+  description: Orders for the storefront. Used by the web app and the warehouse client in `client/`.
+servers:
+  - url: https://orders.internal.example.com/v2
+paths:
+  /orders:
+    get:
+      operationId: listOrders
+      summary: List orders
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: A page of orders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, has_more]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Order'
+                  has_more:
+                    type: boolean
+    post:
+      operationId: createOrder
+      summary: Create an order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewOrder'
+      responses:
+        '201':
+          description: The new order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+  /orders/{orderId}:
+    get:
+      operationId: getOrder
+      summary: Get one order
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '404':
+          description: No such order
+  /orders/{orderId}/ship:
+    post:
+      operationId: shipOrder
+      summary: Mark an order shipped
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [carrier, tracking_number]
+              properties:
+                carrier:
+                  type: string
+                tracking_number:
+                  type: string
+      responses:
+        '200':
+          description: The shipped order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+components:
+  schemas:
+    OrderStatus:
+      type: string
+      enum: [pending, paid, shipped, cancelled]
+    NewOrder:
+      type: object
+      required: [customer_id, items]
+      properties:
+        customer_id:
+          type: string
+        customer_email:
+          type: string
+          format: email
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/LineItem'
+    LineItem:
+      type: object
+      required: [sku, quantity]
+      properties:
+        sku:
+          type: string
+        quantity:
+          type: integer
+          minimum: 1
+    Order:
+      type: object
+      required: [id, status, customer_id, items, total_cents]
+      properties:
+        id:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        customer_id:
+          type: string
+        customer_email:
+          type: string
+          format: email
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/LineItem'
+        total_cents:
+          type: integer
+        shipping_address:
+          $ref: '#/components/schemas/Address'
+        tracking_number:
+          type: string
+    Address:
+      type: object
+      properties:
+        line1:
+          type: string
+        city:
+          type: string
+        postal_code:
+          type: string
+        country:
+          type: string

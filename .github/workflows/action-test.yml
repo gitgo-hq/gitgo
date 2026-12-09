@@ -1,0 +1,96 @@
+# Runs the GitGo action from this checkout against a known Stripe API change,
+# so a broken action.yml or action/*.sh fails here before a release does.
+name: action-test
+
+on:
+  pull_request:
+    paths: [action.yml, 'action/**', 'crates/gitgo-cli/**', 'crates/gitgo-ast/**', 'crates/gitgo-spec/**', '.github/action-test/**', .github/workflows/action-test.yml]
+  push:
+    branches: [main]
+    paths: [action.yml, 'action/**', 'crates/gitgo-cli/**', 'crates/gitgo-ast/**', 'crates/gitgo-spec/**', '.github/action-test/**', .github/workflows/action-test.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  # The action's own shell tests: they build nothing and download nothing.
+  shell-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run action/tests
+        run: |
+          set -euo pipefail
+          for t in action/tests/*.sh; do bash "$t"; done
+
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Scan a known breaking change
+        id: gitgo
+        uses: ./
+        continue-on-error: true
+        with:
+          from: crates/gitgo-spec/tests/fixtures/stripe-2022-08-01.json
+          to: crates/gitgo-spec/tests/fixtures/stripe-2022-11-15.json
+          path: .github/action-test
+      - name: Check the outputs
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.gitgo.outcome }}
+          GATE: ${{ steps.gitgo.outputs.gate }}
+          BREAKING: ${{ steps.gitgo.outputs.breaking }}
+          REPORT: ${{ steps.gitgo.outputs.report }}
+        run: |
+          set -euo pipefail
+          test "$OUTCOME" = failure || { echo "expected the step to fail, got $OUTCOME"; exit 1; }
+          test "$GATE" = fail
+          test "$BREAKING" = 2
+          jq -e '.version == "2.1.0" and (.runs[0].results | length) >= 2' "$REPORT"
+          jq -e '[.runs[0].results[].locations[0].physicalLocation.artifactLocation.uri] | all(test("checkout.ts$"))' "$REPORT"
+
+  diff-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Compare without scanning, never fail
+        id: gitgo
+        uses: ./
+        with:
+          from: crates/gitgo-spec/tests/fixtures/stripe-2022-08-01.json
+          to: crates/gitgo-spec/tests/fixtures/stripe-2022-11-15.json
+          scan: 'false'
+          fail-on: never
+      - shell: bash
+        env:
+          GATE: ${{ steps.gitgo.outputs.gate }}
+          BREAKING: ${{ steps.gitgo.outputs.breaking }}
+          REPORT: ${{ steps.gitgo.outputs.report }}
+        run: |
+          set -euo pipefail
+          test "$GATE" = pass
+          test "$BREAKING" -gt 0
+          jq -e '.changes | length > 0' "$REPORT"

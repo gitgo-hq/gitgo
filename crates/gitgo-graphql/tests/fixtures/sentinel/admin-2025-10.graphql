@@ -1,0 +1,153 @@
+# Hand-written excerpt in the style of a commerce Admin GraphQL API.
+# Test fixture only: names follow the conventions, the content is invented.
+# Changes against admin-2025-07.graphql are listed in tests/graphql.rs.
+
+schema {
+  query: QueryRoot
+  mutation: Mutation
+}
+
+scalar Decimal
+scalar DateTime
+scalar URL
+
+interface Node {
+  id: ID!
+}
+
+interface HasMetafields {
+  metafield(key: String!, namespace: String): Metafield
+}
+
+type Metafield implements Node {
+  id: ID!
+  key: String!
+  namespace: String!
+  value: String!
+}
+
+type MoneyV2 {
+  amount: Decimal!
+  currencyCode: CurrencyCode!
+}
+
+type MoneyBag {
+  presentmentMoney: MoneyV2!
+  shopMoney: MoneyV2!
+}
+
+enum CurrencyCode {
+  CAD
+  EUR
+  GBP
+  USD
+}
+
+enum OrderDisplayFinancialStatus {
+  AUTHORIZED
+  PAID
+  PARTIALLY_PAID
+  PENDING
+  REFUNDED
+}
+
+enum OrderSortKey {
+  CREATED_AT
+  ID
+  PROCESSED_AT
+  TOTAL_PRICE
+}
+
+type Order implements Node & HasMetafields {
+  id: ID!
+  name: String!
+  createdAt: DateTime!
+  currentTotalPriceSet: MoneyBag!
+  displayFinancialStatus: OrderDisplayFinancialStatus
+  email: String @deprecated(reason: "Use `customer.email` instead.")
+  metafield(key: String!, namespace: String): Metafield
+  note: String
+  totalPriceSet: MoneyBag!
+  lineItems(first: Int!, after: String, reverse: Boolean = false): LineItemConnection!
+  statusPageUrl: URL
+}
+
+type LineItem implements Node {
+  id: ID!
+  name: String!
+  quantity: Int!
+  sku: String
+  originalUnitPriceSet: MoneyBag!
+}
+
+type LineItemConnection {
+  edges: [LineItemEdge!]!
+  nodes: [LineItem!]!
+  pageInfo: PageInfo!
+}
+
+type LineItemEdge {
+  cursor: String!
+  node: LineItem!
+}
+
+type OrderConnection {
+  edges: [OrderEdge!]!
+  nodes: [Order!]!
+  pageInfo: PageInfo!
+}
+
+type OrderEdge {
+  cursor: String!
+  node: Order!
+}
+
+type PageInfo {
+  endCursor: String
+  hasNextPage: Boolean!
+}
+
+union MetafieldReference = Metafield
+
+input OrderInput {
+  id: ID!
+  email: String
+  presentmentCurrencyCode: CurrencyCode!
+  tags: [String!]!
+}
+
+type UserError {
+  field: [String!]
+  message: String!
+}
+
+type OrderUpdatePayload {
+  order: Order
+  userErrors: [UserError!]!
+}
+
+type Shop {
+  name: String!
+  myshopifyDomain: String!
+}
+
+type Fulfillment implements Node {
+  id: ID!
+  status: String!
+}
+
+type QueryRoot {
+  order(id: ID!, includeClosed: Boolean!): Order
+  orders(
+    first: Int
+    after: String
+    query: String
+    reverse: Boolean = false
+    sortKey: OrderSortKey = PROCESSED_AT
+  ): OrderConnection!
+  shop: Shop!
+}
+
+type Mutation {
+  orderUpdate(input: OrderInput!): OrderUpdatePayload
+}

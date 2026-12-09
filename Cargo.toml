@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+repository = "https://github.com/gitgo-hq/gitgo"
+authors = ["GitGo"]
+publish = false
+
+[workspace.dependencies]
+gitgo-ast = { path = "crates/gitgo-ast" }
+gitgo-bump = { path = "crates/gitgo-bump" }
+gitgo-core = { path = "crates/gitgo-core" }
+gitgo-graphql = { path = "crates/gitgo-graphql" }
+gitgo-inventory = { path = "crates/gitgo-inventory" }
+gitgo-mcp = { path = "crates/gitgo-mcp" }
+gitgo-merge = { path = "crates/gitgo-merge" }
+gitgo-sec = { path = "crates/gitgo-sec" }
+gitgo-spec = { path = "crates/gitgo-spec" }
+blake3 = "1.8.7"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+flate2 = "1.1.11"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+ignore = "0.4.35"
+memchr = "2.8.3"
+pretty_assertions = "1.4.1"
+rayon = "1.12.0"
+saphyr-parser = "0.3.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
+toml = { version = "1.2.1", default-features = false, features = ["parse", "serde"] }
+tree-sitter = "0.27.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

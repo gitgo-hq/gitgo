@@ -1,0 +1,543 @@
+{
+  "about": "Expected API usages in this corpus. line is one-based and points at the first character of the usage (call, constructor, string literal or assignment). operation is the HTTP operation the usage sends, or null when it names none (client setup, version pins, webhook handling, GraphQL documents, members chosen at run time). fields are the response fields the code reads from the call's result. name_only lists matches that belong in the unsure (heuristic) bucket. Files with no entry are decoys.",
+  "usages": [
+    {
+      "file": "web/lib/stripe.ts",
+      "line": 3,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/lib/stripe.ts",
+      "line": 4,
+      "vendor": "stripe",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/lib/stripe.ts",
+      "line": 9,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/lib/stripe.ts",
+      "line": 9,
+      "vendor": "stripe",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/app/api/checkout/route.ts",
+      "line": 6,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/checkout/sessions",
+      "fields": [
+        "$.url"
+      ]
+    },
+    {
+      "file": "web/app/api/webhooks/route.ts",
+      "line": 9,
+      "vendor": "stripe",
+      "kind": "webhook_handler",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/app/api/webhooks/route.ts",
+      "line": 14,
+      "vendor": "stripe",
+      "kind": "webhook_handler",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/app/api/webhooks/route.ts",
+      "line": 16,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/subscriptions/{id}",
+      "fields": []
+    },
+    {
+      "file": "web/app/api/webhooks/route.ts",
+      "line": 19,
+      "vendor": "stripe",
+      "kind": "webhook_handler",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/services/billing.ts",
+      "line": 7,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/refunds",
+      "fields": []
+    },
+    {
+      "file": "web/services/billing.ts",
+      "line": 11,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "DELETE /v1/subscriptions/{id}",
+      "fields": [
+        "$.status"
+      ]
+    },
+    {
+      "file": "web/server/container.ts",
+      "line": 4,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/server/container.ts",
+      "line": 7,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/customers",
+      "fields": [
+        "$.id"
+      ]
+    },
+    {
+      "file": "web/scripts/legacy.js",
+      "line": 2,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/scripts/legacy.js",
+      "line": 6,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/payment_intents/{id}/capture",
+      "fields": [
+        "$.status"
+      ]
+    },
+    {
+      "file": "web/routes/portal.js",
+      "line": 3,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/routes/portal.js",
+      "line": 3,
+      "vendor": "stripe",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/routes/portal.js",
+      "line": 6,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/billing_portal/sessions",
+      "fields": [
+        "$.url"
+      ]
+    },
+    {
+      "file": "web/lib/preview.ts",
+      "line": 10,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/customers",
+      "fields": []
+    },
+    {
+      "file": "web/shopify/client.ts",
+      "line": 4,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/shopify/client.ts",
+      "line": 13,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/shopify/client.ts",
+      "line": 14,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "GET /admin/api/{api_version}/products.json",
+      "fields": []
+    },
+    {
+      "file": "web/shopify/client.ts",
+      "line": 19,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/shopify/client.ts",
+      "line": 20,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": null,
+      "fields": [
+        "$<query>.shop",
+        "$<query>.shop.name"
+      ]
+    },
+    {
+      "file": "web/shopify/orders.ts",
+      "line": 4,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/shopify/orders.ts",
+      "line": 6,
+      "vendor": "shopify",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/shopify/orders.ts",
+      "line": 11,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "GET /admin/api/{api_version}/orders.json",
+      "fields": []
+    },
+    {
+      "file": "web/shopify/orders.ts",
+      "line": 16,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "POST /admin/api/{api_version}/orders/{id}/fulfillments.json",
+      "fields": []
+    },
+    {
+      "file": "web/shopify/orders.ts",
+      "line": 20,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/shopify/orders.ts",
+      "line": 21,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "GET /admin/api/{api_version}/products/count.json",
+      "fields": []
+    },
+    {
+      "file": "api/payments/client.py",
+      "line": 6,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/payments/client.py",
+      "line": 7,
+      "vendor": "stripe",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/payments/client.py",
+      "line": 9,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/payments/client.py",
+      "line": 9,
+      "vendor": "stripe",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/payments/orders.py",
+      "line": 7,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/payment_intents",
+      "fields": [
+        "$.client_secret"
+      ]
+    },
+    {
+      "file": "api/payments/orders.py",
+      "line": 14,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/refunds",
+      "fields": []
+    },
+    {
+      "file": "api/payments/orders.py",
+      "line": 18,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges.data[].id"
+      ]
+    },
+    {
+      "file": "api/payments/webhooks.py",
+      "line": 10,
+      "vendor": "stripe",
+      "kind": "webhook_handler",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/payments/webhooks.py",
+      "line": 11,
+      "vendor": "stripe",
+      "kind": "webhook_handler",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/payments/webhooks.py",
+      "line": 13,
+      "vendor": "stripe",
+      "kind": "webhook_handler",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/payments/webhooks.py",
+      "line": 15,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/subscriptions/{id}",
+      "fields": [
+        "$.status"
+      ]
+    },
+    {
+      "file": "api/payments/service.py",
+      "line": 9,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "DELETE /v1/subscriptions/{id}",
+      "fields": []
+    },
+    {
+      "file": "api/payments/service.py",
+      "line": 13,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/invoices/{id}",
+      "fields": [
+        "$.total"
+      ]
+    },
+    {
+      "file": "api/payments/service.py",
+      "line": 18,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/shop/session.py",
+      "line": 7,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/shop/session.py",
+      "line": 8,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "api/shop/catalog.py",
+      "line": 6,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "GET /admin/api/{api_version}/products.json",
+      "fields": []
+    },
+    {
+      "file": "api/shop/catalog.py",
+      "line": 10,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "GET /admin/api/{api_version}/products/{id}.json",
+      "fields": []
+    },
+    {
+      "file": "api/shop/catalog.py",
+      "line": 14,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "GET /admin/api/{api_version}/orders/count.json",
+      "fields": []
+    },
+    {
+      "file": "api/shop/catalog.py",
+      "line": 19,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": null,
+      "fields": [
+        "$<query>.shop",
+        "$<query>.shop.name"
+      ]
+    },
+    {
+      "file": "web/lib/admin.ts",
+      "line": 6,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": null,
+      "fields": [
+        "$.deleted"
+      ]
+    },
+    {
+      "file": "web/lib/admin.ts",
+      "line": 11,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/lib/admin.ts",
+      "line": 15,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": []
+    },
+    {
+      "file": "web/lib/gateway.ts",
+      "line": 3,
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/lib/gateway.ts",
+      "line": 3,
+      "vendor": "stripe",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/app/api/refunds/route.ts",
+      "line": 5,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/refunds",
+      "fields": [
+        "$.id",
+        "$.status"
+      ]
+    },
+    {
+      "file": "web/app/.server/shopify.server.ts",
+      "line": 4,
+      "vendor": "shopify",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/app/.server/shopify.server.ts",
+      "line": 7,
+      "vendor": "shopify",
+      "kind": "version_pin",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "file": "web/app/routes/app.products.tsx",
+      "line": 7,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": null,
+      "fields": [
+        "$<query>.products",
+        "$<query>.products.nodes",
+        "$<query>.products.nodes.id",
+        "$<query>.products.nodes.title"
+      ]
+    },
+    {
+      "file": "web/app/routes/app.products.tsx",
+      "line": 17,
+      "vendor": "shopify",
+      "kind": "call",
+      "operation": "GET /admin/api/{api_version}/products/count.json",
+      "fields": []
+    },
+    {
+      "file": "api/billing/refunds.py",
+      "line": 6,
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "POST /v1/refunds",
+      "fields": [
+        "$.status"
+      ]
+    }
+  ],
+  "name_only": [
+    {
+      "file": "web/store/payments.ts",
+      "line": 9,
+      "vendor": "stripe",
+      "kind": "webhook_handler"
+    },
+    {
+      "file": "web/store/payments.ts",
+      "line": 11,
+      "vendor": "stripe",
+      "kind": "webhook_handler"
+    }
+  ]
+}

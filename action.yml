@@ -1,0 +1,140 @@
+name: GitGo
+description: Self-maintaining APIs. Verified upgrade PRs before prod breaks — annotate affected lines and fail breaking changes.
+author: GitGo
+branding:
+  icon: git-pull-request
+  color: green
+
+inputs:
+  mode:
+    description: >-
+      Action mode: `auto` (default: API spec diff/scan when `spec`/`from`+`to` are set, else SDK bump check)
+      or `check` (unified deterministic security, secret, dependency, and external API check with SARIF output).
+    default: auto
+  spec:
+    description: >-
+      Path of an API description (OpenAPI 3.0 or 3.1, JSON or YAML) tracked in this repository.
+      GitGo compares its version at the base commit with the checked-out one.
+      Use this, or `from` and `to`. Leave all three empty to check the pull request's vendor SDK and
+      API version changes (Stripe, Shopify) instead.
+    default: ''
+  from:
+    description: Path of the API description the code is written against. Use with `to` instead of `spec`.
+    default: ''
+  to:
+    description: Path of the API description to move to. Use with `from` instead of `spec`.
+    default: ''
+  scan:
+    description: >-
+      `true` scans the code for the call sites the changes break - Stripe and Shopify SDK calls, and `fetch` and `axios`
+      calls in TypeScript and JavaScript to any other API. Set `model` to scan code in every other language too.
+      `false` only compares the two descriptions; use it to fail on the change itself.
+    default: 'true'
+  path:
+    description: >-
+      Directory or file to scan, with `spec` or `from` and `to`.
+      The SDK and API version check always scans the whole repository.
+    default: '.'
+  model:
+    description: >-
+      `anthropic` or `openai` also scans code in every language the built-in scanner does not parse (Go, Ruby, Java,
+      C#, PHP, Kotlin, Rust and the rest) with a model, on your own key - set `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`
+      (and `OPENAI_BASE_URL` for any OpenAI-compatible API), in the step's `env` from a secret. Only files that mention
+      the API are sent, never keys, certificates or `.env` files, and secrets in them are masked. Empty sends nothing.
+    default: ''
+  model-id:
+    description: The model to use with `model`. Default for Anthropic - claude-opus-5-5. Required for `openai` unless `OPENAI_MODEL` is set.
+    default: ''
+  fail-on:
+    description: >-
+      Lowest severity that fails the step — `breaking`, `risky`, or `never` in `mode: auto`;
+      `block`, `warn`, or `never` in `mode: check` (`breaking` maps to `block`, `risky` maps to `warn`).
+    default: breaking
+  include-tests:
+    description: Scan test files too.
+    default: 'false'
+  include-heuristic:
+    description: Also report matches by field name only, on calls whose operation could not be resolved.
+    default: 'false'
+  base:
+    description: >-
+      Commit, branch or tag to read `spec` from, or to compare SDK and API versions with. A branch such as `main` is
+      fetched from origin when the checkout doesn't have it. Default - the pull request's base commit, the merge
+      queue's base commit, or the commit before a push.
+    default: ''
+  annotations:
+    description: >-
+      Annotate affected lines on the pull request. GitHub shows at most 10 error and 10 warning annotations per step;
+      the run summary says how many more there are, and the report lists every finding.
+    default: 'true'
+  badge:
+    description: >-
+      Include the one-line `Checked by [GitGo](https://gitgo.dev) — <verdict>` footer in the job summary
+      (and pull request comment when `pr-comment` is enabled).
+    default: 'true'
+  pr-comment:
+    description: >-
+      Post or update a single sticky pull request summary comment: `false` (default, no comment),
+      `on-findings` (only when breaking, blocking, or risky findings are caught), or `always`.
+      Requires `pull-requests: write` permission; degrades to a notice if the token cannot comment.
+    default: 'false'
+  version:
+    description: >-
+      gitgo release to download - v1.1.0, 1.1.0, a major tag such as v1, or latest. The step fails when that
+      release has no binary for the runner. Default - the release named by this action's ref; a ref with no
+      release (a branch, a commit, or `uses: ./`) builds the CLI from source with cargo.
+    default: ''
+
+outputs:
+  gate:
+    description: '`pass` or `fail`, by `fail-on`; `error` when GitGo could not run; empty when gitgo could not be installed.'
+    value: ${{ steps.run.outputs.gate }}
+  breaking:
+    description: Number of breaking findings.
+    value: ${{ steps.run.outputs.breaking }}
+  report:
+    description: >-
+      Path of the machine-readable report: SARIF 2.1.0 when scanning (upload it to code scanning),
+      JSON when only comparing or when checking SDK and API versions. Hand it to a coding agent to fix the findings.
+    value: ${{ steps.run.outputs.report }}
+  summary-line:
+    description: >-
+      Plain-text one-line verdict (for example, `Checked by gitgo — 2 breaking API changes blocked`
+      or `Checked by gitgo — no breaking changes`).
+    value: ${{ steps.run.outputs.summary-line }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install gitgo
+      shell: bash
+      env:
+        GITGO_VERSION: ${{ inputs.version }}
+        ACTION_REPO: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+    - name: Run gitgo
+      id: run
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_FROM: ${{ inputs.from }}
+        INPUT_TO: ${{ inputs.to }}
+        INPUT_SCAN: ${{ inputs.scan }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_INCLUDE_TESTS: ${{ inputs.include-tests }}
+        INPUT_INCLUDE_HEURISTIC: ${{ inputs.include-heuristic }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_ANNOTATIONS: ${{ inputs.annotations }}
+        INPUT_BADGE: ${{ inputs.badge }}
+        INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_MODEL_ID: ${{ inputs.model-id }}
+        ACTION_GITHUB_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+        DEFAULT_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+      run: bash "$GITHUB_ACTION_PATH/action/run.sh"

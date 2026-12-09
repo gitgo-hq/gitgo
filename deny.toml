@@ -1,0 +1,23 @@
+# cargo-deny settings for CI (`cargo deny check advisories licenses`).
+# Anything not set here keeps cargo-deny's defaults: any vulnerability,
+# unsound or unmaintained advisory fails the check.
+
+[advisories]
+ignore = []
+
+# Licenses a dependency may use: all permissive and compatible with
+# Apache-2.0. A dependency under any other license fails the check.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]

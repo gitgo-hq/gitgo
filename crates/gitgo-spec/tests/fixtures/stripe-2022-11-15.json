@@ -1,0 +1,1630 @@
+{
+  "components": {
+    "schemas": {
+      "address": {
+        "properties": {
+          "city": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "country": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "line1": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "line2": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "postal_code": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "state": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "city",
+          "country",
+          "line1",
+          "line2",
+          "postal_code",
+          "state"
+        ],
+        "type": "object"
+      },
+      "api_errors": {
+        "properties": {
+          "code": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "message": {
+            "maxLength": 40000,
+            "type": "string"
+          },
+          "param": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "api_error",
+              "card_error",
+              "idempotency_error",
+              "invalid_request_error"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "billing_details": {
+        "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/address"
+              }
+            ],
+            "nullable": true
+          },
+          "email": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "email",
+          "name"
+        ],
+        "type": "object"
+      },
+      "charge": {
+        "properties": {
+          "amount": {
+            "type": "integer"
+          },
+          "amount_refunded": {
+            "type": "integer"
+          },
+          "captured": {
+            "type": "boolean"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "customer": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/customer"
+              },
+              {
+                "$ref": "#/components/schemas/deleted_customer"
+              }
+            ],
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/customer"
+                },
+                {
+                  "$ref": "#/components/schemas/deleted_customer"
+                }
+              ]
+            }
+          },
+          "id": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 500,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "object": {
+            "enum": [
+              "charge"
+            ],
+            "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/charge_outcome"
+              }
+            ],
+            "nullable": true
+          },
+          "payment_intent": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/payment_intent"
+              }
+            ],
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/payment_intent"
+                }
+              ]
+            }
+          },
+          "refunds": {
+            "nullable": true,
+            "properties": {
+              "data": {
+                "items": {
+                  "$ref": "#/components/schemas/refund"
+                },
+                "type": "array"
+              },
+              "has_more": {
+                "type": "boolean"
+              },
+              "object": {
+                "enum": [
+                  "list"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "maxLength": 5000,
+                "pattern": "^/v1/charges",
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "has_more",
+              "object",
+              "url"
+            ],
+            "title": "RefundList",
+            "type": "object",
+            "x-expandableFields": [
+              "data"
+            ]
+          },
+          "status": {
+            "enum": [
+              "failed",
+              "pending",
+              "succeeded"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "amount",
+          "amount_refunded",
+          "captured",
+          "currency",
+          "customer",
+          "id",
+          "metadata",
+          "object",
+          "outcome",
+          "payment_intent",
+          "status"
+        ],
+        "type": "object",
+        "x-expandableFields": [
+          "customer",
+          "payment_intent",
+          "refunds"
+        ],
+        "x-resourceId": "charge"
+      },
+      "charge_outcome": {
+        "properties": {
+          "network_status": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "risk_level": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "type": {
+            "maxLength": 5000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "network_status",
+          "type"
+        ],
+        "type": "object"
+      },
+      "customer": {
+        "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/address"
+              }
+            ],
+            "nullable": true
+          },
+          "email": {
+            "maxLength": 512,
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "invoice_settings": {
+            "$ref": "#/components/schemas/invoice_setting_customer_setting"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 500,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "object": {
+            "enum": [
+              "customer"
+            ],
+            "type": "string"
+          },
+          "subscriptions": {
+            "properties": {
+              "data": {
+                "items": {
+                  "$ref": "#/components/schemas/subscription"
+                },
+                "type": "array"
+              },
+              "has_more": {
+                "type": "boolean"
+              },
+              "object": {
+                "enum": [
+                  "list"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "maxLength": 5000,
+                "pattern": "^/v1/customers/[^/]+/subscriptions",
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "has_more",
+              "object",
+              "url"
+            ],
+            "title": "SubscriptionList",
+            "type": "object",
+            "x-expandableFields": [
+              "data"
+            ]
+          }
+        },
+        "required": [
+          "email",
+          "id",
+          "metadata",
+          "object"
+        ],
+        "type": "object",
+        "x-resourceId": "customer"
+      },
+      "deleted_customer": {
+        "properties": {
+          "deleted": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "id": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "object": {
+            "enum": [
+              "customer"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "deleted",
+          "id",
+          "object"
+        ],
+        "type": "object"
+      },
+      "error": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/api_errors"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "invoice_setting_customer_setting": {
+        "properties": {
+          "default_payment_method": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/payment_method"
+              }
+            ],
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/payment_method"
+                }
+              ]
+            }
+          },
+          "footer": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "default_payment_method",
+          "footer"
+        ],
+        "type": "object"
+      },
+      "payment_intent": {
+        "properties": {
+          "amount": {
+            "type": "integer"
+          },
+          "amount_received": {
+            "type": "integer"
+          },
+          "capture_method": {
+            "enum": [
+              "automatic",
+              "automatic_async",
+              "manual"
+            ],
+            "type": "string"
+          },
+          "client_secret": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "confirmation_method": {
+            "enum": [
+              "automatic",
+              "manual"
+            ],
+            "type": "string"
+          },
+          "created": {
+            "format": "unix-time",
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "customer": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/customer"
+              },
+              {
+                "$ref": "#/components/schemas/deleted_customer"
+              }
+            ],
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/customer"
+                },
+                {
+                  "$ref": "#/components/schemas/deleted_customer"
+                }
+              ]
+            }
+          },
+          "description": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "last_payment_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/api_errors"
+              }
+            ],
+            "nullable": true
+          },
+          "latest_charge": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/charge"
+              }
+            ],
+            "description": "The latest charge created by this payment intent.",
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/charge"
+                }
+              ]
+            }
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 500,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "object": {
+            "enum": [
+              "payment_intent"
+            ],
+            "type": "string"
+          },
+          "payment_method": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/payment_method"
+              }
+            ],
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/payment_method"
+                }
+              ]
+            }
+          },
+          "payment_method_types": {
+            "items": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "setup_future_usage": {
+            "enum": [
+              "off_session",
+              "on_session"
+            ],
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "canceled",
+              "processing",
+              "requires_action",
+              "requires_capture",
+              "requires_confirmation",
+              "requires_payment_method",
+              "succeeded"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "amount",
+          "amount_received",
+          "capture_method",
+          "client_secret",
+          "confirmation_method",
+          "created",
+          "currency",
+          "customer",
+          "description",
+          "id",
+          "last_payment_error",
+          "latest_charge",
+          "metadata",
+          "object",
+          "payment_method",
+          "payment_method_types",
+          "setup_future_usage",
+          "status"
+        ],
+        "type": "object",
+        "x-expandableFields": [
+          "customer",
+          "latest_charge",
+          "payment_method"
+        ],
+        "x-resourceId": "payment_intent"
+      },
+      "payment_method": {
+        "properties": {
+          "billing_details": {
+            "$ref": "#/components/schemas/billing_details"
+          },
+          "customer": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/customer"
+              }
+            ],
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/customer"
+                }
+              ]
+            }
+          },
+          "id": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "object": {
+            "enum": [
+              "payment_method"
+            ],
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "card",
+              "sepa_debit",
+              "us_bank_account"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "billing_details",
+          "customer",
+          "id",
+          "object",
+          "type"
+        ],
+        "type": "object"
+      },
+      "refund": {
+        "properties": {
+          "amount": {
+            "type": "integer"
+          },
+          "charge": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/charge"
+              }
+            ],
+            "nullable": true,
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/charge"
+                }
+              ]
+            }
+          },
+          "id": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "object": {
+            "enum": [
+              "refund"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "duplicate",
+              "expired_uncaptured_charge",
+              "fraudulent",
+              "requested_by_customer"
+            ],
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "maxLength": 5000,
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "amount",
+          "charge",
+          "id",
+          "object",
+          "reason",
+          "status"
+        ],
+        "type": "object"
+      },
+      "subscription": {
+        "properties": {
+          "customer": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/customer"
+              },
+              {
+                "$ref": "#/components/schemas/deleted_customer"
+              }
+            ],
+            "x-expansionResources": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/customer"
+                },
+                {
+                  "$ref": "#/components/schemas/deleted_customer"
+                }
+              ]
+            }
+          },
+          "id": {
+            "maxLength": 5000,
+            "type": "string"
+          },
+          "object": {
+            "enum": [
+              "subscription"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "canceled",
+              "incomplete",
+              "incomplete_expired",
+              "past_due",
+              "trialing",
+              "unpaid"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "customer",
+          "id",
+          "object",
+          "status"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "basicAuth": {
+        "description": "Basic HTTP authentication. Allowed headers-- Authorization: Basic <api_key> | Authorization: Basic <base64 hash of `api_key:`>",
+        "scheme": "basic",
+        "type": "http"
+      },
+      "bearerAuth": {
+        "bearerFormat": "auth-scheme",
+        "description": "Bearer HTTP authentication. Allowed headers-- Authorization: Bearer <api_key>",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Trimmed, Stripe-shaped OpenAPI fixture for GitGo tests.",
+    "title": "Stripe API",
+    "version": "2022-11-15",
+    "x-stripeSpecFilename": "spec3"
+  },
+  "openapi": "3.0.0",
+  "paths": {
+    "/v1/charges/{charge}": {
+      "get": {
+        "operationId": "GetChargesCharge",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "charge",
+            "required": true,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Specifies which fields in the response should be expanded.",
+            "explode": true,
+            "in": "query",
+            "name": "expand",
+            "required": false,
+            "schema": {
+              "items": {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "deepObject"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/charge"
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      }
+    },
+    "/v1/customers/{customer}": {
+      "get": {
+        "operationId": "GetCustomersCustomer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "customer",
+            "required": true,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Specifies which fields in the response should be expanded.",
+            "explode": true,
+            "in": "query",
+            "name": "expand",
+            "required": false,
+            "schema": {
+              "items": {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "deepObject"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/customer"
+                    },
+                    {
+                      "$ref": "#/components/schemas/deleted_customer"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      }
+    },
+    "/v1/payment_intents": {
+      "get": {
+        "operationId": "GetPaymentIntents",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "customer",
+            "required": false,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Specifies which fields in the response should be expanded.",
+            "explode": true,
+            "in": "query",
+            "name": "expand",
+            "required": false,
+            "schema": {
+              "items": {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "deepObject"
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "starting_after",
+            "required": false,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "style": "form"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/payment_intent"
+                      },
+                      "type": "array"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    },
+                    "object": {
+                      "enum": [
+                        "list"
+                      ],
+                      "type": "string"
+                    },
+                    "url": {
+                      "maxLength": 5000,
+                      "pattern": "^/v1/payment_intents",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "has_more",
+                    "object",
+                    "url"
+                  ],
+                  "title": "PaymentFlowsPaymentIntentList",
+                  "type": "object",
+                  "x-expandableFields": [
+                    "data"
+                  ]
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      },
+      "post": {
+        "operationId": "PostPaymentIntents",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "amount": {
+                    "type": "integer"
+                  },
+                  "capture_method": {
+                    "enum": [
+                      "automatic",
+                      "automatic_async",
+                      "manual"
+                    ],
+                    "type": "string"
+                  },
+                  "confirm": {
+                    "type": "boolean"
+                  },
+                  "currency": {
+                    "type": "string"
+                  },
+                  "customer": {
+                    "maxLength": 5000,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 1000,
+                    "type": "string"
+                  },
+                  "expand": {
+                    "items": {
+                      "maxLength": 5000,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "metadata": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      {
+                        "enum": [
+                          ""
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "payment_method": {
+                    "maxLength": 5000,
+                    "type": "string"
+                  },
+                  "payment_method_types": {
+                    "items": {
+                      "maxLength": 5000,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "receipt_email": {
+                    "type": "string"
+                  },
+                  "return_url": {
+                    "type": "string"
+                  },
+                  "setup_future_usage": {
+                    "enum": [
+                      "off_session",
+                      "on_session"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "amount",
+                  "currency"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/payment_intent"
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      }
+    },
+    "/v1/payment_intents/{intent}": {
+      "get": {
+        "operationId": "GetPaymentIntentsIntent",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "client_secret",
+            "required": false,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Specifies which fields in the response should be expanded.",
+            "explode": true,
+            "in": "query",
+            "name": "expand",
+            "required": false,
+            "schema": {
+              "items": {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "deepObject"
+          },
+          {
+            "in": "path",
+            "name": "intent",
+            "required": true,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/payment_intent"
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      },
+      "post": {
+        "operationId": "PostPaymentIntentsIntent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "intent",
+            "required": true,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "amount": {
+                    "type": "integer"
+                  },
+                  "capture_method": {
+                    "enum": [
+                      "automatic",
+                      "automatic_async",
+                      "manual"
+                    ],
+                    "type": "string"
+                  },
+                  "currency": {
+                    "type": "string"
+                  },
+                  "customer": {
+                    "maxLength": 5000,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 1000,
+                    "type": "string"
+                  },
+                  "expand": {
+                    "items": {
+                      "maxLength": 5000,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "metadata": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      {
+                        "enum": [
+                          ""
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "payment_method": {
+                    "maxLength": 5000,
+                    "type": "string"
+                  },
+                  "setup_future_usage": {
+                    "enum": [
+                      "off_session",
+                      "on_session"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/payment_intent"
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      }
+    },
+    "/v1/payment_intents/{intent}/confirm": {
+      "post": {
+        "operationId": "PostPaymentIntentsIntentConfirm",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "intent",
+            "required": true,
+            "schema": {
+              "maxLength": 5000,
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "expand": {
+                    "items": {
+                      "maxLength": 5000,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "off_session": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "enum": [
+                          "one_off",
+                          "recurring"
+                        ],
+                        "maxLength": 5000,
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "payment_method": {
+                    "maxLength": 5000,
+                    "type": "string"
+                  },
+                  "return_url": {
+                    "type": "string"
+                  },
+                  "setup_future_usage": {
+                    "enum": [
+                      "",
+                      "off_session",
+                      "on_session"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/payment_intent"
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      }
+    },
+    "/v1/refunds": {
+      "post": {
+        "operationId": "PostRefunds",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "encoding": {
+                "expand": {
+                  "explode": true,
+                  "style": "deepObject"
+                },
+                "metadata": {
+                  "explode": true,
+                  "style": "deepObject"
+                }
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "amount": {
+                    "type": "integer"
+                  },
+                  "charge": {
+                    "maxLength": 5000,
+                    "type": "string"
+                  },
+                  "expand": {
+                    "items": {
+                      "maxLength": 5000,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "metadata": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      {
+                        "enum": [
+                          ""
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "payment_intent": {
+                    "maxLength": 5000,
+                    "type": "string"
+                  },
+                  "reason": {
+                    "enum": [
+                      "duplicate",
+                      "fraudulent",
+                      "requested_by_customer"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/refund"
+                }
+              }
+            },
+            "description": "Successful response."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            },
+            "description": "Error response."
+          }
+        }
+      }
+    }
+  },
+  "security": [
+    {
+      "basicAuth": []
+    },
+    {
+      "bearerAuth": []
+    }
+  ],
+  "servers": [
+    {
+      "url": "https://api.stripe.com/"
+    }
+  ]
+}

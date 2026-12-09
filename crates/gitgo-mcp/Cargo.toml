@@ -1,0 +1,20 @@
+[package]
+name = "gitgo-mcp"
+description = "Model Context Protocol server for coding agents (Claude Code, Codex, Cursor, Windsurf, Gemini CLI): local checking/merging/reviewing + full programmatic GitGo Cloud account tools, resources, and prompts over stdio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gitgo-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

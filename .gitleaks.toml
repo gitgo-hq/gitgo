@@ -1,0 +1,117 @@
+# gitleaks rules for the public GitGo repository.
+title = "GitGo"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Unit-test module of the CLI model client: exact fake provider key sk-test-1234567890"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)crates/gitgo-cli/src/model\.rs$''']
+regexes = ['''^sk-test-1234567890$''']
+
+[[allowlists]]
+description = "LLM scanner tests: exact fake Stripe live keys in fixture source files the scanner must not send"
+condition = "AND"
+targetRules = ["stripe-access-token", "generic-api-key"]
+paths = ['''(^|/)crates/gitgo-llmscan/tests/scan\.rs$''']
+regexes = [
+  '''^sk_live_51HxYzAbCdEfGh123456$''',
+  '''^sk_live_abc123456789$''',
+]
+
+[[allowlists]]
+description = "Unit-test module of the LLM scanner's redactor: exact fake test values only"
+condition = "AND"
+targetRules = ["generic-api-key", "stripe-access-token", "private-key", "curl-auth-header", "slack-app-token"]
+paths = ['''(^|/)crates/gitgo-llmscan/src/redact\.rs$''']
+regexes = [
+  '''^rk_test_abcdefgh12345678$''',
+  # Kubernetes Secret docs example value (base64 of 1f2d1e2e67df), a PEM header string the
+  # code under test matches on, and a truncated PEM block (16 base64 characters).
+  '''^MWYyZDFlMmU2N2Rm$''',
+  '''^-----BEGIN PRIVATE KEY-----\\"\) \{''',
+  '''^-----BEGIN RSA PRIVATE KEY-----\n  MIIEowIBAAKCAQEA\n  -----END RSA PRIVATE KEY-----''',
+  '''^dXNlcjpwYXNzMTIz$''',
+  '''^3f9a8b7c6d5e4f3a$''',
+  '''^Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg==$''',
+  '''^Zm9vYmFyYmF6cXV4cXV1eA=$''',
+  '''^a8f5f167f44f4964e6c998dee827110c$''',
+  '''^xapp-1-A0123BCDEF4-1234567890123-abc$''',
+  '''^foobar1234567890abcdef$''',
+  '''^-----BEGIN RSA PRIVATE KEY-----\\n\\\n\s*MIIEow\\n\\\n\s*-----END RSA PRIVATE KEY-----$''',
+]
+
+[[allowlists]]
+description = "gitgo-merge's secret gate tests: its own fake values (gate.rs test module, tests/guards.rs). Exact values and paths together, so a real key in gate.rs still fails"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)crates/gitgo-merge/src/gate\.rs$''', '''(^|/)crates/gitgo-merge/tests/guards\.rs$''']
+regexes = ['''^Zq81kd0aPwXy$''', '''^pk_9f8a7d6s5a4d3f$''',
+  # config_secrets test cases (gate.rs): fixtures, Google's published reCAPTCHA test site key, a Mapbox token for user "example".
+  '''^3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e$''', '''^6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI$''', '''^8c1f6a2e-4b7d-4e9a-9f3c-2d5b8e1a7c40$''', '''^Vq7pLz2nRx9tKw4m$''', '''^k3j4h5g6f7d8s9a0q1w2e3r4t5y6$''', '''^pk\.eyJ1IjoiZXhhbXBsZSIsImEiOiJjazEyMyJ9\.abcDEF123$''',
+  # wrapped_assignments test (gate.rs): a YAML folded value.
+  '''^Zx4cVb7nMq1wEr5tYu8iOp2aSd6fGh9j$''']
+
+[[allowlists]]
+description = "gitgo-merge's secret gate tests: two fake JWTs (subject admin, signature text 'BorgeStashedSignature') the gate must hold. Exact values and paths together"
+condition = "AND"
+targetRules = ["jwt"]
+paths = ['''(^|/)crates/gitgo-merge/src/gate\.rs$''', '''(^|/)crates/gitgo-merge/tests/guards\.rs$''']
+regexes = ['''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJhZG1pbiJ9\.Qm9yZ2VTdGFzaGVkU2lnbmF0dXJl$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJzdXBlciJ9\.Qm9yZ2VTdGFzaGVkU2lnbmF0dXJlWDk4$''']
+
+[[allowlists]]
+description = "gitgo-merge snapshot/regression tests: exact fake Mailgun and GPG signingKey fixtures only"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)crates/gitgo-merge/tests/(snapshot|regressions)\.rs$''']
+regexes = [
+  '''^3ax6xnjp29jd6fds4gc373sgvjxteol0$''',
+  '''^9bx7ymkq30ke7gft5hd484thkwyufpm1$''',
+  '''^ABCDEF0123456789$''',
+]
+
+[[allowlists]]
+description = "gitgo-sec PEM header doc-comment and unit-test bare header strings (no key material). Exact path and header strings together"
+condition = "AND"
+targetRules = ["private-key"]
+paths = ['''(^|/)crates/gitgo-sec/src/secrets\.rs$''']
+regexes = [
+  '''^-----BEGIN PGP PRIVATE KEY BLOCK-----`\) in O\(1\) per `-----BEGIN ` marker,\n/// ignoring regex patterns''',
+  '''^-----BEGIN PRIVATE KEY-----";`\)\.\nfn has_pem_private_key_header''',
+  '''^-----BEGIN PRIVATE KEY-----\\";"\)\.is_none\(\)\);\n\s*assert!\(scan_line\("-----BEGIN RSA PRIVATE KEY-----"\)\.is_some\(\)\);''',
+  '''^-----BEGIN PRIVATE KEY-----\\";"\)\.is_none\(\)\);\n\s*assert!\(scan_line\("-----BEGIN RSA PRIVATE KEY-----''',
+]
+
+[[allowlists]]
+description = "Secret-check tests: the published Supabase CLI demo JWTs and jwt.io examples the demo allowlist matches by full token, plus fake JWTs (signature text 'RealSignature', 'BorgeStashedSignature') that must still be flagged. Exact values and paths together"
+condition = "AND"
+targetRules = ["jwt"]
+paths = ['''(^|/)crates/gitgo-sec/src/secrets\.rs$''', '''(^|/)crates/gitgo-cli/src/check\.rs$''', '''(^|/)crates/gitgo-merge/src/gate\.rs$''']
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9\.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9\.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0\\$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0\.EGIM96RAZx35lJzdJsyH\-qQwv8Hdp7fsn3W0YpN81IU$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0\.Zq3vN8sLkT1wXc5bYp0RmQh7JdUe2aFiGo4KsCtVyBn$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUiOiJzZXJ2aWNlX3JvbGUiLCJyZWYiOiJwcm9kMTIzNDUifQ\.RealSignatureBytes1234567890abcd$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMn0\.KMUFsIDTnFmyG3nMiGM6H9FNFUROf3wh7SmqJp\-QV30$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c$''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5d$''',
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJhZG1pbiJ9\.Qm9yZ2VTdGFzaGVkU2lnbmF0dXJl$''',
+]
+
+[[allowlists]]
+description = "gitgo check and secret-rule test modules: a fake Stripe key and a truncated PEM block (16 base64 characters, not a key). Exact values and paths together"
+condition = "AND"
+targetRules = ["stripe-access-token", "private-key"]
+paths = ['''(^|/)crates/gitgo-sec/src/secrets\.rs$''', '''(^|/)crates/gitgo-cli/src/check\.rs$''', '''(^|/)crates/gitgo-merge/src/gate\.rs$''']
+regexes = ['''^sk_live_real1234567890$''', '''^-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA\\n-----END RSA PRIVATE KEY-----''']
+
+[[allowlists]]
+description = "Unit-test module of the CLI's agent-config reader: exact fake GitGo key only"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)crates/gitgo-cli/src/auth\.rs$''']
+regexes = ['''^gg_live_claude456$''']

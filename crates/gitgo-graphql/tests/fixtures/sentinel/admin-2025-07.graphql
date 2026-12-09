@@ -1,0 +1,190 @@
+# Hand-written excerpt in the style of a commerce Admin GraphQL API.
+# Test fixture only: names follow the conventions, the content is invented.
+
+schema {
+  query: QueryRoot
+  mutation: Mutation
+}
+
+"""
+A signed decimal number serialized as a string.
+"""
+scalar Decimal
+
+"An ISO-8601 date and time."
+scalar DateTime
+
+scalar URL
+
+"""
+An object with an ID field to support global identification.
+"""
+interface Node {
+  "A globally-unique ID."
+  id: ID!
+}
+
+"Resources that can have metafields."
+interface HasMetafields {
+  """
+  A custom field, including its `namespace` and `key`.
+  """
+  metafield(
+    "The key for the metafield."
+    key: String!
+    namespace: String
+  ): Metafield
+}
+
+type Metafield implements Node {
+  id: ID!
+  key: String!
+  namespace: String!
+  value: String!
+}
+
+"A monetary value with currency."
+type MoneyV2 {
+  amount: Decimal!
+  currencyCode: CurrencyCode!
+}
+
+"A collection of monetary values in their respective currencies."
+type MoneyBag {
+  presentmentMoney: MoneyV2!
+  shopMoney: MoneyV2!
+}
+
+enum CurrencyCode {
+  CAD
+  EUR
+  USD
+}
+
+"The order's aggregated financial status for display purposes."
+enum OrderDisplayFinancialStatus {
+  AUTHORIZED
+  PAID
+  PARTIALLY_PAID
+  PENDING
+  REFUNDED
+  VOIDED
+}
+
+enum OrderSortKeys {
+  CREATED_AT
+  ID
+  PROCESSED_AT
+  TOTAL_PRICE
+}
+
+"""
+An order is a customer's request to purchase one or more products from a shop.
+"""
+type Order implements Node & HasMetafields {
+  id: ID!
+  name: String!
+  createdAt: DateTime!
+  displayFinancialStatus: OrderDisplayFinancialStatus
+  email: String
+  metafield(key: String!, namespace: String): Metafield
+  note: String
+  "The total price of the order."
+  totalPrice: Decimal! @deprecated(reason: "Use `totalPriceSet` instead.")
+  totalPriceSet: MoneyBag!
+  lineItems(
+    "The first `n` elements from the paginated list."
+    first: Int
+    after: String
+    reverse: Boolean = false
+  ): LineItemConnection!
+  statusPageUrl: URL!
+}
+
+type LineItem implements Node {
+  id: ID!
+  name: String!
+  quantity: Int!
+  sku: String
+  originalUnitPriceSet: MoneyBag!
+}
+
+type LineItemConnection {
+  edges: [LineItemEdge!]!
+  nodes: [LineItem!]!
+  pageInfo: PageInfo!
+}
+
+type LineItemEdge {
+  cursor: String!
+  node: LineItem!
+}
+
+type OrderConnection {
+  edges: [OrderEdge!]!
+  nodes: [Order!]!
+  pageInfo: PageInfo!
+}
+
+type OrderEdge {
+  cursor: String!
+  node: Order!
+}
+
+type PageInfo {
+  endCursor: String
+  hasNextPage: Boolean!
+}
+
+"A resource that a metafield of type reference can point to."
+union MetafieldReference = Metafield | Order
+
+input OrderInput {
+  id: ID!
+  email: String
+  note: String
+  tags: [String!]
+}
+
+input OrderCloseInput {
+  id: ID!
+}
+
+type UserError {
+  field: [String!]
+  message: String!
+}
+
+type OrderUpdatePayload {
+  order: Order
+  userErrors: [UserError!]!
+}
+
+type OrderClosePayload {
+  order: Order
+  userErrors: [UserError!]!
+}
+
+type Shop {
+  name: String!
+  myshopifyDomain: String!
+}
+
+"The schema's entry-point for queries."
+type QueryRoot {
+  "Returns an Order resource by ID."
+  order(id: ID!): Order
+  orders(
+    first: Int
+    after: String
+    query: String
+    sortKey: OrderSortKeys = PROCESSED_AT
+  ): OrderConnection!
+  shop: Shop!
+}
+
+"The schema's entry point for all mutation operations."
+type Mutation {
+  orderUpdate(input: OrderInput!): OrderUpdatePayload
+  orderClose(input: OrderCloseInput!): OrderClosePayload
+}

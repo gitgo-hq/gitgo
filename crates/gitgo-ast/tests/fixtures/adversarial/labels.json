@@ -1,0 +1,454 @@
+{
+  "about": "Expected outcomes for the adversarial samples. expect is one of: usage (a resolved usage with this operation and these response fields), heuristic (a name-only match, never auto-patched), no_usage (nothing resolved or name-only on that line, or in the whole file when line is absent), skipped (listed in ScanReport.skipped with this reason), refused (a symbolic link out of the scan root: listed as outside_root and never read), lossy (decoded with replacement characters). Each root is scanned on its own; outside/ and outside2/ are the link targets beside them. Any detection not listed here counts as a false positive.",
+  "cases": [
+    {
+      "root": "repo",
+      "file": ".git",
+      "expect": "skipped",
+      "reason": "hidden_directory",
+      "note": "created by the test: git cannot track a nested .git directory"
+    },
+    {
+      "root": "repo",
+      "file": "__tests__/pay.test.ts",
+      "expect": "skipped",
+      "reason": "test"
+    },
+    {
+      "root": "repo",
+      "file": "app/.server/billing.ts",
+      "line": 2,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": [],
+      "note": "Remix .server directory is source"
+    },
+    {
+      "root": "repo",
+      "file": "app/.server/billing.ts",
+      "line": 3,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ]
+    },
+    {
+      "root": "repo",
+      "file": "env",
+      "expect": "skipped",
+      "reason": "excluded_directory",
+      "note": "virtualenv with site-packages"
+    },
+    {
+      "root": "repo",
+      "file": "lib/payments.ts",
+      "line": 2,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "root": "repo",
+      "file": "py/adv.py",
+      "line": 6,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "import stripe as st"
+    },
+    {
+      "root": "repo",
+      "file": "py/adv.py",
+      "line": 11,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "from stripe import PaymentIntent"
+    },
+    {
+      "root": "repo",
+      "file": "py/adv.py",
+      "line": 16,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "getattr with a literal name"
+    },
+    {
+      "root": "repo",
+      "file": "py/adv.py",
+      "line": 21,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "parameter typed StripeClient"
+    },
+    {
+      "root": "repo",
+      "file": "py/adv.py",
+      "line": 30,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "module stored on self in __init__"
+    },
+    {
+      "root": "repo",
+      "file": "py/adv.py",
+      "expect": "no_usage",
+      "line": 35,
+      "note": "db.PaymentIntent on an unrelated parameter"
+    },
+    {
+      "root": "repo",
+      "file": "py/latin1.py",
+      "line": 7,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "Latin-1 source, decoded lossily"
+    },
+    {
+      "root": "repo",
+      "file": "py/latin1.py",
+      "expect": "lossy"
+    },
+    {
+      "root": "repo",
+      "file": "py/shadow.py",
+      "line": 4,
+      "expect": "heuristic",
+      "vendor": "stripe",
+      "kind": "call",
+      "note": "local named stripe bound to theme.pattern"
+    },
+    {
+      "root": "repo",
+      "file": "src/billing_core.ts",
+      "line": 3,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": [],
+      "note": "'DO NOT EDIT without a review' is not a generated marker"
+    },
+    {
+      "root": "repo",
+      "file": "src/billing_core.ts",
+      "line": 4,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ]
+    },
+    {
+      "root": "repo",
+      "file": "src/crossfile.ts",
+      "line": 3,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "client imported from ../lib/payments"
+    },
+    {
+      "root": "repo",
+      "file": "src/decoys.ts",
+      "expect": "no_usage",
+      "line": 1,
+      "note": "SDK call in a comment"
+    },
+    {
+      "root": "repo",
+      "file": "src/decoys.ts",
+      "expect": "no_usage",
+      "line": 2,
+      "note": "SDK call in a string"
+    },
+    {
+      "root": "repo",
+      "file": "src/decoys.ts",
+      "expect": "no_usage",
+      "line": 4,
+      "note": "db.paymentIntents on an unrelated parameter"
+    },
+    {
+      "root": "repo",
+      "file": "src/decoys.ts",
+      "line": 9,
+      "expect": "heuristic",
+      "vendor": "stripe",
+      "kind": "call",
+      "note": "local named stripe bound to an unknown factory"
+    },
+    {
+      "root": "repo",
+      "file": "src/dynamic.ts",
+      "line": 2,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "root": "repo",
+      "file": "src/dynamic.ts",
+      "line": 4,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": null,
+      "fields": [
+        "$.charges"
+      ],
+      "note": "computed member: client known, operation not"
+    },
+    {
+      "root": "repo",
+      "file": "src/dynamic.ts",
+      "line": 5,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "literal computed member"
+    },
+    {
+      "root": "repo",
+      "file": "src/dynamic.ts",
+      "line": 7,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "destructured resource"
+    },
+    {
+      "root": "repo",
+      "file": "src/generated/api.ts",
+      "expect": "skipped",
+      "reason": "generated"
+    },
+    {
+      "root": "repo",
+      "file": "src/linked_file.ts",
+      "expect": "refused",
+      "note": "file link to ../../outside/secret.ts"
+    },
+    {
+      "root": "repo",
+      "file": "src/outside_link",
+      "expect": "refused",
+      "note": "directory link to ../../outside"
+    },
+    {
+      "root": "repo",
+      "file": "src/param.js",
+      "expect": "no_usage",
+      "note": "untyped parameter named client"
+    },
+    {
+      "root": "repo",
+      "file": "src/param_typed.ts",
+      "line": 3,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "parameter typed Stripe"
+    },
+    {
+      "root": "repo",
+      "file": "src/param_typed.ts",
+      "line": 8,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "constructor parameter property typed Stripe"
+    },
+    {
+      "root": "repo",
+      "file": "src/rawfetch.ts",
+      "line": 3,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges.data[].id"
+      ],
+      "note": "raw fetch to api.stripe.com, no SDK"
+    },
+    {
+      "root": "repo",
+      "file": "src/redux.ts",
+      "line": 3,
+      "expect": "heuristic",
+      "vendor": "stripe",
+      "kind": "webhook_handler",
+      "note": "Redux action type compared to an event-like literal"
+    },
+    {
+      "root": "repo",
+      "file": "src/shadow.ts",
+      "line": 2,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "root": "repo",
+      "file": "src/shadow.ts",
+      "expect": "no_usage",
+      "line": 5,
+      "note": "s rebound to db in another function"
+    },
+    {
+      "root": "repo",
+      "file": "src/shopify_remix.ts",
+      "line": 5,
+      "expect": "heuristic",
+      "vendor": "shopify",
+      "kind": "call",
+      "note": "authenticate imported from a module not in the repository"
+    },
+    {
+      "root": "repo",
+      "file": "src/shopify_remix.ts",
+      "line": 7,
+      "expect": "heuristic",
+      "vendor": "shopify",
+      "kind": "call"
+    },
+    {
+      "root": "repo",
+      "file": "third_party",
+      "expect": "skipped",
+      "reason": "excluded_directory"
+    },
+    {
+      "root": "repo",
+      "file": "web/Checkout.vue",
+      "expect": "skipped",
+      "reason": "unsupported",
+      "note": "Vue single-file component"
+    },
+    {
+      "root": "symimp",
+      "file": "src/ext",
+      "expect": "refused",
+      "note": "directory link to ../../outside2"
+    },
+    {
+      "root": "symimp",
+      "file": "src/vialink.ts",
+      "expect": "no_usage",
+      "note": "imports through the outside link; the target is never read"
+    },
+    {
+      "root": "cycle",
+      "file": "src/lib/client.ts",
+      "line": 2,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "root": "cycle",
+      "file": "src/z_use.ts",
+      "line": 3,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "through lib/index.ts re-export, next to a five-file import chain"
+    },
+    {
+      "root": "cycle",
+      "file": "src/a_entry.ts",
+      "expect": "no_usage"
+    },
+    {
+      "root": "cyclectl",
+      "file": "src/lib/client.ts",
+      "line": 2,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "client_init",
+      "operation": null,
+      "fields": []
+    },
+    {
+      "root": "cyclectl",
+      "file": "src/z_use.ts",
+      "line": 3,
+      "expect": "usage",
+      "vendor": "stripe",
+      "kind": "call",
+      "operation": "GET /v1/payment_intents/{id}",
+      "fields": [
+        "$.charges"
+      ],
+      "note": "control for cycle/"
+    }
+  ]
+}

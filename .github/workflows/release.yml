@@ -1,0 +1,171 @@
+# Tag vX.Y.Z (the workspace version in Cargo.toml) to publish gitgo and
+# gitgo-mcp binaries. The GitHub Action (action.yml) downloads
+# gitgo-<target>.tar.gz from the release its tag names, and checks it against
+# the .sha256 file next to it. Publishing also moves the major tag (v1) to the
+# new release when it is the newest vX.Y.Z of that major, so
+# `uses: gitgo-hq/gitgo@v1` follows it; only the newest vX.Y.Z overall is
+# marked latest. A tag with a pre-release part (v1.2.3-rc1) is published as a
+# pre-release and moves nothing.
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-pc-windows-msvc, os: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Tag matches the workspace version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          test "$TAG" = "v$version" || { echo "::error::tag $TAG does not match Cargo.toml version $version"; exit 1; }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p gitgo-cli -p gitgo-mcp
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ext=''
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          # Relative paths only: GNU tar on Windows reads `D:\...` as a remote host.
+          tar -czf "gitgo-$TARGET.tar.gz" -C "target/$TARGET/release" "gitgo$ext" "gitgo-mcp$ext"
+          if command -v sha256sum >/dev/null; then sha256sum "gitgo-$TARGET.tar.gz"; else shasum -a 256 "gitgo-$TARGET.tar.gz"; fi > "gitgo-$TARGET.tar.gz.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gitgo-${{ matrix.target }}
+          path: gitgo-${{ matrix.target }}.tar.gz*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      latest: ${{ steps.release.outputs.latest }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          merge-multiple: true
+      # Signed build provenance for each tarball, so anyone can check it came
+      # from this workflow at this tag:
+      #   gh attestation verify gitgo-<target>.tar.gz --repo gitgo-hq/gitgo \
+      #     --signer-workflow gitgo-hq/gitgo/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+      # Here, not in the build jobs, so no cargo build script can request the
+      # signing token. GitHub signs for public repositories only (private ones
+      # need Enterprise Cloud), so a private repository skips it.
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: gitgo-*.tar.gz
+      - name: Create the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # decide TAG, with the repository's tag names on stdin: prints
+          # "prerelease" for a tag with a pre-release part, else four words:
+          # move or keep (the major tag moves only when TAG is the newest
+          # vX.Y.Z of its major), latest or not-latest (latest only when TAG
+          # is the newest vX.Y.Z of all), the newest of its major, the newest.
+          decide() {
+            local plain top all
+            case "$1" in *-*) echo prerelease; return ;; esac
+            plain="$({ cat; echo "$1"; } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1.2,1n -k2,2n -k3,3n)"
+            top="$(printf '%s\n' "$plain" | grep "^${1%%.*}\." | tail -n 1)"
+            all="$(printf '%s\n' "$plain" | tail -n 1)"
+            if [ "$top" = "$1" ]; then printf 'move '; else printf 'keep '; fi
+            if [ "$all" = "$1" ]; then printf 'latest '; else printf 'not-latest '; fi
+            echo "$top $all"
+          }
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")')"
+          read -r major latest top all <<<"$(printf '%s\n' "$tags" | decide "$TAG")"
+          flags=(--latest)
+          if [ "$major" = prerelease ]; then
+            flags=(--prerelease --latest=false)
+            echo "$TAG is a pre-release: not marked latest, ${TAG%%.*} not moved"
+          elif [ "$major" = keep ]; then
+            flags=(--latest=false)
+            echo "$TAG is older than $top: not marked latest, ${TAG%%.*} not moved"
+          elif [ "$latest" = not-latest ]; then
+            flags=(--latest=false)
+            echo "$TAG is older than $all: not marked latest"
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" gitgo-*.tar.gz gitgo-*.tar.gz.sha256
+          echo "major=$major" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+      - name: Move the major tag
+        if: ${{ steps.release.outputs.major == 'move' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          major="${TAG%%.*}"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$major" -f sha="$sha" -F force=true >/dev/null \
+            || gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$major" -f sha="$sha" >/dev/null
+          echo "$major -> $TAG ($sha)"
+
+  homebrew:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          merge-multiple: true
+          path: release-artifacts
+      - name: Render Homebrew formula
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash integrations/homebrew/render-formula.sh \
+            --version "${TAG#v}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir release-artifacts \
+            --out gitgo.rb
+          ruby -c gitgo.rb
+      # gitgo-hq/homebrew-tap copies this file from the latest release
+      # (its own sync workflow), so no token for the tap is stored here.
+      - name: Upload formula to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" gitgo.rb --repo "$GITHUB_REPOSITORY" --clobber
