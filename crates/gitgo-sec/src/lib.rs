@@ -447,7 +447,8 @@ mod tests {
         assert_eq!(hits[0].severity, Severity::Block);
 
         let demo_only = "JWT_SECRET=super-secret-local-dev-value-123456\n";
-        assert!(scan_extra(".env.local.example", demo_only).is_empty());
+        let demo_hits = scan_extra(".env.local.example", demo_only);
+        assert!(demo_hits.is_empty(), "{demo_hits:?}");
         assert_eq!(scan_extra(".env.local", demo_only).len(), 1);
     }
 }

@@ -3742,7 +3742,8 @@ mod tests {
         assert_eq!(take_shared(&buf), b"hello");
         let (buf, done) = read_shared(None::<io::Cursor<Vec<u8>>>, 4);
         done.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(take_shared(&buf).is_empty());
+        let drained = take_shared(&buf);
+        assert!(drained.is_empty(), "{drained:?}");
     }
 
     #[test]

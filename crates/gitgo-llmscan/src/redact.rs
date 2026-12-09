@@ -785,13 +785,12 @@ fn assigned_name(before: &str) -> Option<&str> {
         rest
     } else if let Some(rest) = rest.strip_suffix(":=") {
         rest
-    } else if let Some(rest) = rest.strip_suffix(['=', ':']) {
+    } else {
+        let rest = rest.strip_suffix(['=', ':'])?;
         if rest.ends_with(['=', '!', '<', '>', ':']) {
             return None;
         }
         rest
-    } else {
-        return None;
     };
     let rest = rest.trim_end_matches([' ', '\t']);
     let rest = rest.strip_suffix(QUOTES).unwrap_or(rest);

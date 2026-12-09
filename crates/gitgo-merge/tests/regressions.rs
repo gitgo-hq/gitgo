@@ -1204,7 +1204,8 @@ fn a_branch_whose_resolution_lands_is_not_reported_held() {
         !r.branches.iter().any(|b| b.outcome.needs_attention()),
         "{r:#?}"
     );
-    assert!(Holds::load(&repo).unwrap().branches.is_empty());
+    let remaining_holds = Holds::load(&repo).unwrap().branches;
+    assert!(remaining_holds.is_empty(), "{remaining_holds:?}");
 }
 
 // R3-3. A hold from an earlier run still needs a person (exit 1), while a

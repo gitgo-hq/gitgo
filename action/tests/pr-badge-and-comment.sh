@@ -69,7 +69,7 @@ if [ -n "$cfg_file" ]; then
   if [ ! -f "$cfg_file" ]; then
     echo "MISSING_CFG_FILE" >> "$CURL_ERROR_LOG"
   else
-    mode="$(stat -f '%Lp' "$cfg_file" 2>/dev/null || stat -c '%a' "$cfg_file" 2>/dev/null || echo '')"
+    mode="$(stat -c '%a' "$cfg_file" 2>/dev/null || stat -f '%Lp' "$cfg_file" 2>/dev/null || echo '')"
     if [ "$mode" != "600" ]; then
       echo "BAD_CFG_MODE:$mode" >> "$CURL_ERROR_LOG"
     fi

@@ -152,7 +152,8 @@ fn conflict_with_main_holds_at_that_tip_and_retries_a_new_tip() {
         r3.branches
     );
     // The automatic hold is gone once merged.
-    assert!(Holds::load(&t.repo()).unwrap().branches.is_empty());
+    let holds = Holds::load(&t.repo()).unwrap().branches;
+    assert!(holds.is_empty(), "{holds:?}");
 }
 
 #[test]
@@ -809,7 +810,8 @@ fn a_target_that_fails_the_check_blames_no_branch() {
     assert!(matches!(r.target_move, TargetMove::TargetFailsCheck { .. }));
     assert!(matches!(outcome(&r, "feat/a"), Outcome::Deferred { .. }));
     assert_eq!(b.tip("main"), before);
-    assert!(Holds::load(&b.repo()).unwrap().branches.is_empty());
+    let holds = Holds::load(&b.repo()).unwrap().branches;
+    assert!(holds.is_empty(), "{holds:?}");
 }
 
 // ---- races -----------------------------------------------------------------

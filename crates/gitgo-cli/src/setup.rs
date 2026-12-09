@@ -341,7 +341,7 @@ fn collect_doctor(repo_path: &Path, home: Option<&Path>) -> DoctorReport {
             };
             let configured_target = repo_cfg.as_ref().map(|c| c.merge.target.as_str());
             if let Some(cfg_target) = configured_target
-                && repo.branches().ok().is_some_and(|bs| {
+                && repo.branches().is_ok_and(|bs| {
                     !(bs.iter().any(|b| b.name == cfg_target)
                         || (bs.is_empty() && branch.as_deref() == Some(cfg_target)))
                 })

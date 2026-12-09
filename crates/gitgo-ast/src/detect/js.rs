@@ -1422,10 +1422,8 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         let (binding, props) = if let Some(chain) = self.chain(callee) {
             let (b, start) = self.bound_receiver(&chain, call)?;
             (b, chain.props[start..].to_vec())
-        } else if let Some(found) = self.call_receiver(callee) {
-            found
         } else {
-            return None;
+            self.call_receiver(callee)?
         };
         if binding.handle != Handle::SupabaseClient {
             return None;

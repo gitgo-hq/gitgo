@@ -1453,13 +1453,12 @@ fn find_env_secret_span(line: &str) -> Option<(usize, usize)> {
         let lhs = body[..e].trim_end_matches(':').trim();
         let name = lhs.split(':').next().unwrap_or(lhs).trim();
         (e, '=', name)
-    } else if let Some(c) = body.find(':') {
+    } else {
+        let c = body.find(':')?;
         if body.as_bytes().get(c + 1) == Some(&b':') {
             return None;
         }
         (c, ':', body[..c].trim())
-    } else {
-        return None;
     };
 
     let raw_key = key_part.trim_matches(['"', '\'']);
@@ -1826,7 +1825,8 @@ mod tests {
 NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0
 JWT_SECRET=super-secret-jwt-token-with-at-least-32-chars-123
 ";
-        assert!(scan_content(".env.local.example", example_only).is_empty());
+        let example_hits = scan_content(".env.local.example", example_only);
+        assert!(example_hits.is_empty(), "{example_hits:?}");
 
         let live_key = format!(
             "STRIPE_SECRET_KEY={}{}\n",

@@ -4129,7 +4129,8 @@ fn format_call_only_consts(tail: &str) -> Option<&str> {
         let close = format!("\"{}", "#".repeat(hashes));
         let end = raw.find(&close)?;
         (&raw[..end], &raw[end + close.len()..])
-    } else if let Some(lit) = rest.strip_prefix('"') {
+    } else {
+        let lit = rest.strip_prefix('"')?;
         let bytes = lit.as_bytes();
         let mut i = 0;
         loop {
@@ -4141,8 +4142,6 @@ fn format_call_only_consts(tail: &str) -> Option<&str> {
             }
         }
         (&lit[..i], &lit[i + 1..])
-    } else {
-        return None;
     };
     // Arguments after the format string would be interpolated too.
     if after.trim_start().starts_with(',') {

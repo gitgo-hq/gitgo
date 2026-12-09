@@ -401,7 +401,7 @@ fn is_import_line(line_lower: &str) -> bool {
 
 fn matched_import_package<'a>(rule: &'a VendorRule, line_lower: &str) -> Option<&'a str> {
     for &(_, pkg) in rule.packages {
-        let pkg_lower = pkg;
+        let pkg_lower = pkg.to_ascii_lowercase();
         if pkg_lower.len() < 4 {
             continue;
         }
@@ -417,11 +417,11 @@ fn matched_import_package<'a>(rule: &'a VendorRule, line_lower: &str) -> Option<
             || line_lower.starts_with(&format!("use {rust_ident};"))
             || line_lower.starts_with(&format!("from {rust_ident} "))
             || line_lower.starts_with(&format!("from {rust_ident}."))
-            || line_lower.starts_with(&format!("import {rust_ident}"))
+            || (line_lower.starts_with(&format!("import {rust_ident}"))
                 && line_lower
                     .as_bytes()
                     .get("import ".len() + rust_ident.len())
-                    .is_none_or(|b| matches!(b, b' ' | b'.' | b',' | b';'))
+                    .is_none_or(|b| matches!(b, b' ' | b'.' | b',' | b';')))
         {
             return Some(pkg);
         }
@@ -465,13 +465,31 @@ mod tests {
             version: "17.0.0".into(),
             path: "package-lock.json".into(),
         }];
-        let samples = vec![(
-            "src/osv_client.rs",
-            "const URL: &str = \"https://api.osv.dev/v1/querybatch\";",
-        )];
+        let samples = vec![
+            (
+                "src/osv_client.rs",
+                "// comment\nconst URL: &str = \"https://api.osv.dev/v1/querybatch\";",
+            ),
+            (
+                "src/billing.ts",
+                "import Stripe from \"stripe\";\nexport const client = new Stripe('sk');\n",
+            ),
+        ];
         let found = detect_vendors(&[], &pkgs, &samples);
         let slugs: Vec<&str> = found.iter().map(|v| v.vendor.as_str()).collect();
         assert!(slugs.contains(&"stripe"), "{slugs:?}");
         assert!(slugs.contains(&"osv"), "{slugs:?}");
+
+        let osv = found.iter().find(|v| v.vendor == "osv").unwrap();
+        assert_eq!(osv.sites.len(), 1);
+        assert_eq!(osv.sites[0].path, "src/osv_client.rs");
+        assert_eq!(osv.sites[0].line, 2);
+        assert_eq!(osv.sites[0].kind, "api_host");
+
+        let stripe = found.iter().find(|v| v.vendor == "stripe").unwrap();
+        assert_eq!(stripe.sites.len(), 1);
+        assert_eq!(stripe.sites[0].path, "src/billing.ts");
+        assert_eq!(stripe.sites[0].line, 1);
+        assert_eq!(stripe.sites[0].kind, "sdk_import");
     }
 }

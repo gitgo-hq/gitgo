@@ -913,6 +913,7 @@ mod tests {
                 "/v1/subscription_items/{id}/usage_record_summaries"
             ))
         );
-        assert!(OperationIndex::stripe_convention_candidates("create").is_empty());
+        let create_candidates = OperationIndex::stripe_convention_candidates("create");
+        assert!(create_candidates.is_empty(), "{create_candidates:?}");
     }
 }

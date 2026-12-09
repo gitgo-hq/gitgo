@@ -559,7 +559,7 @@ func preview(c *client.API) {\n\
             assert!(problem.contains("sites"), "{problem}");
         }
         let empty = check(json!({"sites": []}), &part(&lines, false), &listed()).unwrap();
-        assert!(empty.found.is_empty());
+        assert!(empty.found.is_empty(), "{:?}", empty.found);
         assert_eq!(empty.dropped, 0);
     }
 

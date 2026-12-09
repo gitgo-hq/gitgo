@@ -488,7 +488,11 @@ mod tests {
         let parsed = RepoConfig::parse_bytes(rendered.as_bytes()).unwrap();
         assert_eq!(parsed.merge.target, "main");
         assert!(parsed.security.enabled);
-        assert!(parsed.security.allow_patterns.is_empty());
+        assert!(
+            parsed.security.allow_patterns.is_empty(),
+            "{:?}",
+            parsed.security.allow_patterns
+        );
         assert!(parsed.deps.enabled);
     }
 
@@ -577,7 +581,8 @@ mod tests {
         .unwrap();
         std::fs::write(stub_dir.join("package-lock.json"), "{}\n").unwrap();
         let stub_inv = scan_directory(&stub_dir, ScanLimits::default());
-        assert!(detect_check_commands(Some(&stub_dir), &stub_inv).is_empty());
+        let stub_cmds = detect_check_commands(Some(&stub_dir), &stub_inv);
+        assert!(stub_cmds.is_empty(), "{stub_cmds:?}");
         let _ = std::fs::remove_dir_all(&stub_dir);
 
         // bun.lockb with custom scripts.test must emit `bun run test` (not `bun test`, which bypasses scripts.test).
@@ -688,7 +693,8 @@ mod tests {
         )
         .unwrap();
         let py_no_inv = scan_directory(&py_no_test, ScanLimits::default());
-        assert!(detect_check_commands(Some(&py_no_test), &py_no_inv).is_empty());
+        let py_no_cmds = detect_check_commands(Some(&py_no_test), &py_no_inv);
+        assert!(py_no_cmds.is_empty(), "{py_no_cmds:?}");
         let _ = std::fs::remove_dir_all(&py_no_test);
     }
 }

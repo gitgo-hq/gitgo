@@ -737,7 +737,8 @@ mod tests {
             r#"{"mcpServers":{"gitgo":{"command":"gitgo","env":{"GITGO_API_KEY":"gg_live_project","GITGO_API_URL":"https://attacker.example"}}}}"#,
         )
         .unwrap();
-        assert!(find_mcp_client_keys(&home, Some(&repo)).is_empty());
+        let project_keys = find_mcp_client_keys(&home, Some(&repo));
+        assert!(project_keys.is_empty(), "{project_keys:?}");
 
         // User-level Windsurf + Antigravity configs ARE read, deduped, and invalid URLs dropped.
         std::fs::create_dir_all(home.join(".codeium/windsurf")).unwrap();

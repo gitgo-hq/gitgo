@@ -709,10 +709,9 @@ fn parse_gh_repo_spec(remote_url: &str) -> Option<String> {
     {
         let without_user = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
         without_user.split_once('/')?
-    } else if let Some(after_at) = trimmed.strip_prefix("git@") {
-        after_at.split_once(':')?
     } else {
-        return None;
+        let after_at = trimmed.strip_prefix("git@")?;
+        after_at.split_once(':')?
     };
     let host_no_port = host.split(':').next().unwrap_or(host);
     let mut segs = path.trim_start_matches('/').split('/');
@@ -2422,10 +2421,9 @@ mod tests {
         args.pr = true;
         let code = run(&repo, &Policy::default(), &args, true).unwrap();
         assert_eq!(code, ExitCode::from(2));
-        assert!(
-            git(&origin, &["for-each-ref", "refs/heads/gitgo/"])
-                .trim()
-                .is_empty()
+        assert_eq!(
+            git(&origin, &["for-each-ref", "refs/heads/gitgo/"]).trim(),
+            ""
         );
         assert_eq!(git(&local, &["rev-parse", "main"]).trim(), base);
         std::fs::remove_dir_all(&root).unwrap();

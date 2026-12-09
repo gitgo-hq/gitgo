@@ -328,10 +328,10 @@ upsert_pr_comment() {
 # and drops the rest without saying so. Passes 10 of each kind and counts the
 # others for annotation_note.
 cap_annotations() {
-  awk -v left="$out_dir/annotations-left" '
+  GITGO_ANNOTATIONS_LEFT="$out_dir/annotations-left" awk '
     match($0, /^::[a-z]+/) { k = substr($0, 3, RLENGTH - 2); if (++n[k] > 10) { over++; next } }
     { print }
-    END { print over + 0 > left }
+    END { print over + 0 > ENVIRON["GITGO_ANNOTATIONS_LEFT"] }
   '
 }
 annotation_note() {

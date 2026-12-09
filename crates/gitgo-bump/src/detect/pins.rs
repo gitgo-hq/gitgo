@@ -278,7 +278,8 @@ mod tests {
             "const stripe = new Stripe(key, {{ apiVersion: '2024-09-30.{}' }});\n",
             "a".repeat(100_000)
         );
-        assert!(values(&long).is_empty());
+        let long_vals = values(&long);
+        assert!(long_vals.is_empty(), "{long_vals:?}");
     }
 
     #[test]
