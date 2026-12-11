@@ -80,7 +80,7 @@ inputs:
     default: 'false'
   version:
     description: >-
-      gitgo release to download - v1.1.0, 1.1.0, a major tag such as v1, or latest. The step fails when that
+      gitgo release to download - v1.1.1, 1.1.1, a major tag such as v1, or latest. The step fails when that
       release has no binary for the runner. Default - the release named by this action's ref; a ref with no
       release (a branch, a commit, or `uses: ./`) builds the CLI from source with cargo.
     default: ''

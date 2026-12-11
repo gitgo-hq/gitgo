@@ -151,15 +151,27 @@ By default, GitGo never posts pull request comments (`pr-comment: 'false'`), so 
 
 Set `pr-comment: always` to keep the sticky summary comment updated on clean pull requests as well. On fork pull requests or workflows without `pull-requests: write`, commenting degrades to a notice without failing the check.
 
+## Run deterministic security, secret and dependency checks
+
+Set `mode: check` to run `gitgo check --security --deps --api` on pull requests (comparing against the base commit when present, or the full tree otherwise) and emit a SARIF 2.1.0 report with inline annotations:
+
+```yaml
+      - uses: gitgo-hq/gitgo@v1
+        with:
+          mode: check
+          fail-on: block
+```
+
 ## Inputs
 
 | Input | Default | What it does |
 | --- | --- | --- |
+| `mode` | `auto` | `auto` runs API spec diff/scan when `spec` or `from`+`to` are set, else SDK bump checks. `check` runs unified deterministic security, secret, dependency and external API checks with SARIF 2.1.0 output. |
 | `spec` | | API description tracked in the repository; compared at the base commit and at the head. Leave `spec`, `from` and `to` empty to check SDK and API version changes. |
 | `from`, `to` | | Two API descriptions to compare, instead of `spec`. |
 | `scan` | `true` | `false` only compares the descriptions. |
-| `path` | `.` | Directory or file to scan, with `spec` or `from` and `to`. The SDK and API version check always scans the whole repository. |
-| `fail-on` | `breaking` | `breaking`, `risky` or `never`. |
+| `path` | `.` | Directory or file to scan, with `spec`, `from` and `to`, or `mode: check`. The SDK and API version check always scans the whole repository. |
+| `fail-on` | `breaking` | `breaking`, `risky` or `never` in `mode: auto`; `block`, `warn` or `never` in `mode: check` (`breaking` maps to `block`, `risky` maps to `warn`). |
 | `include-tests` | `false` | Scan test files too. |
 | `include-heuristic` | `false` | Also report matches by field name only. |
 | `model` | | `anthropic` or `openai`: also scan code in every other language with a model, on your own key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in `env`). |
@@ -168,15 +180,15 @@ Set `pr-comment: always` to keep the sticky summary comment updated on clean pul
 | `annotations` | `true` | Annotate affected lines. GitHub shows at most 10 error and 10 warning annotations per step; the summary says how many more there are. |
 | `badge` | `true` | Append the one-line `Checked by [GitGo](https://gitgo.dev) — <verdict>` footer to the job summary and any pull request comment. |
 | `pr-comment` | `false` | Post or update a single sticky pull request comment: `false` (disabled), `on-findings` (only when breaking, blocking, or risky findings are caught), or `always`. Needs `pull-requests: write`; degrades to a notice if unavailable. |
-| `version` | the action's tag | gitgo release to download: `v1.1.0`, `1.1.0`, a major tag such as `v1`, or `latest`. The step fails when that release has no binary for the runner. Without it, `uses: ./` or a branch builds the CLI from source. |
+| `version` | the action's tag | gitgo release to download: `v1.1.1`, `1.1.1`, a major tag such as `v1`, or `latest`. The step fails when that release has no binary for the runner. Without it, `uses: ./` or a branch builds the CLI from source. |
 
 ## Outputs
 
 | Output | Value |
 | --- | --- |
 | `gate` | `pass` or `fail`, by `fail-on`; `error` when GitGo could not run; empty when gitgo could not be installed. |
-| `breaking` | Number of breaking findings. |
-| `report` | Path of the SARIF (scan) or JSON (compare only, or SDK and API versions) report. |
+| `breaking` | Number of breaking findings (or blocking findings in `mode: check`). |
+| `report` | Path of the SARIF 2.1.0 (scan or `mode: check`) or JSON (compare only, or SDK and API versions) report. |
 | `summary-line` | Plain-text one-line verdict (for example, `Checked by gitgo — 2 breaking API changes blocked` or `Checked by gitgo — no breaking changes`). |
 
 The step exits 0 on pass, 1 when a finding reaches `fail-on`, and 2 when GitGo could not run (a missing file, an unparseable spec). Exit 2 is never a pass.

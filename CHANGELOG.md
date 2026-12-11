@@ -12,7 +12,7 @@ All notable changes to GitGo are documented here.
 
 ### CLI Ergonomics & Architecture
 - Unified exit-code handling, `NO_COLOR`-aware terminal styling, JSON serialization, pluralization, and hardened Git execution in a shared CLI core (`cli_common`).
-- Added positional `[PATH]` support to `gitgo doctor` and `gitgo init`, and `--json` shorthand across `doctor`, `init`, `scan`, `diff`, `usages`, `bump`, `auth status`, and `replay`.
+- Added positional `[PATH]` support to `gitgo doctor`, `gitgo init`, and `gitgo hooks`, and `--json` shorthand across `check`, `doctor`, `init`, `scan`, `diff`, `usages`, `bump`, `auth status`, and `replay` (plus `--format json` on `merge`).
 - Improved `gitgo check` summaries for repositories with manifests but no lockfile, added actionable `hint:` next-step lines on blocking runs, and added `full` and `allowlist` parity to the MCP `gitgo_check` tool.
 
 ### Security & Action Precision
@@ -25,7 +25,7 @@ All notable changes to GitGo are documented here.
 ### Vendor upgrades
 - Watches the APIs and SDKs your repositories depend on, including Shopify, Stripe, OpenAI, Anthropic, Google and GitHub.
 - Links each repository to what it depends on, from its lockfiles and manifests.
-- Alerts you in Slack, email, PagerDuty or Datadog when a new release breaks a repository you connected.
+- Alerts you in Slack, email, or webhook when a new release breaks a repository you connected.
 - Opens an upgrade pull request when GitGo can patch the change. Choose draft, open or alert only for each tracker or dependency.
 - Mark whether a flagged release broke your code.
 - See what each check of a tracker found, and which of your settings decided whether you got an alert.

@@ -2,7 +2,7 @@
 # Render Formula/gitgo.rb from a release tag and its four .sha256 files.
 #
 # Usage:
-#   integrations/homebrew/render-formula.sh --version 1.1.0 --dir ./artifacts [--repo gitgo-hq/gitgo] [--out Formula/gitgo.rb]
+#   integrations/homebrew/render-formula.sh --version 1.1.1 --dir ./artifacts [--repo gitgo-hq/gitgo] [--out Formula/gitgo.rb]
 set -euo pipefail
 
 version=""

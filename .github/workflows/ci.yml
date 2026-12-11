@@ -17,6 +17,172 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Positive-allowlist workspace boundary, Apache-2.0 license, and commit hygiene check.
+  boundary-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Enforce public workspace allowlist, licenses, and commit hygiene
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          root = Path(".").resolve()
+
+          allowed_top_level = {
+              ".claude-plugin",
+              ".git",
+              ".gitgo",
+              ".github",
+              ".gitignore",
+              ".gitleaks.toml",
+              "CHANGELOG.md",
+              "Cargo.lock",
+              "Cargo.toml",
+              "LICENSE",
+              "README.md",
+              "SECURITY.md",
+              "action",
+              "action.yml",
+              "clippy.toml",
+              "crates",
+              "deny.toml",
+              "docs",
+              "integrations",
+              "security",
+              "tools",
+          }
+          allowed_crates = {
+              "gitgo-ast",
+              "gitgo-bump",
+              "gitgo-cli",
+              "gitgo-core",
+              "gitgo-graphql",
+              "gitgo-inventory",
+              "gitgo-llmscan",
+              "gitgo-mcp",
+              "gitgo-merge",
+              "gitgo-sec",
+              "gitgo-spec",
+          }
+          allowed_tools = {"tools/stripe-api-versions.py"}
+
+          errors: list[str] = []
+
+          # 1. Strict top-level allowlist
+          for child in sorted(root.iterdir()):
+              if child.name == ".git":
+                  continue
+              if child.is_symlink():
+                  errors.append(f"top-level symlink not allowed: {child.name}")
+              elif child.name not in allowed_top_level:
+                  errors.append(f"unexpected top-level entry: {child.name}")
+
+          # 2. Strict crates/ allowlist
+          crates_dir = root / "crates"
+          if not crates_dir.is_dir():
+              errors.append("missing crates/ directory")
+          else:
+              found_crates = set()
+              for child in sorted(crates_dir.iterdir()):
+                  if child.is_symlink() or not child.is_dir():
+                      errors.append(f"invalid entry under crates/: {child.name}")
+                  elif child.name not in allowed_crates:
+                      errors.append(f"non-allowlisted crate under crates/: {child.name}")
+                  else:
+                      found_crates.add(child.name)
+              if missing := sorted(allowed_crates - found_crates):
+                  errors.append(f"missing allowlisted crates: {missing}")
+
+          # 3. Strict tools/ allowlist
+          tools_dir = root / "tools"
+          if tools_dir.is_dir():
+              for p in sorted(tools_dir.rglob("*")):
+                  if p.is_file() or p.is_symlink():
+                      rel = p.relative_to(root).as_posix()
+                      if rel not in allowed_tools:
+                          errors.append(f"non-allowlisted file under tools/: {rel}")
+
+          # 4. Apache-2.0 license verification on workspace and every crate
+          root_cargo = tomllib.loads((root / "Cargo.toml").read_text())
+          ws_lic = root_cargo.get("workspace", {}).get("package", {}).get("license")
+          if ws_lic != "Apache-2.0":
+              errors.append(f"Cargo.toml workspace.package.license must be 'Apache-2.0' (got {ws_lic!r})")
+          for name in sorted(allowed_crates):
+              manifest = root / "crates" / name / "Cargo.toml"
+              if not manifest.is_file():
+                  errors.append(f"missing crates/{name}/Cargo.toml")
+                  continue
+              lic = tomllib.loads(manifest.read_text()).get("package", {}).get("license")
+              if lic != "Apache-2.0":
+                  errors.append(f"crates/{name}/Cargo.toml license must be 'Apache-2.0' (got {lic!r})")
+
+          # 5. Disallowed license/restriction markers across all files
+          restricted_literals = [
+              "License" + "Ref-",
+              "DO NOT " + "DISTRIBUTE",
+          ]
+          restricted_word_re = re.compile(
+              r"\b(?:" + ("PROPR" + "IETARY") + "|" + ("CONFID" + "ENTIAL") + r")\b",
+              re.I | re.ASCII,
+          )
+          for dp, dns, fns in os.walk(root, followlinks=False):
+              cur = Path(dp)
+              dns[:] = [d for d in sorted(dns) if not (cur == root and d == ".git")]
+              for fn in sorted(fns):
+                  p = cur / fn
+                  rel = p.relative_to(root).as_posix()
+                  if p.is_symlink():
+                      errors.append(f"symlink not allowed in repository: {rel}")
+                      continue
+                  try:
+                      text = p.read_text()
+                  except UnicodeDecodeError:
+                      continue
+                  low = text.lower()
+                  for lit in restricted_literals:
+                      if lit.lower() in low:
+                          errors.append(f"{rel}: contains restricted marker {lit!r}")
+                  if m := restricted_word_re.search(text):
+                      errors.append(f"{rel}: contains restricted word {m.group(0)!r}")
+
+          # 6. Commit message check (no forbidden third-party AI co-author email)
+          bad_email = "noreply@" + "anthropic.com"
+          event = os.environ.get("EVENT_NAME", "")
+          base_sha = os.environ.get("PR_BASE_SHA", "")
+          rev_range = f"{base_sha}..HEAD" if (event == "pull_request" and base_sha) else "HEAD"
+          res = subprocess.run(
+              ["git", "log", rev_range, "--format=%H%x1f%B%x1e"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          for rec in res.stdout.split("\x1e"):
+              rec = rec.strip()
+              if not rec:
+                  continue
+              sha, _, msg = rec.partition("\x1f")
+              if bad_email in msg.lower():
+                  errors.append(f"commit {sha[:12]} contains disallowed co-author email")
+
+          if errors:
+              for err in errors:
+                  print(f"boundary-guard: {err}", file=sys.stderr)
+              sys.exit(1)
+          print(f"boundary-guard: OK ({len(allowed_crates)} open crates verified)")
+          PY
+
   lint:
     runs-on: ubuntu-latest
     steps:

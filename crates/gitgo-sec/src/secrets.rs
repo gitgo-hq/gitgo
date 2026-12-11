@@ -1630,7 +1630,7 @@ fn normalize_secret_key_name(raw: &str) -> String {
 }
 
 /// Identifies `SCREAMING_SNAKE_CASE` environment-variable name constants such as
-/// `"GITGO_HOSTED_LLM_API_KEY"` or `"STRIPE_WEBHOOK_SECRET"` so code defining
+/// `"OPENAI_API_KEY"` or `"STRIPE_WEBHOOK_SECRET"` so code defining
 /// env-var names is not flagged as a hardcoded secret.
 fn is_env_var_name_constant(val: &str) -> bool {
     let looks_like_ident = val.contains('_')
