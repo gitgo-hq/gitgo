@@ -80,6 +80,16 @@ impl UiTab {
         }
     }
 
+    const fn short_title(self) -> &'static str {
+        match self {
+            Self::Overview => "1 Over",
+            Self::Security => "2 Sec",
+            Self::Merge => "3 Merge",
+            Self::Apis => "4 APIs",
+            Self::Auth => "5 Auth",
+        }
+    }
+
     const fn next(self) -> Self {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
@@ -195,6 +205,7 @@ enum Key {
     Home,
     Refresh,
     Help,
+    Tick,
     Other,
 }
 
@@ -230,51 +241,68 @@ pub(crate) fn run(args: &UiArgs) -> Result<ExitCode, CliError> {
     };
 
     let mut stdin = io::stdin().lock();
+    let mut last_size = (0usize, 0usize);
+    let mut dirty = true;
     loop {
-        let (cols, rows) = terminal_size().unwrap_or((args.width.clamp(64, 220), 32));
-        let frame = render_frame(&data, &state, cols, rows, palette, true);
-        let mut stdout = io::stdout().lock();
-        let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
-        let _ = stdout.flush();
-        drop(stdout);
+        let size = terminal_size().unwrap_or((args.width.clamp(64, 220), 32));
+        if dirty || size != last_size {
+            let (cols, rows) = size;
+            let frame = render_frame(&data, &state, cols, rows, palette, true);
+            let mut stdout = io::stdout().lock();
+            let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
+            let _ = stdout.flush();
+            drop(stdout);
+            last_size = size;
+            dirty = false;
+        }
 
         match read_key(&mut stdin) {
-            None | Some(Key::Quit) => break,
-            Some(Key::TabNext) => {
+            Key::Quit => break,
+            Key::Tick | Key::Other => {}
+            Key::TabNext => {
                 state.tab = state.tab.next();
                 state.scroll = 0;
+                dirty = true;
             }
-            Some(Key::TabPrev) => {
+            Key::TabPrev => {
                 state.tab = state.tab.prev();
                 state.scroll = 0;
+                dirty = true;
             }
-            Some(Key::SelectTab(t)) => {
+            Key::SelectTab(t) => {
                 state.tab = t;
                 state.scroll = 0;
+                dirty = true;
             }
-            Some(Key::Down) => {
+            Key::Down => {
                 state.scroll = state.scroll.saturating_add(1);
+                dirty = true;
             }
-            Some(Key::Up) => {
+            Key::Up => {
                 state.scroll = state.scroll.saturating_sub(1);
+                dirty = true;
             }
-            Some(Key::PageDown) => {
+            Key::PageDown => {
                 state.scroll = state.scroll.saturating_add(10);
+                dirty = true;
             }
-            Some(Key::PageUp) => {
+            Key::PageUp => {
                 state.scroll = state.scroll.saturating_sub(10);
+                dirty = true;
             }
-            Some(Key::Home) => {
+            Key::Home => {
                 state.scroll = 0;
+                dirty = true;
             }
-            Some(Key::Help) => {
+            Key::Help => {
                 state.show_help = !state.show_help;
+                dirty = true;
             }
-            Some(Key::Refresh) => {
+            Key::Refresh => {
                 data = collect_dashboard(&root, state.full_scan);
                 state.scroll = 0;
+                dirty = true;
             }
-            Some(Key::Other) => {}
         }
     }
 
@@ -507,33 +535,27 @@ fn render_frame(
         p.reset(),
     );
 
-    // Tab strip
-    let mut tab_plain_len = 1usize;
+    // Tab strip (switches to compact labels on narrow terminals so all 5 tabs stay visible)
+    let compact_tabs = inner < 74;
     let mut tab_line = String::from(" ");
     for tab in UiTab::ALL {
-        let label = if tab == state.tab && !p.color {
-            format!("[{}]", tab.title())
+        let name = if compact_tabs {
+            tab.short_title()
         } else {
-            format!(" {} ", tab.title())
+            tab.title()
         };
-        tab_plain_len += label.chars().count() + 1;
+        let label = if tab == state.tab && !p.color {
+            format!("[{name}]")
+        } else {
+            format!(" {name} ")
+        };
         if tab == state.tab {
             let _ = write!(tab_line, "{}{}{} ", p.bg_tab(), label, p.reset());
         } else {
             let _ = write!(tab_line, "{}{}{} ", p.dim(), label, p.reset());
         }
     }
-    let tab_pad = inner.saturating_sub(tab_plain_len);
-    let _ = writeln!(
-        out,
-        "{}│{}{}{}{}│{}",
-        p.cyan(),
-        p.reset(),
-        tab_line,
-        " ".repeat(tab_pad),
-        p.cyan(),
-        p.reset()
-    );
+    write_boxed_line(&mut out, &tab_line, inner, p);
     let _ = writeln!(out, "{}├{}┤{}", p.cyan(), "─".repeat(inner), p.reset());
 
     // Body lines for active tab
@@ -697,18 +719,18 @@ fn render_overview(data: &DashboardData, inner: usize, p: Palette) -> Vec<String
         let dirty_wt = m.dirty_worktrees.len();
         let overlaps = m.dirty_overlaps.len();
         lines.push(format!(
-            "   Merge:     target `{}` — {}{} clean{}, {}{} conflicts{}, {} merged | {} worktrees ({} dirty, {} overlaps)",
+            "   Merge:     target `{}` — {}{} clean{}, {}{}{}, {} merged | {} ({} dirty, {})",
             clean(&m.target),
             p.green(),
             clean_n,
             p.reset(),
             if conflict_n > 0 { p.red() } else { p.dim() },
-            conflict_n,
+            plural(conflict_n, "conflict", "conflicts"),
             p.reset(),
             merged_n,
-            m.worktrees.len(),
+            plural(m.worktrees.len(), "worktree", "worktrees"),
             dirty_wt,
-            overlaps,
+            plural(overlaps, "overlap", "overlaps"),
         ));
     } else if let Some(ref err) = data.map_error {
         lines.push(format!(
@@ -738,9 +760,9 @@ fn render_overview(data: &DashboardData, inner: usize, p: Palette) -> Vec<String
         vendor_names.join(", ")
     };
     lines.push(format!(
-        "   APIs/Deps: {} manifests, {} packages | vendors: {}",
-        data.inventory.manifests.len(),
-        data.inventory.packages.len(),
+        "   APIs/Deps: {}, {} | vendors: {}",
+        plural(data.inventory.manifests.len(), "manifest", "manifests"),
+        plural(data.inventory.packages.len(), "package", "packages"),
         vendor_line
     ));
 
@@ -923,13 +945,13 @@ fn render_merge(data: &DashboardData, inner: usize, p: Palette) -> Vec<String> {
         return lines;
     };
     lines.push(format!(
-        " {}MERGE TRAIN & WORKTREES{}  target: {}  ({} branches, {} worktrees, {} dirty overlaps)",
+        " {}MERGE TRAIN & WORKTREES{}  target: {}  ({}, {}, {})",
         p.bold(),
         p.reset(),
         clean(&m.target),
-        m.branches.len(),
-        m.worktrees.len(),
-        m.dirty_overlaps.len(),
+        plural(m.branches.len(), "branch", "branches"),
+        plural(m.worktrees.len(), "worktree", "worktrees"),
+        plural(m.dirty_overlaps.len(), "dirty overlap", "dirty overlaps"),
     ));
     lines.push(String::new());
 
@@ -994,11 +1016,11 @@ fn render_merge(data: &DashboardData, inner: usize, p: Palette) -> Vec<String> {
         } else {
             format!("{}clean{}", p.green(), p.reset())
         };
-        let path_fit = truncate_chars(&clean(&wt.path), inner.saturating_sub(48));
+        let path_fit = truncate_chars(&clean(&wt.path), inner.saturating_sub(52));
         lines.push(format!(
-            "   {:<24} {:<24} {}",
+            "   {:<24} {} {}",
             truncate_chars(&label, 24),
-            state,
+            pad_visible(&state, 24),
             path_fit
         ));
     }
@@ -1179,10 +1201,10 @@ fn render_auth(data: &DashboardData, inner: usize, p: Palette) -> Vec<String> {
             format!("{}· not detected{}", p.dim(), p.reset())
         };
         lines.push(format!(
-            "   {:<16} {:<30} {}",
+            "   {:<16} {} {}",
             a.agent,
-            status,
-            truncate_chars(&clean(&a.config_path), inner.saturating_sub(50))
+            pad_visible(&status, 30),
+            truncate_chars(&clean(&a.config_path), inner.saturating_sub(51))
         ));
     }
     lines
@@ -1244,6 +1266,15 @@ fn visible_width(s: &str) -> usize {
     width
 }
 
+fn pad_visible(s: &str, width: usize) -> String {
+    let vis = visible_width(s);
+    if vis >= width {
+        s.to_owned()
+    } else {
+        format!("{s}{}", " ".repeat(width - vis))
+    }
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -1289,12 +1320,13 @@ fn truncate_ansi(s: &str, max_visible: usize) -> String {
     out
 }
 
-fn read_key(stdin: &mut impl Read) -> Option<Key> {
+fn read_key(stdin: &mut impl Read) -> Key {
     let mut first = [0u8; 1];
-    if stdin.read(&mut first).ok()? == 0 {
-        return None;
+    match stdin.read(&mut first) {
+        Ok(0) => Key::Tick,
+        Ok(_) => decode_key_bytes(first[0], stdin),
+        Err(_) => Key::Quit,
     }
-    Some(decode_key_bytes(first[0], stdin))
 }
 
 fn decode_key_bytes(b: u8, rest: &mut impl Read) -> Key {
@@ -1379,7 +1411,7 @@ impl TerminalGuard {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty());
         let ok = Command::new("stty")
-            .args(["raw", "-echo"])
+            .args(["raw", "-echo", "min", "0", "time", "1"])
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1455,21 +1487,43 @@ mod tests {
     #[test]
     fn renders_all_tabs_cleanly_without_ansi_when_no_color() {
         let data = sample_data();
-        let palette = Palette { color: false };
-        for tab in UiTab::ALL {
-            let state = UiState {
-                tab,
-                scroll: 0,
-                show_help: true,
-                full_scan: false,
-            };
-            let frame = render_frame(&data, &state, 96, 30, palette, false);
-            assert!(frame.contains("GitGo v"), "missing header on {tab:?}");
-            assert!(
-                !frame.contains('\x1b'),
-                "no_color output must strip all ANSI escapes (including injected repo text): {frame}"
-            );
+        for color in [false, true] {
+            let palette = Palette { color };
+            for width in [64usize, 80, 100, 140] {
+                for tab in UiTab::ALL {
+                    let state = UiState {
+                        tab,
+                        scroll: 0,
+                        show_help: true,
+                        full_scan: false,
+                    };
+                    let frame = render_frame(&data, &state, width, 30, palette, false);
+                    assert!(frame.contains("GitGo v"), "missing header on {tab:?}");
+                    if !color {
+                        assert!(
+                            !frame.contains('\x1b'),
+                            "no_color output must strip all ANSI escapes (including injected repo text): {frame}"
+                        );
+                    }
+                    for (line_idx, line) in frame.lines().enumerate() {
+                        assert_eq!(
+                            visible_width(line),
+                            width,
+                            "border width mismatch on {tab:?} color={color} width={width} line {}: {line:?}",
+                            line_idx + 1
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn pad_visible_ignores_ansi_sequences() {
+        let colored = "\x1b[32m✓ registered\x1b[0m";
+        let padded = pad_visible(colored, 20);
+        assert_eq!(visible_width(&padded), 20);
+        assert!(padded.starts_with(colored));
     }
 
     #[test]

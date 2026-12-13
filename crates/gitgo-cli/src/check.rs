@@ -713,55 +713,67 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
     })
 }
 
-/// Detect external API vendors only in changed/staged files for scoped
-/// `--staged` and `--base` checks, avoiding a full-repository directory walk.
+/// Detect external API vendors strictly from staged (`:0:<path>`) or committed
+/// (`HEAD:<path>`) blobs for scoped `--staged` / `--base` checks, avoiding both
+/// a full-repository directory walk and working-tree content leaks.
 fn detect_scoped_vendors(
     root: &Path,
     toplevel: Option<&Path>,
     args: &CheckArgs,
     staged_only: Option<&HashSet<String>>,
 ) -> Vec<gitgo_inventory::DetectedVendor> {
-    let mut rel_paths: Vec<String> = if let Some(staged) = staged_only {
-        staged.iter().cloned().collect()
-    } else if let (Some(base), Some(top)) = (args.base.as_deref(), toplevel) {
-        let sub = scope_prefix(root, top);
+    let Some(top) = toplevel else {
+        return Vec::new();
+    };
+    let sub = scope_prefix(root, top);
+    let (mut pairs, rev_prefix): (Vec<(String, String)>, &str) = if let Some(staged) = staged_only {
+        let items = staged
+            .iter()
+            .map(|rel| (rel.clone(), to_repo_rel(sub.as_deref(), rel)))
+            .collect();
+        (items, ":0")
+    } else if let Some(base) = args.base.as_deref() {
         let mb = merge_base(top, base).unwrap_or_else(|| base.to_owned());
         let range = format!("{mb}..HEAD");
-        git_range_changed_paths(top, &range)
+        let items = git_range_changed_paths(top, &range)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(full, status)| {
                 if status == 'D' {
                     return None;
                 }
-                sub.as_deref()
-                    .map_or_else(|| Some(full.clone()), |prefix| within_scope(&full, prefix))
+                let rel = sub
+                    .as_deref()
+                    .map_or_else(|| Some(full.clone()), |prefix| within_scope(&full, prefix))?;
+                Some((rel, full))
             })
-            .collect()
+            .collect();
+        (items, "HEAD")
     } else {
         return Vec::new();
     };
-    if rel_paths.is_empty() {
+    if pairs.is_empty() {
         return Vec::new();
     }
-    rel_paths.sort();
-    rel_paths.dedup();
+    pairs.sort();
+    pairs.dedup();
 
     let mut manifests = Vec::new();
     let mut packages = Vec::new();
     let mut source_samples: Vec<(String, String)> = Vec::new();
 
-    for rel in rel_paths.into_iter().take(400) {
-        let abs = root.join(&rel);
-        let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+    for (rel, full) in pairs.into_iter().take(400) {
+        let spec = format!("{rev_prefix}:{full}");
+        let Ok(Blob::Bytes(bytes)) = git_read_blob_bounded(top, &spec) else {
             continue;
         };
-        if !meta.is_file() || meta.len() == 0 {
+        if bytes.is_empty() {
             continue;
         }
-        if meta.len() <= 2 * 1024 * 1024
+        let len = bytes.len();
+        let text = decode_text_lossy(&bytes).text;
+        if len <= 2 * 1024 * 1024
             && let Some(kind) = lockfile_kind(&rel)
-            && let Ok(text) = std::fs::read_to_string(&abs)
         {
             if let Ok((pkgs, _)) = parse_lockfile_distinct(&rel, &text) {
                 packages.extend(pkgs);
@@ -773,7 +785,7 @@ fn detect_scoped_vendors(
             }
             continue;
         }
-        if meta.len() <= 2 * 1024 * 1024
+        if len <= 2 * 1024 * 1024
             && matches!(
                 gitgo_inventory::basename(&rel),
                 "Cargo.toml"
@@ -783,16 +795,13 @@ fn detect_scoped_vendors(
                     | "composer.json"
                     | "Gemfile"
             )
-            && let Ok(text) = std::fs::read_to_string(&abs)
         {
             if let Some(m) = parse_manifest(&rel, &text) {
                 manifests.push(m);
             }
             continue;
         }
-        if meta.len() <= 64 * 1024
-            && let Ok(text) = std::fs::read_to_string(&abs)
-        {
+        if len <= 64 * 1024 {
             source_samples.push((rel, text));
         }
     }
@@ -2442,6 +2451,7 @@ fn run_git_gate(
     let rep = gate::check_scope_in(&repo, &policy, scope, sub)
         .map_err(|e| CliError::Git(format!("the git checks did not finish: {e}")))?;
     let mut const_eval_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut rust_cfg_test_lines: HashMap<String, HashSet<usize>> = HashMap::new();
     let git_top = git_root.unwrap_or(root);
     for p in rep.problems {
         let (path, repo_rel) = match (p.path, sub) {
@@ -2468,6 +2478,28 @@ fn run_git_gate(
         }
         let parsed_line = parse_line_hint(&p_detail);
         let line = parsed_line.unwrap_or(1);
+        // Keep Rust `#[cfg(test)]` parity with `--full`: suppressible gate
+        // hits inside unit-test blocks are ignored while non-suppressible rules
+        // (PEM private keys, BiDi Trojan Source, conflict markers, NUL bytes)
+        // always stay blocking.
+        if !is_non_suppressible(&p.code, &p_detail)
+            && std::path::Path::new(&path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+            && let Some(line_no) = parsed_line
+            && is_rust_cfg_test_line(
+                &mut rust_cfg_test_lines,
+                &mut const_eval_cache,
+                root,
+                git_top,
+                &path,
+                &repo_rel,
+                args,
+                line_no,
+            )
+        {
+            continue;
+        }
         if !is_non_suppressible(&p.code, &p_detail)
             && !config.security.allow_patterns.is_empty()
             && let Some(line_no) = parsed_line
@@ -2525,6 +2557,40 @@ fn run_git_gate(
         );
     }
     Ok((rep.files_checked, Some(repo)))
+}
+
+/// Returns whether 1-based `line_no` in a Rust source file falls inside a
+/// stripped `#[cfg(test)]` item/module, cached per file path.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the lazy gate text cache with allow_patterns and const_eval checks"
+)]
+fn is_rust_cfg_test_line(
+    stripped_cache: &mut HashMap<String, HashSet<usize>>,
+    text_cache: &mut HashMap<String, Option<String>>,
+    root: &Path,
+    git_top: &Path,
+    path: &str,
+    repo_rel: &str,
+    args: &CheckArgs,
+    line_no: usize,
+) -> bool {
+    if !stripped_cache.contains_key(repo_rel) {
+        let mut blanked = HashSet::new();
+        if let Some(text) = read_gate_file_text(text_cache, root, git_top, path, repo_rel, args)
+            && let std::borrow::Cow::Owned(stripped) = gitgo_sec::strip_rust_cfg_test(path, text)
+        {
+            for (idx, (raw, clean_line)) in text.lines().zip(stripped.lines()).enumerate() {
+                if clean_line != raw {
+                    blanked.insert(idx + 1);
+                }
+            }
+        }
+        stripped_cache.insert(repo_rel.to_owned(), blanked);
+    }
+    stripped_cache
+        .get(repo_rel)
+        .is_some_and(|set| set.contains(&line_no))
 }
 
 /// Lazily reads bounded UTF-8/UTF-16 text for a file flagged by the git gate
@@ -11984,5 +12050,142 @@ mod dep_report_tests {
             .expect("delta");
         assert_eq!(delta.introduced, 0);
         assert_eq!(delta.fixed, None);
+    }
+
+    #[test]
+    fn staged_vendor_detection_reads_index_blob_not_unstaged_worktree() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-staged-vendor-iso-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "Dev"]);
+        std::fs::write(dir.join("index.ts"), "export const x = 1;\n").expect("write");
+        git(&["add", "index.ts"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Stage a clean edit, then add an UNSTAGED Stripe import in the working tree.
+        std::fs::write(dir.join("index.ts"), "export const x = 2;\n").expect("write");
+        git(&["add", "index.ts"]);
+        std::fs::write(
+            dir.join("index.ts"),
+            "import Stripe from \"stripe\";\nexport const x = 2;\n",
+        )
+        .expect("write");
+
+        let report = evaluate(&CheckArgs {
+            path: dir.clone(),
+            security: false,
+            deps: false,
+            api: true,
+            specs: None,
+            staged: true,
+            base: None,
+            changeset: None,
+            full: false,
+            offline: true,
+            format: ScanFormat::Text,
+            json: false,
+            fail_on: CheckFailOn::Block,
+            allowlist: Vec::new(),
+        })
+        .expect("staged check");
+        let _ = std::fs::remove_dir_all(&dir);
+        let vendors = report.vendors.expect("vendors checked");
+        assert!(
+            vendors.is_empty(),
+            "unstaged working-tree imports must not leak into --staged vendors: {vendors:?}"
+        );
+    }
+
+    #[test]
+    fn dirty_rust_check_matches_full_cfg_test_parity_while_keeping_bidi_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-cfg-test-parity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "Dev"]);
+        std::fs::write(dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
+        git(&["add", "lib.rs"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Add suppressible test fixture inside #[cfg(test)] (dynamic sh -c in unit test)
+        // AND a non-suppressible BiDi Trojan in another file's #[cfg(test)].
+        std::fs::write(
+            dir.join("lib.rs"),
+            "pub fn ok() -> i32 { 1 }\n\
+             #[cfg(test)]\n\
+             mod tests {\n\
+                 fn helper(cmd: &str) {\n\
+                     let _ = std::process::Command::new(\"sh\").arg(\"-c\").arg(cmd);\n\
+                 }\n\
+             }\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.join("bidi.rs"),
+            "pub fn ok() {}\n#[cfg(test)]\nmod tests {\n    fn sneaky() { /* \u{202E} } if admin { */ }\n}\n",
+        )
+        .expect("write");
+
+        let report = evaluate(&CheckArgs {
+            path: dir.clone(),
+            security: true,
+            deps: false,
+            api: false,
+            specs: None,
+            staged: false,
+            base: None,
+            changeset: None,
+            full: false,
+            offline: true,
+            format: ScanFormat::Text,
+            json: false,
+            fail_on: CheckFailOn::Block,
+            allowlist: Vec::new(),
+        })
+        .expect("dirty check");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !report.findings.iter().any(|f| f.path == "lib.rs"),
+            "suppressible #[cfg(test)] test code should match --full parity: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == "bidi.rs" && f.rule_code == "sec:bidi_trojan"),
+            "non-suppressible BiDi Trojan inside #[cfg(test)] must still block: {:?}",
+            report.findings
+        );
     }
 }

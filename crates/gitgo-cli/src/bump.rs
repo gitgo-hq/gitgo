@@ -56,9 +56,10 @@ pub(crate) struct BumpArgs {
     /// The repository, checked out at `--head`.
     #[arg(default_value = ".")]
     path: PathBuf,
-    /// The commit to compare with: the pull request's base.
-    #[arg(long, value_name = "REF")]
-    base: String,
+    /// The commit to compare with: the pull request's base. Optional when
+    /// `--list-specs` is passed (lists all specs used by the current tree).
+    #[arg(long, value_name = "REF", required_unless_present = "list_specs")]
+    base: Option<String>,
     /// The commit to check; it must be the one checked out at PATH.
     #[arg(long, value_name = "REF", default_value = "HEAD")]
     head: String,
@@ -1372,7 +1373,10 @@ fn commits(args: &BumpArgs) -> Result<(String, String), CliError> {
             args.head
         )));
     }
-    let base_sha = commit_of(repo, "--base", &args.base)?;
+    let base_ref = args.base.as_deref().ok_or_else(|| {
+        CliError::Git("--base <REF> is required unless --list-specs is passed".into())
+    })?;
+    let base_sha = commit_of(repo, "--base", base_ref)?;
     // The commit, not the name again: the name could mean something else to
     // a later git call (a file of that name, an option).
     let base = git(
@@ -2799,6 +2803,20 @@ pub(crate) fn bump(args: &BumpArgs) -> Result<ExitCode, CliError> {
 fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion, bool), CliError> {
     let args = &at_top_level(args);
     let repo = args.path.as_path();
+    if args.list_specs && args.base.is_none() {
+        let (pins, _) = head_pins(args)?;
+        let head_sdks: Vec<SdkChange> = read_head_sdk_manifests(repo)
+            .0
+            .into_iter()
+            .filter(|s| args.include_tests || !is_test_manifest_path(&s.path))
+            .collect();
+        let call_sites = conformance_run(repo, None, None, None, args.include_tests)?;
+        let listed = list_specs(&[], &pins, &head_sdks, &call_sites.versions);
+        if listed.is_empty() {
+            eprintln!("gitgo: no vendor API specs needed for this repository: nothing to download");
+        }
+        return Ok((listed, Conclusion::Success, false));
+    }
     let (head_sha, base) = commits(args)?;
     let changed = changed_files(repo, &base, &head_sha)?;
     let (changes, skipped) = file_changes(repo, &base, &head_sha, &changed)?;
@@ -3016,7 +3034,7 @@ mod tests {
     fn args(repo: &Repo, base: &str) -> BumpArgs {
         BumpArgs {
             path: repo.0.clone(),
-            base: base.to_owned(),
+            base: Some(base.to_owned()),
             head: "HEAD".to_owned(),
             specs: None,
             list_specs: false,
@@ -3750,6 +3768,27 @@ mod tests {
         assert!(
             listed.contains("stripe 2026-11-18.endive "),
             "expected head SDK version in --list-specs: {listed}"
+        );
+    }
+
+    #[test]
+    fn list_specs_works_without_base_ref() {
+        let repo = Repo::new();
+        repo.commit_file("package.json", r#"{"dependencies":{"stripe":"14.0.0"}}"#);
+        repo.commit_file(
+            "pay.ts",
+            "import Stripe from 'stripe';\nconst s = new Stripe(key, { apiVersion: '2023-10-16' });\ns.charges.create({});\n",
+        );
+        let mut list_args = args(&repo, "HEAD");
+        list_args.base = None;
+        list_args.list_specs = true;
+        let (listed, conclusion, unchecked) =
+            bump_run(&list_args).expect("list-specs without --base");
+        assert_eq!(conclusion, Conclusion::Success);
+        assert!(!unchecked);
+        assert!(
+            listed.contains("stripe 2023-10-16 "),
+            "expected repo Stripe spec in standalone --list-specs output: {listed}"
         );
     }
 
