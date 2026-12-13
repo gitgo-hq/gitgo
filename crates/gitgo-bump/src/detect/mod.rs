@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::vendor::{Ecosystem, Sdk, Vendor};
 use crate::version::SdkVersion;
 
-pub use pins::{Pin, pins_in};
+pub use pins::{Pin, null_api_version_lines, pins_in};
 
 /// One file of the pull request. `None` on a side where the file does not
 /// exist (added or deleted).
@@ -85,6 +85,25 @@ pub struct PinChange {
     /// Distinct values, sorted.
     pub from: Vec<String>,
     pub to: Vec<String>,
+    /// Additional files in the pull request that carry the same pin change
+    /// (besides [`Self::path`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<String>,
+}
+
+/// A code site on the head side that explicitly sets `apiVersion: null`
+/// (or `null as any`), causing wire requests to use the vendor account default
+/// while SDK types and methods follow the installed SDK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NullApiVersion {
+    pub vendor: Vendor,
+    pub ecosystem: Ecosystem,
+    pub path: String,
+    /// One-based line number.
+    pub line: u32,
+    /// Whether this `apiVersion: null` override was newly introduced (or
+    /// increased in count) relative to `base`.
+    pub introduced: bool,
 }
 
 /// Everything [`detect`] found.
@@ -92,13 +111,18 @@ pub struct PinChange {
 pub struct Detection {
     pub sdk_changes: Vec<SdkChange>,
     pub pin_changes: Vec<PinChange>,
+    /// Code locations explicitly overriding `apiVersion` to `null` / `null as any`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub null_api_versions: Vec<NullApiVersion>,
     /// Files that looked relevant but could not be read, with the reason.
     pub unreadable: Vec<(String, String)>,
 }
 
 impl Detection {
     pub fn is_empty(&self) -> bool {
-        self.sdk_changes.is_empty() && self.pin_changes.is_empty()
+        self.sdk_changes.is_empty()
+            && self.pin_changes.is_empty()
+            && !self.null_api_versions.iter().any(|n| n.introduced)
     }
 }
 
@@ -193,6 +217,7 @@ pub fn detect(changes: &[FileChange]) -> Detection {
         }
     }
     out.pin_changes = pins::changes(&code);
+    out.null_api_versions = pins::null_overrides(&code);
     out
 }
 

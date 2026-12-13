@@ -19,9 +19,10 @@
 //!
 //! Exit codes: 0 when nothing reaches `--fail-on`, 1 when something does,
 //! 2 on a usage or I/O error (one line on stderr). With `--strict`, `scan`
-//! and `usages` also exit 2 when a file could not be read or a source file
+//! and `usages` also exit 2 when a file could not be read, a source file
 //! was skipped for a reason other than policy (dependency and hidden
-//! directories, test files, links to files scanned anyway). `scan --model`
+//! directories, test files, links to files scanned anyway), or a file was
+//! read with invalid bytes replaced (not scanned as written). `scan --model`
 //! exits 2 when the model scan could not check every file it chose (the
 //! provider was out of reach, refused the key or gave no usable answer), and
 //! with `--strict` also when it stopped at its file or model-call limit.
@@ -39,6 +40,7 @@ mod replay;
 mod runner;
 mod setup;
 mod ship;
+mod tui;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -65,6 +67,7 @@ Quick start:
   gitgo bump --base main           Find vendor SDK & API version changes since main
   gitgo usages                     List detected vendor API calls in the repository
   gitgo merge status               Show branch readiness, overlaps, and dirty worktrees
+  gitgo ui                         Open the interactive terminal dashboard (or `--once` headless)
   gitgo mcp                        Start the MCP server on stdio for coding agents
 
 Exit codes:
@@ -133,6 +136,10 @@ enum Command {
     Watch(watch::WatchArgs),
     /// Replay recorded HTTP interaction fixtures against an OpenAPI specification offline.
     Replay(replay::ReplayArgs),
+    /// Open an interactive terminal dashboard for repository health, security,
+    /// merge train, APIs, and agent setup (`--once` for headless snapshots).
+    #[command(visible_aliases = ["tui", "dashboard"])]
+    Ui(tui::UiArgs),
 }
 
 /// The lowest severity that makes the command exit 1.
@@ -224,9 +231,11 @@ struct WalkArgs {
     /// Scan test files (`*.test.ts`, `test_*.py`, `__tests__/`) too.
     #[arg(long)]
     include_tests: bool,
-    /// Exit 2 when a file could not be read, or a source file was skipped
-    /// as too large, minified, generated, too deeply nested, in an
-    /// unsupported format, or behind a link outside the root.
+    /// Exit 2 when a file could not be read, a source file was skipped as
+    /// too large, minified, generated, too deeply nested, in an unsupported
+    /// format, or behind a link outside the root, or a file with invalid
+    /// text bytes was read with replacement characters (applies to both
+    /// `scan` and `usages`).
     #[arg(long)]
     strict: bool,
 }
@@ -315,7 +324,7 @@ fn main() -> ExitCode {
                 eprint!("{}", err.render());
             } else {
                 eprintln!(
-                    "gitgo: a command is required (check, scan, diff, usages, bump, merge, mcp, auth, doctor, init, runner, hooks, watch or replay); see `gitgo --help`"
+                    "gitgo: a command is required (check, scan, diff, usages, bump, merge, ui, mcp, auth, doctor, init, runner, hooks, watch or replay); see `gitgo --help`"
                 );
             }
             return exit_error();
@@ -344,6 +353,7 @@ fn main() -> ExitCode {
         Command::Hooks(args) => hooks::run(args),
         Command::Watch(args) => watch::run(args),
         Command::Replay(args) => replay::run(args),
+        Command::Ui(args) => tui::run(args),
     };
     match result {
         Ok(code) => code,
@@ -546,10 +556,10 @@ fn warn_file_errors(report: &ScanReport) {
 }
 
 /// With `--strict`: one stderr line and exit 2 when the scan was incomplete.
-/// A file read with invalid bytes replaced (`report.lossy`) counts as not
-/// read, because its text was not scanned as written. Same rule for `scan`
-/// and `usages`.
-fn strict_failure(report: &ScanReport, strict: bool) -> Option<ExitCode> {
+/// When `count_lossy` is set, a file read with invalid bytes replaced
+/// (`report.lossy`) counts as incomplete too, because its text was not matched
+/// as written.
+fn strict_failure(report: &ScanReport, strict: bool, count_lossy: bool) -> Option<ExitCode> {
     if !strict {
         return None;
     }
@@ -558,15 +568,33 @@ fn strict_failure(report: &ScanReport, strict: bool) -> Option<ExitCode> {
         .iter()
         .filter(|s| !s.reason.is_policy())
         .count();
-    let unreadable = report.errors.len() + report.lossy.len();
-    if skipped == 0 && unreadable == 0 {
+    let unreadable = report.errors.len();
+    let lossy = if count_lossy { report.lossy.len() } else { 0 };
+    if skipped == 0 && unreadable == 0 && lossy == 0 {
         return None;
     }
-    eprintln!(
-        "gitgo: --strict: {} could not be read and {} skipped",
-        render::plural(unreadable, "path", "paths"),
-        render::plural(skipped, "source file was", "source files were"),
-    );
+    // A lossy file was read, just with invalid bytes replaced. It gets its own
+    // wording so it is not reported as a file that could not be read.
+    let lossy_note = (lossy > 0).then(|| {
+        format!(
+            "{} read with invalid bytes replaced",
+            render::plural(lossy, "path was", "paths were"),
+        )
+    });
+    match (unreadable + skipped > 0, lossy_note) {
+        (true, Some(note)) => eprintln!(
+            "gitgo: --strict: {} could not be read and {} skipped; {note}",
+            render::plural(unreadable, "path", "paths"),
+            render::plural(skipped, "source file was", "source files were"),
+        ),
+        (true, None) => eprintln!(
+            "gitgo: --strict: {} could not be read and {} skipped",
+            render::plural(unreadable, "path", "paths"),
+            render::plural(skipped, "source file was", "source files were"),
+        ),
+        (false, Some(note)) => eprintln!("gitgo: --strict: {note}"),
+        (false, None) => {}
+    }
     Some(exit_error())
 }
 
@@ -660,7 +688,7 @@ fn scan(args: &ScanArgs) -> Result<ExitCode, CliError> {
         );
         return Ok(exit_error());
     }
-    if let Some(code) = strict_failure(&report, args.walk.strict) {
+    if let Some(code) = strict_failure(&report, args.walk.strict, true) {
         return Ok(code);
     }
     let worst = report.impacts.iter().map(|i| i.change.severity).max();
@@ -928,5 +956,31 @@ fn usages(args: &UsagesArgs) -> Result<ExitCode, CliError> {
         Format::Json => render::usages_json(&report)?,
     };
     write_stdout(&output)?;
-    Ok(strict_failure(&report, args.walk.strict).unwrap_or_else(exit_ok))
+    Ok(strict_failure(&report, args.walk.strict, true).unwrap_or_else(exit_ok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_failure_counts_lossy_files_for_scan_and_usages_parity() {
+        let report = ScanReport {
+            scan_id: "test".to_owned(),
+            root: ".".to_owned(),
+            files_scanned: 1,
+            files_parsed: 1,
+            files_skipped: 0,
+            usages: Vec::new(),
+            name_only: Vec::new(),
+            impacts: Vec::new(),
+            skipped: Vec::new(),
+            lossy: vec!["src/latin.ts".to_owned()],
+            errors: Vec::new(),
+            elapsed_ms: 0,
+        };
+        assert_eq!(strict_failure(&report, false, true), None);
+        assert_eq!(strict_failure(&report, true, false), None);
+        assert_eq!(strict_failure(&report, true, true), Some(exit_error()));
+    }
 }

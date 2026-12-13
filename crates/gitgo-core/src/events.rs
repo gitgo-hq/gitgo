@@ -1,8 +1,8 @@
 //! Streaming event primitives.
 //!
-//! Every long-running stage (scan, patch, replay, pull request, sentinel
-//! detection) reports progress as [`Event`] values through an [`EventSink`].
-//! The server wraps them in an [`Envelope`] and streams them to clients.
+//! Every long-running stage (scan, patch, replay, pull request, upstream
+//! change detection) reports progress as [`Event`] values through an
+//! [`EventSink`]. Streaming callers wrap them in an [`Envelope`].
 
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -42,7 +42,7 @@ pub enum Event {
         impacts: u64,
         elapsed_ms: u64,
     },
-    /// The sentinel confirmed a breaking change in a vendor API.
+    /// A breaking change was confirmed in a vendor API.
     ChangeDetected {
         vendor: String,
         from_version: String,

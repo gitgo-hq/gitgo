@@ -861,7 +861,7 @@ fn m5_a_check_cannot_change_the_repository() {
     };
     let r = run(&t.repo(), &policy(), &o).unwrap();
     assert!(
-        matches!(r.target_move, TargetMove::Moved { dry_run: true, .. }),
+        matches!(r.target_move, TargetMove::Parked { dry_run: true, .. }),
         "{r:#?}"
     );
     assert_eq!(
@@ -876,7 +876,7 @@ fn m5_a_check_cannot_change_the_repository() {
     // clone, so the check passes again.
     let r = run(&t.repo(), &policy(), &o).unwrap();
     assert!(
-        matches!(r.target_move, TargetMove::Moved { dry_run: true, .. }),
+        matches!(r.target_move, TargetMove::Parked { dry_run: true, .. }),
         "{r:#?}"
     );
 }
@@ -1025,11 +1025,17 @@ fn r3_a_broken_check_clone_never_touches_a_repository_around_it() {
         ..TrainOptions::default()
     };
     let r = run(&t.repo(), &policy(), &o).unwrap();
-    assert!(matches!(r.target_move, TargetMove::Moved { .. }), "{r:#?}");
+    assert!(
+        matches!(r.target_move, TargetMove::Parked { dry_run: true, .. }),
+        "{r:#?}"
+    );
     std::fs::remove_file(outer.join("check/.git/HEAD")).unwrap();
     std::fs::write(outer.join("precious.txt"), "untracked work\n").unwrap();
     let r = run(&t.repo(), &policy(), &o).unwrap();
-    assert!(matches!(r.target_move, TargetMove::Moved { .. }), "{r:#?}");
+    assert!(
+        matches!(r.target_move, TargetMove::Parked { dry_run: true, .. }),
+        "{r:#?}"
+    );
     assert!(outer.join("precious.txt").exists());
     assert_eq!(git(&["for-each-ref"]), refs);
     assert_eq!(git(&["status", "--porcelain", "--untracked-files=no"]), "");

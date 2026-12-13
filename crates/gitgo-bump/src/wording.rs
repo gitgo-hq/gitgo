@@ -1,13 +1,12 @@
 //! Finding messages that name the object and field a developer reads, not
-//! the description's JSON path: `Invoice.paid was removed in Stripe API
-//! 2025-03-31.basil (GET /v1/invoices/{invoice})`.
+//! the description's JSON path: `Subscription.current_period_end was removed
+//! in Stripe API 2025-03-31.basil (GET /v1/subscriptions)`.
 
 use gitgo_core::{ChangeKind, ContractPart, FieldSegment, SemanticChange, Surface};
 use serde_json::Value;
 
 use crate::tables::stripe::{
-    KnownRemoval, api_version_gte, is_consecutive_api_version, known_field_removal,
-    known_operation_removal,
+    KnownRemoval, api_version_gte, known_field_removal, known_operation_removal,
 };
 use crate::vendor::Vendor;
 
@@ -24,28 +23,28 @@ pub fn finding_message(
     version: &str,
     older: bool,
 ) -> String {
-    finding_message_for_span(change, owner, vendor, None, version, older)
+    finding_message_for_span(change, owner, vendor, None::<&str>, version, older)
 }
 
 /// Like [`finding_message`], but aware of the starting version `from` so
-/// multi-version upgrades do not falsely attribute an intermediate removal to
-/// `to`.
+/// upgrades never falsely attribute an uncataloged removal to `to`.
 ///
+/// Accepts either `&str` or `Option<&str>` for `from`.
 /// When `!older` and `from` is `Some(f)`:
-/// - If a known Stripe removal catalog entry falls in `(f, to]`, its exact
-///   `removed_in` release is named (with its replacement hint when `removed_in != to`).
-/// - Else if `f` and `to` are consecutive Stripe API releases, `"was removed
-///   in ... API {to}"` is used.
-/// - Otherwise (multi-version jump with an uncataloged intermediate removal),
-///   `"is not in ... API {to} (removed between {f} and {to})"` is emitted.
-pub fn finding_message_for_span(
+/// - If a known Stripe removal catalog entry falls in `(f, to]`, its verified
+///   `removed_in` release and replacement hint are named.
+/// - Otherwise (uncataloged removal, even between releases that appear adjacent
+///   in GitGo's SDK table), `"is not in ... API {to} (removed between {f} and {to})"`
+///   is emitted so `to` is never falsely blamed.
+pub fn finding_message_for_span<'a>(
     change: &SemanticChange,
     owner: Option<(&str, usize)>,
     vendor: Vendor,
-    from: Option<&str>,
+    from: impl Into<Option<&'a str>>,
     to: &str,
     older: bool,
 ) -> String {
+    let from = from.into();
     let api = format!("{} API {to}", vendor.display());
     let surface = &change.location.surface;
     if change.location.part == ContractPart::Operation {
@@ -59,18 +58,8 @@ pub fn finding_message_for_span(
         }
     }
     let field = owner.and_then(|(name, start)| subject(change, name, start));
-    if !older
-        && change.kind == ChangeKind::PropertyRemoved
-        && let Some(from_ver) = from
-    {
-        return field_removed_message(
-            change,
-            owner,
-            field.as_deref(),
-            vendor,
-            (from_ver, to),
-            &api,
-        );
+    if !older && change.kind == ChangeKind::PropertyRemoved {
+        return field_removed_message(change, owner, field.as_deref(), vendor, from, to, &api);
     }
     let what = match change.kind {
         ChangeKind::PropertyRemoved if older => Some("is not".to_owned()),
@@ -91,21 +80,15 @@ fn operation_removed_message(
 ) -> String {
     let surface = &change.location.surface;
     let Some(from_ver) = from else {
-        return format!("{surface} was removed in {api}");
+        return format!("{surface} is not in {api}");
     };
     if let Some(rem) = known_stripe_operation_in_span(change, vendor, from_ver, to) {
-        if rem.removed_in == to {
-            return format!("{surface} was removed in {api}");
-        }
         return format!(
             "{surface} was removed in {} API {} (use {})",
             vendor.display(),
             rem.removed_in,
             rem.replacement
         );
-    }
-    if vendor == Vendor::Stripe && is_consecutive_api_version(from_ver, to) {
-        return format!("{surface} was removed in {api}");
     }
     format!("{surface} is not in {api} (removed between {from_ver} and {to})")
 }
@@ -115,22 +98,25 @@ fn field_removed_message(
     owner: Option<(&str, usize)>,
     field: Option<&str>,
     vendor: Vendor,
-    (from_ver, to): (&str, &str),
+    from: Option<&str>,
+    to: &str,
     api: &str,
 ) -> String {
     let surface = &change.location.surface;
+    let Some(from_ver) = from else {
+        return match field {
+            Some(field) => format!("{field} is not in {api} ({surface})"),
+            None => format!("{} in {api}", change.message),
+        };
+    };
     if let Some(rem) = known_stripe_field_in_span(change, owner, vendor, from_ver, to) {
         return match field {
-            Some(field) if rem.removed_in == to => {
-                format!("{field} was removed in {api} ({surface})")
-            }
             Some(field) => format!(
                 "{field} was removed in {} API {} ({surface}; use {})",
                 vendor.display(),
                 rem.removed_in,
                 rem.replacement
             ),
-            None if rem.removed_in == to => format!("{} in {api}", change.message),
             None => format!(
                 "{} in {} API {} (use {})",
                 change.message,
@@ -140,13 +126,10 @@ fn field_removed_message(
             ),
         };
     }
-    let consecutive = vendor == Vendor::Stripe && is_consecutive_api_version(from_ver, to);
     match field {
-        Some(field) if consecutive => format!("{field} was removed in {api} ({surface})"),
         Some(field) => {
             format!("{field} is not in {api} (removed between {from_ver} and {to}) ({surface})")
         }
-        None if consecutive => format!("{} in {api}", change.message),
         None => format!(
             "{} (removed between {from_ver} and {to}) in {api}",
             change.message
@@ -203,6 +186,9 @@ fn known_stripe_field_in_span(
     from_ver: &str,
     to: &str,
 ) -> Option<&'static KnownRemoval> {
+    if !matches!(change.location.part, ContractPart::Response { .. }) {
+        return None;
+    }
     if vendor != Vendor::Stripe {
         return None;
     }
@@ -218,7 +204,24 @@ fn known_stripe_field_in_span(
     {
         return Some(rem);
     }
-    let full = change.location.field_path.to_string();
+    let segments = change.location.field_path.segments();
+    if let Some((v_idx, variant_name)) =
+        segments
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| match s {
+                FieldSegment::Variant(name) => Some((i, name.as_str())),
+                _ => None,
+            })
+        && let Some(rel) = segments.get(v_idx + 1..).and_then(relative_field_path)
+        && let Some(rem) = known_field_removal(variant_name, &rel, to)
+            .filter(|rem| !api_version_gte(from_ver, rem.removed_in))
+    {
+        return Some(rem);
+    }
+    let full =
+        relative_field_path(segments).unwrap_or_else(|| change.location.field_path.to_string());
     if let Some(schema) = change.location.schema.as_deref()
         && let Some(rem) = known_field_removal(schema, &full, to)
             .filter(|rem| !api_version_gte(from_ver, rem.removed_in))
@@ -260,8 +263,8 @@ pub fn removed_from_sdk(
         );
     }
     format!(
-        "{} was removed before {} API {version}, which the new SDK release is built for, so \
-         the SDK has no method for it",
+        "{} is not in {} API {version}, which the new SDK release is built for, so the SDK has \
+         no method for it",
         change.location.surface,
         vendor.display()
     )
@@ -360,6 +363,142 @@ fn literal(value: &Value) -> String {
     }
 }
 
+/// Whether the installed SDK, built for `active`, lacks a method the pinned
+/// version `wire` still serves: the endpoint was removed between the two.
+fn sdk_lacks_method(active: &str, wire: &str, removed_in: &str) -> bool {
+    active != wire && api_version_gte(active, removed_in) && !api_version_gte(wire, removed_in)
+}
+
+/// Title and detail for a call to an operation the catalog says a Stripe API
+/// release removed. `name` is `METHOD /path`. `active` is the API version the
+/// check compares with, `wire` the version the code pins.
+pub fn call_removed(
+    name: &str,
+    removed_in: &str,
+    replacement: &str,
+    active: &str,
+    wire: &str,
+) -> (String, String) {
+    if sdk_lacks_method(active, wire, removed_in) {
+        return (
+            format!("{name} is not in the installed Stripe SDK"),
+            format!(
+                "The SDK is built for Stripe API {active}, which removed this endpoint in \
+                 {removed_in}. The pinned API version {wire} still serves it, but this SDK has \
+                 no method for it. Replace with {replacement}, or use an SDK release built for a \
+                 release before {removed_in}."
+            ),
+        );
+    }
+    (
+        format!("{name} was removed in Stripe API {removed_in}"),
+        format!("Active Stripe API version is {wire}. Replace with {replacement}."),
+    )
+}
+
+/// Title and detail for a call the active API version does not define.
+/// `sdk_call` is the SDK method for a typed call, `None` for a raw request.
+/// When the SDK is built for a newer version than the pin, the SDK is the
+/// reason, so the message says that.
+pub fn call_not_in_api(
+    name: &str,
+    sdk_call: Option<&str>,
+    active: &str,
+    wire: &str,
+) -> (String, String) {
+    if active != wire {
+        return (
+            format!("{name} is not in the installed Stripe SDK"),
+            format!(
+                "The SDK is built for Stripe API {active}, which defines no such endpoint. \
+                 The pinned API version is {wire}."
+            ),
+        );
+    }
+    let detail = match sdk_call {
+        Some(call) => format!(
+            "Active Stripe API version is {active}. Call `{call}` is not defined in this Stripe \
+             API version."
+        ),
+        None => format!(
+            "Active Stripe API version is {active}. Operation is not defined in this Stripe API \
+             version."
+        ),
+    };
+    (format!("{name} is not in Stripe API {active}"), detail)
+}
+
+/// Title and detail for a response field the catalog says a release removed.
+/// `field` is the catalog's `Object.field` name.
+pub fn field_removed(
+    field: &str,
+    removed_in: &str,
+    replacement: &str,
+    active: &str,
+) -> (String, String) {
+    (
+        format!("{field} was removed in Stripe API {removed_in}"),
+        format!("Active Stripe API version is {active}. Replace with {replacement}."),
+    )
+}
+
+/// Title and detail for calls GitGo could not compare with the API. `active`
+/// is `None` when no API version could be read for them. `names` are the
+/// calls, in order; the detail shows the first few distinct operations (with
+/// repeat counts when an endpoint appears multiple times).
+pub fn calls_not_checked(active: Option<&str>, names: &[String]) -> (String, String) {
+    const SHOWN: usize = 3;
+    let count = names.len();
+    let calls = if count == 1 {
+        "1 Stripe call".to_owned()
+    } else {
+        format!("{count} Stripe calls")
+    };
+    let mut distinct: Vec<(&str, usize)> = Vec::new();
+    for name in names {
+        if let Some((_, c)) = distinct.iter_mut().find(|(n, _)| *n == name.as_str()) {
+            *c += 1;
+        } else {
+            distinct.push((name.as_str(), 1));
+        }
+    }
+    let shown_slice = &distinct[..distinct.len().min(SHOWN)];
+    let shown_calls: usize = shown_slice.iter().map(|(_, c)| *c).sum();
+    let shown = shown_slice
+        .iter()
+        .map(|(name, c)| {
+            if *c > 1 {
+                format!("{name} (x{c})")
+            } else {
+                (*name).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = count.saturating_sub(shown_calls);
+    let listed = if more == 0 {
+        shown
+    } else {
+        format!("{shown}, and {more} more")
+    };
+    match active {
+        Some(version) => (
+            format!("{calls} not checked: Stripe API {version} spec not found"),
+            format!(
+                "Not compared with Stripe API {version}: {listed}. Run `gitgo bump --list-specs` \
+                 to see where to download the spec, then pass `--specs DIR`."
+            ),
+        ),
+        None => (
+            format!("{calls} not checked: Stripe API version unknown"),
+            format!(
+                "No pinned API version or installed Stripe SDK was found for {listed}, so the \
+                 calls were not compared. Pin the version in code or install the SDK."
+            ),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gitgo_core::{ApiLocation, Direction, FieldPath, HttpMethod, Severity, Surface};
@@ -417,14 +556,16 @@ mod tests {
             ChangeKind::PropertyRemoved,
         );
         assert_eq!(
-            finding_message(
+            finding_message_for_span(
                 &paid,
                 Some(("invoice", 0)),
                 Vendor::Stripe,
+                "2025-02-24.acacia",
                 "2025-03-31.basil",
                 false
             ),
-            "Invoice.paid was removed in Stripe API 2025-03-31.basil (GET /v1/invoices/{invoice})"
+            "Invoice.paid was removed in Stripe API 2025-03-31.basil (GET /v1/invoices/{invoice}; \
+             use invoice.status === 'paid')"
         );
         // nextjs-subscription-payments: a list read through `data[]`.
         let period = change(
@@ -438,14 +579,16 @@ mod tests {
             ChangeKind::PropertyRemoved,
         );
         assert_eq!(
-            finding_message(
+            finding_message_for_span(
                 &period,
                 Some(("subscription", 2)),
                 Vendor::Stripe,
+                "2025-02-24.acacia",
                 "2025-03-31.basil",
                 false
             ),
-            "Subscription.current_period_end was removed in Stripe API 2025-03-31.basil (GET /v1/subscriptions)"
+            "Subscription.current_period_end was removed in Stripe API 2025-03-31.basil \
+             (GET /v1/subscriptions; use subscription.items.data[0].current_period_end)"
         );
         let plan = change(
             "/v1/invoices/{invoice}",
@@ -459,14 +602,16 @@ mod tests {
             ChangeKind::PropertyRemoved,
         );
         assert_eq!(
-            finding_message(
+            finding_message_for_span(
                 &plan,
                 Some(("line_item", 3)),
                 Vendor::Stripe,
+                "2025-02-24.acacia",
                 "2025-03-31.basil",
                 false
             ),
-            "LineItem.plan was removed in Stripe API 2025-03-31.basil (GET /v1/invoices/{invoice})"
+            "LineItem.plan is not in Stripe API 2025-03-31.basil (removed between 2025-02-24.acacia \
+             and 2025-03-31.basil) (GET /v1/invoices/{invoice})"
         );
     }
 
@@ -640,13 +785,21 @@ mod tests {
             ChangeKind::OperationRemoved,
         );
         assert_eq!(
-            finding_message(&upcoming, None, Vendor::Stripe, "2025-03-31.basil", false),
-            "GET /v1/invoices/upcoming was removed in Stripe API 2025-03-31.basil"
+            finding_message_for_span(
+                &upcoming,
+                None,
+                Vendor::Stripe,
+                "2025-02-24.acacia",
+                "2025-03-31.basil",
+                false
+            ),
+            "GET /v1/invoices/upcoming was removed in Stripe API 2025-03-31.basil \
+             (use POST /v1/invoices/create_preview)"
         );
         assert_eq!(
             removed_from_sdk(&upcoming, Vendor::Stripe, "2025-12-15.clover", false),
-            "GET /v1/invoices/upcoming was removed before Stripe API 2025-12-15.clover, which the \
-             new SDK release is built for, so the SDK has no method for it"
+            "GET /v1/invoices/upcoming is not in Stripe API 2025-12-15.clover, which the new SDK \
+             release is built for, so the SDK has no method for it"
         );
         // No named owner: keep the differ's text.
         let inline = change(
@@ -656,8 +809,8 @@ mod tests {
             ChangeKind::PropertyRemoved,
         );
         assert_eq!(
-            finding_message(&inline, None, Vendor::Stripe, "v", false),
-            "differ text in Stripe API v"
+            finding_message_for_span(&inline, None, Vendor::Stripe, "u", "v", false),
+            "differ text (removed between u and v) in Stripe API v"
         );
         let constraint = change(
             "/v1/things",
@@ -760,18 +913,280 @@ mod tests {
             "GET /v1/legacy_things is not in Stripe API 2026-11-18.endive \
              (removed between 2023-10-16 and 2026-11-18.endive)"
         );
+    }
 
-        // Consecutive release upgrade keeps `"was removed in Stripe API {to}"`.
+    #[test]
+    fn uncataloged_adjacent_release_removal_does_not_blame_target() {
+        let uncataloged_field = change(
+            "/v1/invoices/{invoice}",
+            response(),
+            &[
+                prop("lines"),
+                prop("data"),
+                FieldSegment::Items,
+                prop("plan"),
+            ],
+            ChangeKind::PropertyRemoved,
+        );
+        let uncataloged_op = change(
+            "/v1/legacy_things",
+            ContractPart::Operation,
+            &[],
+            ChangeKind::OperationRemoved,
+        );
+        // An uncataloged removal between releases that appear adjacent in the
+        // SDK table still does not blame `to`: the catalog does not list every release.
         assert_eq!(
             finding_message_for_span(
                 &uncataloged_field,
                 Some(("line_item", 3)),
                 Vendor::Stripe,
+                "2025-02-24.acacia",
+                "2025-03-31.basil",
+                false,
+            ),
+            "LineItem.plan is not in Stripe API 2025-03-31.basil \
+             (removed between 2025-02-24.acacia and 2025-03-31.basil) (GET /v1/invoices/{invoice})"
+        );
+        assert_eq!(
+            finding_message_for_span(
+                &uncataloged_op,
+                None,
+                Vendor::Stripe,
+                "2025-02-24.acacia",
+                "2025-03-31.basil",
+                false,
+            ),
+            "GET /v1/legacy_things is not in Stripe API 2025-03-31.basil \
+             (removed between 2025-02-24.acacia and 2025-03-31.basil)"
+        );
+    }
+
+    #[test]
+    fn multi_version_jump_from_2024_names_the_2025_basil_removal() {
+        // Regression: a 2024 pin moved to 2026-11-18.endive crosses basil
+        // (2025-03-31.basil). The removal must name basil, not the target.
+        let current_period = change(
+            "/v1/subscriptions/{id}",
+            response(),
+            &[prop("current_period_start")],
+            ChangeKind::PropertyRemoved,
+        );
+        assert_eq!(
+            finding_message_for_span(
+                &current_period,
+                Some(("subscription", 0)),
+                Vendor::Stripe,
+                Some("2024-06-20"),
+                "2026-11-18.endive",
+                false,
+            ),
+            "Subscription.current_period_start was removed in Stripe API 2025-03-31.basil \
+             (GET /v1/subscriptions/{id}; use subscription.items.data[0].current_period_start)"
+        );
+
+        let usage_records = change(
+            "/v1/subscription_items/{subscription_item}/usage_record_summaries",
+            ContractPart::Operation,
+            &[],
+            ChangeKind::OperationRemoved,
+        );
+        assert_eq!(
+            finding_message_for_span(
+                &usage_records,
+                None,
+                Vendor::Stripe,
+                Some("2024-06-20"),
+                "2026-11-18.endive",
+                false,
+            ),
+            "GET /v1/subscription_items/{subscription_item}/usage_record_summaries was removed in \
+             Stripe API 2025-03-31.basil (use Stripe Billing Meters \
+             (GET /v1/billing/meters/{id}/event_summaries))"
+        );
+
+        // Without a starting version there is no span to prove `to` removed it.
+        assert_eq!(
+            finding_message_for_span(
+                &usage_records,
+                None,
+                Vendor::Stripe,
+                None::<&str>,
+                "2026-11-18.endive",
+                false,
+            ),
+            "GET /v1/subscription_items/{subscription_item}/usage_record_summaries is not in \
+             Stripe API 2026-11-18.endive"
+        );
+    }
+
+    #[test]
+    fn sdk_missing_call_names_the_sdk_not_the_api_removal() {
+        // Pin 2023-10-16 still serves the endpoint; SDK 23 is built for endive.
+        let (title, detail) = call_removed(
+            "POST /v1/subscription_items/{id}/usage_records",
+            "2025-03-31.basil",
+            "Stripe Billing Meters (POST /v1/billing/meter_events)",
+            "2026-11-18.endive",
+            "2023-10-16",
+        );
+        assert_eq!(
+            title,
+            "POST /v1/subscription_items/{id}/usage_records is not in the installed Stripe SDK"
+        );
+        assert!(detail.contains("still serves it"), "{detail}");
+        assert!(
+            detail.contains("built for a release before 2025-03-31.basil"),
+            "{detail}"
+        );
+        assert!(!title.contains("was removed"), "{title}");
+
+        // Pin at or after the removal (even when SDK is built for a newer version):
+        // report the active wire version, not the SDK version.
+        let (title, detail) = call_removed(
+            "POST /v1/subscription_items/{id}/usage_records",
+            "2025-03-31.basil",
+            "Stripe Billing Meters",
+            "2026-11-18.endive",
+            "2025-03-31.basil",
+        );
+        assert_eq!(
+            title,
+            "POST /v1/subscription_items/{id}/usage_records was removed in Stripe API 2025-03-31.basil"
+        );
+        assert!(
+            detail.contains("Active Stripe API version is 2025-03-31.basil."),
+            "{detail}"
+        );
+
+        let (title, detail) = call_not_in_api(
+            "GET /v1/x",
+            Some("x.get"),
+            "2026-11-18.endive",
+            "2023-10-16",
+        );
+        assert_eq!(title, "GET /v1/x is not in the installed Stripe SDK");
+        assert!(
+            detail.contains("pinned API version is 2023-10-16"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn not_checked_calls_never_read_as_a_pass() {
+        let names = vec!["a.b".to_owned(), "c.d".to_owned()];
+        let (title, detail) = calls_not_checked(Some("2026-11-18.endive"), &names);
+        assert_eq!(
+            title,
+            "2 Stripe calls not checked: Stripe API 2026-11-18.endive spec not found"
+        );
+        assert!(detail.contains("--list-specs"), "{detail}");
+        assert!(detail.contains("--specs DIR"), "{detail}");
+        let (title, _) = calls_not_checked(None, &names[..1]);
+        assert_eq!(
+            title,
+            "1 Stripe call not checked: Stripe API version unknown"
+        );
+
+        let repeated = vec![
+            "GET /v1/payment_intents/{id}".to_owned(),
+            "GET /v1/payment_intents/{id}".to_owned(),
+            "GET /v1/payment_intents/{id}".to_owned(),
+            "POST /v1/customers".to_owned(),
+        ];
+        let (_, detail) = calls_not_checked(Some("2022-11-15"), &repeated);
+        assert!(
+            detail.contains("GET /v1/payment_intents/{id} (x3), POST /v1/customers."),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn request_body_property_removal_does_not_match_response_catalog() {
+        // Request-body property removal must NOT match the response-field removal catalog.
+        let req_discount = change(
+            "/v1/subscriptions/{id}",
+            ContractPart::RequestBody {
+                media_type: Some("application/x-www-form-urlencoded".to_owned()),
+            },
+            &[prop("discount")],
+            ChangeKind::PropertyRemoved,
+        );
+        assert_eq!(
+            finding_message_for_span(
+                &req_discount,
+                Some(("subscription", 0)),
+                Vendor::Stripe,
+                Some("2023-10-16"),
+                "2026-11-18.endive",
+                false,
+            ),
+            "Subscription.discount is not in Stripe API 2026-11-18.endive \
+             (removed between 2023-10-16 and 2026-11-18.endive) (GET /v1/subscriptions/{id})"
+        );
+    }
+
+    #[test]
+    fn direct_removal_version_still_includes_replacement_hint() {
+        // Direct upgrade to the exact removal release includes the replacement hint.
+        let end = change(
+            "/v1/subscriptions/{id}",
+            response(),
+            &[prop("current_period_end")],
+            ChangeKind::PropertyRemoved,
+        );
+        assert_eq!(
+            finding_message_for_span(
+                &end,
+                Some(("subscription", 0)),
+                Vendor::Stripe,
                 Some("2025-02-24.acacia"),
                 "2025-03-31.basil",
                 false,
             ),
-            "LineItem.plan was removed in Stripe API 2025-03-31.basil (GET /v1/invoices/{invoice})"
+            "Subscription.current_period_end was removed in Stripe API 2025-03-31.basil \
+             (GET /v1/subscriptions/{id}; use subscription.items.data[0].current_period_end)"
         );
+
+        let upcoming = change(
+            "/v1/invoices/upcoming",
+            ContractPart::Operation,
+            &[],
+            ChangeKind::OperationRemoved,
+        );
+        assert_eq!(
+            finding_message_for_span(
+                &upcoming,
+                None,
+                Vendor::Stripe,
+                Some("2025-02-24.acacia"),
+                "2025-03-31.basil",
+                false,
+            ),
+            "GET /v1/invoices/upcoming was removed in Stripe API 2025-03-31.basil \
+             (use POST /v1/invoices/create_preview)"
+        );
+
+        // Even without `owner`, a Variant segment like `<discount>.coupon` resolves Discount.coupon.
+        let variant_coupon = change(
+            "/v1/subscriptions/{id}",
+            response(),
+            &[
+                prop("discounts"),
+                FieldSegment::Items,
+                FieldSegment::Variant("discount".to_owned()),
+                prop("coupon"),
+            ],
+            ChangeKind::PropertyRemoved,
+        );
+        let msg = finding_message_for_span(
+            &variant_coupon,
+            None,
+            Vendor::Stripe,
+            Some("2025-03-31.basil"),
+            "2026-02-25.clover",
+            false,
+        );
+        assert!(msg.contains("use discount.source.coupon"), "{msg}");
     }
 }

@@ -1655,3 +1655,215 @@ fn resolve_and_train_only_handles_unicode_and_spaces_in_conflicted_paths() {
     assert!(landed.contains("main café line"), "{landed}");
     assert!(landed.contains("branch café line"), "{landed}");
 }
+
+// ---- built-in analysis and the build are counted apart --------------------
+
+// The target's API impact is not checked (analysis exit 3) and a branch
+// fails the build. With --allow-unchecked-api the target is not blamed:
+// the branch is held.
+#[test]
+fn an_unchecked_api_on_the_target_does_not_fail_the_target_when_allowed() {
+    let mut t = seeded();
+    t.branch("feat/bad");
+    t.write("bad.txt", "bad\n");
+    t.commit("bad");
+    t.checkout("main");
+    let mut b = bare(&t);
+    let repo = b.repo();
+    let before = b.tip("main");
+    let mut allowed = opts();
+    allowed.analysis = Some("exit 3".into());
+    allowed.check = Some("test ! -e bad.txt".into());
+    allowed.allow_unchecked_api = true;
+    let r = run(&repo, &policy(), &allowed).unwrap();
+    assert!(
+        !matches!(r.target_move, TargetMove::TargetFailsCheck { .. }),
+        "{r:#?}"
+    );
+    assert!(
+        held_reason(&r, "feat/bad").contains("fails once it is merged"),
+        "{r:#?}"
+    );
+    assert_eq!(b.tip("main"), before);
+
+    // Without the flag (on a clean repo where `feat/bad` isn't already held)
+    // the unchecked target still stops the run.
+    let b_strict = bare(&t);
+    let mut strict = allowed;
+    strict.allow_unchecked_api = false;
+    let r = run(&b_strict.repo(), &policy(), &strict).unwrap();
+    assert!(
+        matches!(r.target_move, TargetMove::TargetFailsCheck { .. }),
+        "{r:#?}"
+    );
+    assert_eq!(b.tip("main"), before);
+}
+
+/// `feat/a`, `feat/n` and `feat/b` each add a file; `feat/n` also adds
+/// `NOTCHECKED`, which the analysis commands below look for.
+fn three_branches_one_marked(t: &mut TestRepo) {
+    for name in ["feat/a", "feat/n", "feat/b"] {
+        t.checkout("main");
+        t.branch(name);
+        t.write(&format!("{}.txt", name.replace('/', "_")), "fine\n");
+        if name == "feat/n" {
+            t.write("NOTCHECKED", "x\n");
+        }
+        t.commit(name);
+    }
+    t.checkout("main");
+}
+
+/// An analysis that cannot compare an API impact (exit 3) when `NOTCHECKED`
+/// is present.
+const NOT_CHECKED: &str =
+    "test ! -e NOTCHECKED || { echo 'no API description for 23.2.0' >&2; exit 3; }";
+
+#[test]
+fn analysis_that_cannot_compare_defers_the_branch_and_never_verifies() {
+    let mut t = seeded();
+    three_branches_one_marked(&mut t);
+    let b = bare(&t);
+    let o = TrainOptions {
+        analysis: Some(NOT_CHECKED.into()),
+        check_dir: Some(b.path().with_extension("check")),
+        ..opts()
+    };
+    let r = run(&b.repo(), &policy(), &o).unwrap();
+    match outcome(&r, "feat/n") {
+        Outcome::Deferred { reason } => assert_eq!(
+            reason, "API impact not checked: no API description for 23.2.0",
+            "{:#?}",
+            r.branches
+        ),
+        other => panic!("feat/n: {other:?}\n{:#?}", r.branches),
+    }
+    assert!(matches!(outcome(&r, "feat/a"), Outcome::Merged { .. }));
+    assert!(matches!(outcome(&r, "feat/b"), Outcome::Merged { .. }));
+    assert_eq!(r.build_checks_run, 0, "no build ran");
+    assert!(
+        !r.build_verified,
+        "analysis-only must never be build_verified"
+    );
+    assert!(r.analysis_runs >= 1);
+    assert_eq!(r.checks_run, r.build_checks_run + r.analysis_runs);
+    assert!(r.api_not_checked.is_none());
+    assert!(Holds::load(&b.repo()).unwrap().branches.is_empty());
+}
+
+#[test]
+fn allow_unchecked_api_merges_and_reports_the_unchecked_impact() {
+    let mut t = seeded();
+    three_branches_one_marked(&mut t);
+    let b = bare(&t);
+    let o = TrainOptions {
+        analysis: Some(NOT_CHECKED.into()),
+        allow_unchecked_api: true,
+        check_dir: Some(b.path().with_extension("check")),
+        ..opts()
+    };
+    let r = run(&b.repo(), &policy(), &o).unwrap();
+    for name in ["feat/a", "feat/n", "feat/b"] {
+        assert!(
+            matches!(outcome(&r, name), Outcome::Merged { .. }),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        r.api_not_checked.as_deref(),
+        Some("no API description for 23.2.0")
+    );
+    assert_eq!(r.build_checks_run, 0);
+    assert!(!r.build_verified);
+}
+
+#[test]
+fn analysis_failure_holds_and_is_not_a_check_of_the_build() {
+    let mut t = seeded();
+    three_branches_one_marked(&mut t);
+    let b = bare(&t);
+    let o = TrainOptions {
+        analysis: Some("test ! -e NOTCHECKED || { echo 'breaking API' >&2; exit 1; }".into()),
+        check_dir: Some(b.path().with_extension("check")),
+        ..opts()
+    };
+    let r = run(&b.repo(), &policy(), &o).unwrap();
+    let reason = held_reason(&r, "feat/n");
+    assert!(
+        reason.starts_with("built-in checks fail once it is merged"),
+        "{reason}"
+    );
+    assert!(reason.contains("breaking API"), "{reason}");
+    assert!(matches!(outcome(&r, "feat/a"), Outcome::Merged { .. }));
+}
+
+#[test]
+fn build_failure_still_holds_with_the_analysis_passing_alongside() {
+    let mut t = seeded();
+    three_branches_one_marked(&mut t);
+    let b = bare(&t);
+    let o = TrainOptions {
+        check: Some("test ! -e NOTCHECKED".into()),
+        analysis: Some("true".into()),
+        check_dir: Some(b.path().with_extension("check")),
+        ..opts()
+    };
+    let r = run(&b.repo(), &policy(), &o).unwrap();
+    assert!(held_reason(&r, "feat/n").starts_with("check `"));
+    assert!(r.build_checks_run > 0);
+    assert!(r.build_verified);
+    assert!(r.analysis_runs > 0);
+    assert!(matches!(outcome(&r, "feat/a"), Outcome::Merged { .. }));
+    assert!(
+        r.branches
+            .iter()
+            .filter(|b| matches!(b.outcome, Outcome::Merged { .. }))
+            .all(|b| !b.problems.iter().any(|p| p.code == "not_built"))
+    );
+}
+
+#[test]
+fn analysis_only_merges_say_nothing_was_built() {
+    let mut t = seeded();
+    three_branches_one_marked(&mut t);
+    let b = bare(&t);
+    let o = TrainOptions {
+        analysis: Some("true".into()),
+        check_dir: Some(b.path().with_extension("check")),
+        ..opts()
+    };
+    let r = run(&b.repo(), &policy(), &o).unwrap();
+    assert!(matches!(outcome(&r, "feat/a"), Outcome::Merged { .. }));
+    assert_eq!(r.build_checks_run, 0);
+    assert!(!r.build_verified);
+    assert!(r.analysis_runs > 0);
+    let branch_a = r.branches.iter().find(|br| br.branch == "feat/a").unwrap();
+    assert!(
+        branch_a.problems.iter().any(|p| p.code == "not_built"),
+        "{:#?}",
+        branch_a.problems
+    );
+}
+
+#[test]
+fn a_branch_deferred_before_the_run_is_not_merged() {
+    let mut t = seeded();
+    three_branches_one_marked(&mut t);
+    let b = bare(&t);
+    let reason = "dependency change not built or tested: left-pad (minor or major)";
+    let o = TrainOptions {
+        defer: std::collections::BTreeMap::from([("feat/n".to_owned(), reason.to_owned())]),
+        check_dir: Some(b.path().with_extension("check")),
+        ..opts()
+    };
+    let r = run(&b.repo(), &policy(), &o).unwrap();
+    assert_eq!(
+        outcome(&r, "feat/n"),
+        &Outcome::Deferred {
+            reason: reason.to_owned()
+        }
+    );
+    assert!(matches!(outcome(&r, "feat/a"), Outcome::Merged { .. }));
+    assert_eq!(r.analysis_runs, 0);
+    assert_eq!(r.build_checks_run, 0);
+}

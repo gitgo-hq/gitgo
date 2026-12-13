@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::{FileChange, PinChange};
+use super::{FileChange, NullApiVersion, PinChange};
 use crate::vendor::{Ecosystem, Vendor};
 
 /// One pinned API version in a file.
@@ -190,9 +190,309 @@ pub fn pins_in(text: &str) -> Vec<Pin> {
     out
 }
 
-/// Pins that differ between the base and head side of one code file.
-/// A pin only added (a new file, a new client) or only removed is not a
-/// version change and is not reported.
+/// Strip `//` line comments, `/* ... */` block comments (carrying state across
+/// lines), and quoted string/template literals from `line` so comments and
+/// string literals never masquerade as `apiVersion: null` assignments.
+fn strip_code_comments_and_strings(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            *in_block_comment = true;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// First non-modifier keyword on a comment-stripped JS/TS line.
+fn leading_decl_keyword(clean: &str) -> Option<(&str, &str)> {
+    let mut rest = clean.trim_start();
+    loop {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let word = &rest[..end];
+        let after = rest[end..].trim_start();
+        if matches!(
+            word,
+            "export"
+                | "default"
+                | "declare"
+                | "async"
+                | "public"
+                | "private"
+                | "protected"
+                | "readonly"
+                | "abstract"
+                | "static"
+        ) {
+            rest = after;
+            continue;
+        }
+        return Some((word, after));
+    }
+}
+
+fn is_type_or_interface_decl(clean: &str) -> bool {
+    let Some((kw, after)) = leading_decl_keyword(clean) else {
+        return false;
+    };
+    let next_is_ident = after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$');
+    match kw {
+        "interface" | "type" => next_is_ident,
+        _ => false,
+    }
+}
+
+fn is_function_decl(clean: &str) -> bool {
+    let Some((kw, after)) = leading_decl_keyword(clean) else {
+        return false;
+    };
+    kw == "function"
+        && after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '$' | '*' | '('))
+}
+
+/// Whether the byte index `pos` sits inside `(...)` before an arrow `=>` on the
+/// same line (e.g. `const initStripe = (apiVersion = null) => ...`).
+fn is_inside_arrow_params(line: &str, pos: usize) -> bool {
+    let Some(arrow_rel) = line[pos..].find("=>") else {
+        return false;
+    };
+    let before_arrow = &line[..pos + arrow_rel];
+    let mut depth = 0i32;
+    let mut in_parens_at_pos = false;
+    for (idx, b) in before_arrow.bytes().enumerate() {
+        if idx == pos {
+            in_parens_at_pos = depth > 0;
+        }
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    in_parens_at_pos
+}
+
+/// Whether `line` (already stripped of comments and string literals) sets a
+/// Stripe API version key (`apiVersion`, `api_version`, `stripeVersion`,
+/// `stripe_version`) to `null` (including TypeScript casts such as `null as any`
+/// or `(null as unknown as Stripe.LatestApiVersion)`).
+fn line_sets_null_stripe_api_version(line: &str) -> bool {
+    const KEYS: [&str; 4] = [
+        "apiversion",
+        "api_version",
+        "stripeversion",
+        "stripe_version",
+    ];
+    let bytes = line.as_bytes();
+    for key in KEYS {
+        let kb = key.as_bytes();
+        if bytes.len() < kb.len() {
+            continue;
+        }
+        for start in 0..=bytes.len() - kb.len() {
+            let before_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            if !before_ok || !bytes[start..start + kb.len()].eq_ignore_ascii_case(kb) {
+                continue;
+            }
+            let after_idx = start + kb.len();
+            if bytes
+                .get(after_idx)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                continue;
+            }
+            let rest = line[after_idx..].trim_start();
+            let value = if let Some(after_colon) = rest.strip_prefix(':') {
+                after_colon
+            } else if let Some(after_eq) = rest.strip_prefix('=') {
+                // Reject comparisons (`==`, `===`), arrow syntax (`=>`), and
+                // arrow-function default parameters like `(apiVersion = null) =>`.
+                if after_eq.starts_with('=')
+                    || after_eq.starts_with('>')
+                    || is_inside_arrow_params(line, start)
+                {
+                    continue;
+                }
+                after_eq
+            } else {
+                continue;
+            };
+            let trimmed = value.trim_start().trim_start_matches('(').trim_start();
+            let Some(after_null) = trimmed.strip_prefix("null") else {
+                continue;
+            };
+            if after_null
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+            {
+                continue;
+            }
+            let tail = after_null.trim_start();
+            let is_valid_tail = tail.is_empty()
+                || tail.starts_with([',', '}', ';', ')'])
+                || tail
+                    .strip_prefix("as")
+                    .is_some_and(|t| t.starts_with(char::is_whitespace));
+            if is_valid_tail {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One-based line numbers in `text` that explicitly set Stripe `apiVersion` to
+/// `null` (or `null as any`), causing wire requests to fall back to the Stripe
+/// account default while SDK types still follow the installed SDK.
+pub fn null_api_version_lines(text: &str) -> Vec<u32> {
+    if !contains_ascii_ci(text, b"stripe") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    let mut type_brace_depth = 0usize;
+    for (index, line) in text.lines().enumerate() {
+        let Ok(line_no) = u32::try_from(index + 1) else {
+            break;
+        };
+        if !in_block_comment && line.trim_start().starts_with('#') {
+            continue;
+        }
+        let clean = strip_code_comments_and_strings(line, &mut in_block_comment);
+        let opens = clean.bytes().filter(|&b| b == b'{').count();
+        let closes = clean.bytes().filter(|&b| b == b'}').count();
+        if type_brace_depth > 0 {
+            type_brace_depth = type_brace_depth
+                .saturating_add(opens)
+                .saturating_sub(closes);
+            continue;
+        }
+        if is_type_or_interface_decl(&clean) {
+            type_brace_depth = opens.saturating_sub(closes);
+            continue;
+        }
+        if is_function_decl(&clean) {
+            continue;
+        }
+        if line_sets_null_stripe_api_version(&clean) {
+            out.push(line_no);
+        }
+    }
+    out
+}
+
+/// Head-side `apiVersion: null` / `null as any` overrides across changed code files,
+/// comparing `base` vs `head` to mark whether each override was newly introduced.
+pub(super) fn null_overrides(files: &[&FileChange]) -> Vec<NullApiVersion> {
+    let mut out = Vec::new();
+    for file in files {
+        let Some(head) = file.head.as_deref() else {
+            continue;
+        };
+        let head_lines = null_api_version_lines(head);
+        if head_lines.is_empty() {
+            continue;
+        }
+        let base_lines = file
+            .base
+            .as_deref()
+            .map(null_api_version_lines)
+            .unwrap_or_default();
+        let increased = head_lines.len() > base_lines.len();
+        let mut base_texts: BTreeMap<&str, usize> = BTreeMap::new();
+        if increased && let Some(base) = file.base.as_deref() {
+            let base_all: Vec<&str> = base.lines().collect();
+            for line_no in &base_lines {
+                if let Some(raw) = base_all.get(line_no.saturating_sub(1) as usize) {
+                    *base_texts.entry(raw.trim()).or_default() += 1;
+                }
+            }
+        }
+        let head_all: Vec<&str> = head.lines().collect();
+        let ecosystem = Ecosystem::of_code(&file.path);
+        for line in head_lines {
+            let introduced = if increased {
+                let text = head_all
+                    .get(line.saturating_sub(1) as usize)
+                    .map_or("", |s| s.trim());
+                if let Some(rem) = base_texts.get_mut(text)
+                    && *rem > 0
+                {
+                    *rem -= 1;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            out.push(NullApiVersion {
+                vendor: Vendor::Stripe,
+                ecosystem,
+                path: file.path.clone(),
+                line,
+                introduced,
+            });
+        }
+    }
+    out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    out
+}
+
 /// Pin changes across the pull request's code files, per vendor and
 /// ecosystem. Values are compared as sets over all files, so a pin moved
 /// to another file is no change. A pin removed where the file stays counts
@@ -220,12 +520,14 @@ pub(super) fn changes(files: &[&FileChange]) -> Vec<PinChange> {
     let keys: BTreeSet<(Vendor, Ecosystem)> = base.keys().chain(head.keys()).copied().collect();
     let mut out = Vec::new();
     for key in keys {
-        let old = base.get(&key).map(Vec::as_slice).unwrap_or_default();
-        let new = head.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let mut old = base.remove(&key).unwrap_or_default();
+        let mut new = head.remove(&key).unwrap_or_default();
+        old.sort_by(|a, b| (a.1, a.0.line, &a.0.value).cmp(&(b.1, b.0.line, &b.0.value)));
+        new.sort_by(|a, b| (a.1, a.0.line, &a.0.value).cmp(&(b.1, b.0.line, &b.0.value)));
         let values = |pins: &[(Pin, &str, bool)]| -> BTreeSet<String> {
             pins.iter().map(|(p, _, _)| p.value.clone()).collect()
         };
-        let (from, to) = (values(old), values(new));
+        let (from, to) = (values(&old), values(&new));
         if from == to || from.is_empty() {
             continue;
         }
@@ -239,6 +541,26 @@ pub(super) fn changes(files: &[&FileChange]) -> Vec<PinChange> {
         let Some((pin, path, _)) = place else {
             continue;
         };
+        let matching_new: Vec<&str> = new
+            .iter()
+            .filter(|(p, _, _)| !from.contains(&p.value))
+            .map(|(_, p, _)| *p)
+            .collect();
+        let extra_paths: Vec<&str> = if matching_new.is_empty() {
+            old.iter()
+                .filter(|(p, _, _)| !to.contains(&p.value))
+                .map(|(_, p, _)| *p)
+                .collect()
+        } else {
+            matching_new
+        };
+        let mut also_in: Vec<String> = extra_paths
+            .into_iter()
+            .filter(|other| *other != *path)
+            .map(str::to_owned)
+            .collect();
+        also_in.sort();
+        also_in.dedup();
         out.push(PinChange {
             vendor: key.0,
             ecosystem: key.1,
@@ -246,6 +568,7 @@ pub(super) fn changes(files: &[&FileChange]) -> Vec<PinChange> {
             line: Some(pin.line),
             from: from.into_iter().collect(),
             to: to.into_iter().collect(),
+            also_in,
         });
     }
     out
@@ -365,6 +688,7 @@ mod tests {
                 line: Some(3),
                 from: vec!["2023-10-16".into()],
                 to: vec!["2024-06-20".into()],
+                also_in: Vec::new(),
             }]
         );
         // Moved within a file, or to another file: no change.
@@ -401,5 +725,133 @@ mod tests {
         let found = changes(&[&py, &changed]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].ecosystem, Ecosystem::Npm);
+    }
+
+    #[test]
+    fn multi_file_pin_changes_populate_also_in_and_detect_null_overrides() {
+        let file = |path: &str, base: &str, head: &str| FileChange {
+            path: path.into(),
+            base: Some(base.into()),
+            head: Some(head.into()),
+        };
+        let a = file(
+            "src/a.ts",
+            "// stripe\nconst a = { apiVersion: '2023-10-16' };\n",
+            "// stripe\nconst a = { apiVersion: '2024-06-20' };\n",
+        );
+        let b = file(
+            "src/b.ts",
+            "// stripe\nconst b = { apiVersion: '2023-10-16' };\n",
+            "// stripe\nconst b = { apiVersion: '2024-06-20' };\n",
+        );
+        let c = file(
+            "src/c.ts",
+            "// stripe\nconst c = { apiVersion: '2023-10-16' };\n",
+            "// stripe\nconst c = { apiVersion: '2024-06-20' };\n",
+        );
+        let found = changes(&[&a, &b, &c]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "src/a.ts");
+        assert_eq!(found[0].also_in, vec!["src/b.ts", "src/c.ts"]);
+
+        // `apiVersion: null` / `null as any` / parenthesized cast detected; comparisons ignored.
+        let ts = "\
+import Stripe from 'stripe';
+const a = new Stripe(k, { apiVersion: null });
+const b = new Stripe(k, { apiVersion: null as any });
+const c = new Stripe(k, { apiVersion: (null as unknown as Stripe.LatestApiVersion) });
+if (opts.apiVersion === null) {}
+// apiVersion: null
+const d = { apiVersion: nullable };
+const e = { apiVersion: null ? '2024-06-20' : '2023-10-16' };
+";
+        assert_eq!(null_api_version_lines(ts), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn null_api_version_lines_ignores_comments_strings_types_and_function_params() {
+        let ts = "\
+import Stripe from 'stripe';
+doWork(); // apiVersion: null
+doWork(); /* apiVersion: null */
+/*
+ * multiline block comment
+ * apiVersion: null
+ */
+console.warn(\"apiVersion: null\");
+console.warn('apiVersion: null');
+console.warn(`apiVersion: null`);
+interface StripeOpts { apiVersion: null }
+export interface MultiLineOpts {
+  apiVersion: null;
+}
+type StripeConfig = { apiVersion: null };
+function initStripe(apiVersion = null) {
+  return new Stripe(k, { apiVersion: null });
+}
+const arrowParam = (apiVersion = null) => new Stripe(k);
+const arrowBody = () => new Stripe(k, { apiVersion: null });
+";
+        assert_eq!(null_api_version_lines(ts), vec![17, 20]);
+    }
+
+    #[test]
+    fn pin_changes_order_is_deterministic_regardless_of_input_file_order() {
+        let file = |path: &str, base: &str, head: &str| FileChange {
+            path: path.into(),
+            base: Some(base.into()),
+            head: Some(head.into()),
+        };
+        let a = file(
+            "src/a.ts",
+            "// stripe\nconst a = { apiVersion: '2023-10-16' };\n",
+            "// stripe\nconst a = { apiVersion: '2024-06-20' };\n",
+        );
+        let b = file(
+            "src/b.ts",
+            "// stripe\nconst b = { apiVersion: '2023-10-16' };\n",
+            "// stripe\nconst b = { apiVersion: '2024-06-20' };\n",
+        );
+        let c = file(
+            "src/c.ts",
+            "// stripe\nconst c = { apiVersion: '2023-10-16' };\n",
+            "// stripe\nconst c = { apiVersion: '2024-06-20' };\n",
+        );
+        let expected = changes(&[&a, &b, &c]);
+        for order in [[&c, &b, &a], [&b, &c, &a], [&c, &a, &b]] {
+            assert_eq!(changes(&order), expected);
+        }
+    }
+
+    #[test]
+    fn null_overrides_tracks_introduced_vs_preexisting_against_base() {
+        let preexisting = FileChange {
+            path: "src/stripe.ts".into(),
+            base: Some("import Stripe from 'stripe';\nconst s = new Stripe(k, { apiVersion: null });\n".into()),
+            head: Some(
+                "import Stripe from 'stripe';\n// unrelated edit\nconst s = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+        };
+        let found = null_overrides(&[&preexisting]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].line, 3);
+        assert!(!found[0].introduced);
+
+        let added = FileChange {
+            path: "src/stripe.ts".into(),
+            base: Some(
+                "import Stripe from 'stripe';\nconst a = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+            head: Some(
+                "import Stripe from 'stripe';\nconst a = new Stripe(k, { apiVersion: null });\nconst b = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+        };
+        let found_added = null_overrides(&[&added]);
+        assert_eq!(found_added.len(), 2);
+        assert!(!found_added[0].introduced);
+        assert!(found_added[1].introduced);
     }
 }

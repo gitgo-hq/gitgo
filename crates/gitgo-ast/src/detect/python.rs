@@ -51,6 +51,7 @@ const SCOPE_KINDS: [&str; 2] = ["function_definition", "lambda"];
 
 const MAX_ALIAS_DEPTH: u8 = 4;
 const MAX_OBJECT_DEPTH: u8 = 12;
+const MAX_SUPABASE_CHAIN_DEPTH: usize = 32;
 /// Rounds of binding propagation (aliases of aliases, clients passed on).
 const BINDING_ROUNDS: usize = 4;
 /// The most event-type tests an `or` chain may join for the branch it
@@ -114,6 +115,8 @@ struct Py<'a, 't, 'o> {
     modules: &'o Modules,
     /// Local names of `stripe.StripeClient`.
     client_ctors: HashSet<String>,
+    /// Local names of `supabase.create_client`.
+    supabase_ctors: HashSet<String>,
     /// Scope node id → declared names.
     scopes: HashMap<usize, HashMap<String, Decl>>,
     functions: HashMap<usize, Node<'t>>,
@@ -137,6 +140,11 @@ type TypeReads = HashMap<String, Vec<(usize, usize, usize)>>;
 struct Chain<'a> {
     root: &'a str,
     props: Vec<&'a str>,
+}
+
+enum SupabaseStep<'a, 't> {
+    Attr(&'a str),
+    Call(Node<'t>),
 }
 
 fn is_capitalized(name: &str) -> bool {
@@ -372,6 +380,7 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
             index: cx.index,
             modules: cx.modules,
             client_ctors: HashSet::new(),
+            supabase_ctors: HashSet::new(),
             scopes: HashMap::new(),
             functions: HashMap::new(),
             returns: HashMap::new(),
@@ -472,7 +481,7 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
         let (decl, binding) = match export? {
             Export::Value(binding) => (Decl::Client(binding.clone()), binding),
             Export::Factory(binding) => (Decl::Factory(binding.clone()), binding),
-            Export::Type(_) => return None,
+            Export::ObjectFactory(_) | Export::Type(_) => return None,
         };
         if binding.handle.vendor() == "stripe" {
             self.stripe_bound = true;
@@ -523,6 +532,10 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
                 Decl::Client(Binding::new(Handle::StripeModule))
             } else if top == "shopify" {
                 Decl::Client(Binding::new(Handle::ShopifyModule))
+            } else if module == "supabase" || module == "supabase.client" {
+                // `import supabase`, `import supabase as sb`, `import supabase.client`.
+                // Only the SDK package itself: `import app.supabase` is a local module.
+                Decl::Client(Binding::new(Handle::SupabaseModule))
             } else if aliased || top == module {
                 // `import billing` binds the module itself; `import
                 // app.billing` binds only the package `app`.
@@ -583,6 +596,23 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
                     Binding::new(Handle::ShopifyModule)
                         .member(sub.iter().copied().chain([imported])),
                 );
+                self.declare_in(scope, local, decl);
+            }
+            return;
+        }
+        if level == 0 && top == "supabase" {
+            // `from supabase import create_client [as make]` and
+            // `from supabase.client import create_client [as make]`.
+            let is_client_module = sub.is_empty() || sub == ["client"];
+            for (imported, local) in names {
+                let decl = if imported == "create_client" && is_client_module {
+                    self.supabase_ctors.insert(local.to_owned());
+                    Decl::Other
+                } else if imported == "client" && sub.is_empty() {
+                    Decl::Client(Binding::new(Handle::SupabaseModule).member(["client"]))
+                } else {
+                    Decl::Other
+                };
                 self.declare_in(scope, local, decl);
             }
             return;
@@ -949,7 +979,7 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
                 if let Some(binding) = self.constructed(expr) {
                     return Some(binding);
                 }
-                let callee = expr.child_by_field_name("function")?;
+                let callee = unwrap_expr(expr.child_by_field_name("function")?);
                 match callee.kind() {
                     "identifier" => match self.lookup(self.text(callee), expr)? {
                         Decl::Function(id) => self.returns.get(id).cloned(),
@@ -957,17 +987,27 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
                         _ => None,
                     },
                     "attribute" => {
-                        let chain = self.chain(callee)?;
-                        let [name] = chain.props.as_slice() else {
-                            return None;
-                        };
-                        match self.lookup(chain.root, expr)? {
-                            Decl::Module(exports) => match exports.get(*name)? {
+                        if let Some(chain) = self.chain(callee)
+                            && let [name] = chain.props.as_slice()
+                            && let Some(Decl::Module(exports)) = self.lookup(chain.root, expr)
+                        {
+                            return match exports.get(*name)? {
                                 Export::Factory(binding) => Some(binding.clone()),
-                                Export::Value(_) | Export::Type(_) => None,
-                            },
-                            _ => None,
+                                Export::Value(_) | Export::ObjectFactory(_) | Export::Type(_) => {
+                                    None
+                                }
+                            };
                         }
+                        if let Some((binding, path)) = self.supabase_path(callee)
+                            && path == ["schema"]
+                        {
+                            return Some(Binding {
+                                handle: Handle::SupabaseClient,
+                                prefix: Vec::new(),
+                                name_only: binding.name_only,
+                            });
+                        }
+                        None
                     }
                     _ => None,
                 }
@@ -985,14 +1025,20 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
         }
     }
 
-    /// `StripeClient(...)`, `stripe.StripeClient(...)`, `shopify.GraphQL()`.
+    /// `StripeClient(...)`, `stripe.StripeClient(...)`, `shopify.GraphQL()`,
+    /// `create_client(...)`, `supabase.create_client(...)`.
     fn constructed(&self, call: Node<'t>) -> Option<Binding> {
-        let function = call.child_by_field_name("function")?;
+        let function = unwrap_expr(call.child_by_field_name("function")?);
         match function.kind() {
-            "identifier" => self
-                .client_ctors
-                .contains(self.text(function))
-                .then(|| Binding::new(Handle::StripeClient)),
+            "identifier" => {
+                let name = self.text(function);
+                if self.supabase_ctors.contains(name) {
+                    return Some(Binding::new(Handle::SupabaseClient));
+                }
+                self.client_ctors
+                    .contains(name)
+                    .then(|| Binding::new(Handle::StripeClient))
+            }
             "attribute" => {
                 let chain = self.chain(function)?;
                 let (base, start) = self.receiver(&chain, call)?;
@@ -1005,6 +1051,9 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
                 let handle = match (base.handle, path.as_slice()) {
                     (Handle::StripeModule, ["StripeClient"]) => Handle::StripeClient,
                     (Handle::ShopifyModule, ["GraphQL"]) => Handle::ShopifyGraphql,
+                    (Handle::SupabaseModule, ["create_client"] | ["client", "create_client"]) => {
+                        Handle::SupabaseClient
+                    }
                     _ => return None,
                 };
                 Some(Binding {
@@ -1236,13 +1285,30 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
         if self.vendors.http && self.http_call(call) {
             return;
         }
-        let Some(function) = call.child_by_field_name("function") else {
+        let Some(raw_function) = call.child_by_field_name("function") else {
             return;
         };
+        let function = unwrap_expr(raw_function);
         if let Some(binding) = self.constructed(call) {
             if binding.handle == Handle::StripeClient {
                 self.stripe_client_init(call, function, binding.name_only);
+            } else if binding.handle == Handle::SupabaseClient {
+                self.push_found(
+                    Found::new(
+                        "supabase",
+                        UsageKind::ClientInit,
+                        self.file.span(call),
+                        "createClient".to_owned(),
+                    ),
+                    binding.name_only,
+                );
             }
+            return;
+        }
+        if function.kind() == "attribute"
+            && let Some((binding, path)) = self.supabase_path(function)
+        {
+            self.supabase_call(call, &path, binding.name_only);
             return;
         }
         if function.kind() == "attribute" {
@@ -1288,8 +1354,134 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
             | Handle::ShopifyRestAdmin
             | Handle::ShopifyApp
             | Handle::ShopifyAdmin
-            | Handle::SupabaseClient => {}
+            | Handle::SupabaseClient
+            | Handle::SupabaseModule => {}
         }
+    }
+
+    /// First positional argument or matching keyword argument of `call`, when it
+    /// is a plain string literal.
+    fn call_string_arg(&self, call: Node<'t>, keywords: &[&str]) -> Option<&'a str> {
+        let args = call_arguments(call);
+        let positional = args.iter().copied().find(|a| {
+            !matches!(
+                a.kind(),
+                "keyword_argument" | "list_splat" | "dictionary_splat"
+            )
+        });
+        let node = positional.or_else(|| {
+            args.iter()
+                .find(|a| {
+                    a.kind() == "keyword_argument"
+                        && a.child_by_field_name("name")
+                            .is_some_and(|n| keywords.contains(&self.text(n)))
+                })
+                .and_then(|a| a.child_by_field_name("value"))
+        })?;
+        self.literal_text(unwrap_expr(node))
+    }
+
+    /// Path of a Supabase client expression, relative to the client:
+    /// `sb` → `[]`, `sb.auth` → `["auth"]`, `sb.table("orders")` /
+    /// `sb.from_("orders")` → `["table:orders"]`,
+    /// `sb.storage.from_("avatars")` → `["storage", "bucket:avatars"]`.
+    ///
+    /// Unwinds iteratively up to [`MAX_SUPABASE_CHAIN_DEPTH`], preserves
+    /// `binding.prefix` on aliases (`auth = sb.auth`, `storage = sb.storage`),
+    /// resolves module exports (`db.sb.table(...)`) and inline
+    /// `create_client(...)` / `supabase.create_client(...)` / `get_client()`
+    /// via [`Self::value_binding`], and carries paths only through Supabase
+    /// builder calls (`schema`, `table`, `from_`, `storage.from_`).
+    fn supabase_path(&self, node: Node<'t>) -> Option<(Binding, Vec<String>)> {
+        let mut steps: Vec<SupabaseStep<'a, 't>> = Vec::new();
+        let mut cur = unwrap_expr(node);
+        let base = loop {
+            if let Some(binding) = self.value_binding(cur) {
+                if binding.handle == Handle::SupabaseClient {
+                    break binding;
+                }
+                return None;
+            }
+            if steps.len() >= MAX_SUPABASE_CHAIN_DEPTH {
+                return None;
+            }
+            match cur.kind() {
+                "attribute" => {
+                    let attr = self.text(cur.child_by_field_name("attribute")?);
+                    steps.push(SupabaseStep::Attr(attr));
+                    cur = unwrap_expr(cur.child_by_field_name("object")?);
+                }
+                "call" => {
+                    let function = unwrap_expr(cur.child_by_field_name("function")?);
+                    if function.kind() != "attribute" {
+                        return None;
+                    }
+                    steps.push(SupabaseStep::Call(cur));
+                    cur = function;
+                }
+                _ => return None,
+            }
+        };
+        let mut path = base.prefix.clone();
+        for step in steps.into_iter().rev() {
+            match step {
+                SupabaseStep::Attr(attr) => path.push(attr.to_owned()),
+                SupabaseStep::Call(call_node) => match path.as_slice() {
+                    [method] if method == "schema" => {
+                        path.pop();
+                    }
+                    [method] if matches!(method.as_str(), "table" | "from_") => {
+                        let target = self
+                            .call_string_arg(call_node, &["table_name", "table"])
+                            .unwrap_or("");
+                        *path.last_mut()? = format!("table:{target}");
+                    }
+                    [ns, method] if ns == "storage" && method == "from_" => {
+                        let target = self.call_string_arg(call_node, &["id"]).unwrap_or("");
+                        *path.last_mut()? = format!("bucket:{target}");
+                    }
+                    _ => return None,
+                },
+            }
+        }
+        Some((base, path))
+    }
+
+    /// One Supabase call. Shape mirrors the JS side: `from.<table>.<op>`,
+    /// `rpc.<name>`, `auth.<method>`, `auth.admin.<method>`,
+    /// `functions.<method>`, `storage.<method>`.
+    fn supabase_call(&mut self, call: Node<'t>, path: &[String], name_only: bool) {
+        let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+        let sdk_path = match parts.as_slice() {
+            [table, op]
+                if table.starts_with("table:")
+                    && matches!(*op, "select" | "insert" | "upsert" | "update" | "delete") =>
+            {
+                match &table["table:".len()..] {
+                    "" => format!("from.{op}"),
+                    name => format!("from.{name}.{op}"),
+                }
+            }
+            ["rpc"] => {
+                let name = self
+                    .call_string_arg(call, &["fn"])
+                    .filter(|s| !s.is_empty());
+                match name {
+                    Some(name) => format!("rpc.{name}"),
+                    None => "rpc".to_owned(),
+                }
+            }
+            ["auth" | "functions", _] | ["auth", "admin", _] => parts.join("."),
+            ["storage", bucket, method] if bucket.starts_with("bucket:") => {
+                format!("storage.{method}")
+            }
+            ["storage", method] if *method != "from_" => format!("storage.{method}"),
+            _ => return,
+        };
+        self.push_found(
+            Found::new("supabase", UsageKind::Call, self.file.span(call), sdk_path),
+            name_only,
+        );
     }
 
     fn graphql_execute(&mut self, call: Node<'t>, name_only: bool) {
@@ -2263,9 +2455,10 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
         let Some((class, list)) = self.object_type(annotation) else {
             return;
         };
-        let Some(operation) = self.index.resolve_stripe(&format!("{class}.retrieve")) else {
+        let operation = self.index.resolve_stripe(&format!("{class}.retrieve"));
+        if operation.is_none() && self.index.resolve_stripe_schema(&class).is_none() {
             return;
-        };
+        }
         let mut reads = Vec::new();
         self.follow_alias(
             self.text(name),
@@ -2282,7 +2475,7 @@ impl<'a, 't, 'o> Py<'a, 't, 'o> {
             return;
         }
         let mut found = Found::new("stripe", UsageKind::TypedValue, self.file.span(name), class);
-        found.operation = Some(operation);
+        found.operation = operation;
         found.response_fields = reads;
         self.push_found(found, false);
     }
@@ -2858,6 +3051,294 @@ mod tests {
                 ("h()".to_owned(), true),
                 ("k()".to_owned(), true),
                 ("m()".to_owned(), false),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod supabase_tests {
+    use gitgo_core::{Language, UsageKind};
+
+    use crate::index::OperationIndex;
+
+    /// `(kind, sdk_path)` of every Supabase usage in `src`.
+    fn supabase(src: &str) -> Vec<(String, String)> {
+        crate::detect::detect(
+            Language::Python,
+            "app/db.py",
+            src,
+            &OperationIndex::default(),
+        )
+        .into_iter()
+        .filter(|u| u.vendor == "supabase")
+        .map(|u| (format!("{:?}", u.kind), u.sdk_path))
+        .collect()
+    }
+
+    fn pair(kind: UsageKind, path: &str) -> (String, String) {
+        (format!("{kind:?}"), path.to_owned())
+    }
+
+    #[test]
+    fn client_chains_across_lines_emit_table_rpc_auth_and_storage() {
+        let src = "\
+from supabase import create_client
+import os
+
+sb = create_client(os.environ['URL'], os.environ['KEY'])
+
+
+def orders():
+    return (
+        sb.table('orders')
+        .select('*')
+        .eq('status', 'open')
+        .execute()
+    )
+
+
+def save(row):
+    sb.table('orders').insert(row).execute()
+    sb.rpc('close_day', {}).execute()
+    sb.auth.get_user()
+    sb.storage.from_('avatars').upload('a.png', b'x')
+";
+        assert_eq!(
+            supabase(src),
+            vec![
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::Call, "from.orders.select"),
+                pair(UsageKind::Call, "from.orders.insert"),
+                pair(UsageKind::Call, "rpc.close_day"),
+                pair(UsageKind::Call, "auth.get_user"),
+                pair(UsageKind::Call, "storage.upload"),
+            ]
+        );
+    }
+
+    #[test]
+    fn aliases_and_dynamic_table_names() {
+        let src = "\
+from supabase import create_client as make_client
+import supabase as sbpkg
+
+c = make_client(u, k)
+d = sbpkg.create_client(u, k)
+
+
+def run(name):
+    c.table(name).upsert({})
+    d.rpc(name)
+    d.functions.invoke('hello')
+";
+        assert_eq!(
+            supabase(src),
+            vec![
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::Call, "from.upsert"),
+                pair(UsageKind::Call, "rpc"),
+                pair(UsageKind::Call, "functions.invoke"),
+            ]
+        );
+    }
+
+    #[test]
+    fn client_held_on_self() {
+        let src = "\
+from supabase import create_client
+
+
+class Repo:
+    def __init__(self):
+        self.db = create_client(u, k)
+
+    def load(self):
+        return self.db.table('t').delete().execute()
+";
+        assert_eq!(
+            supabase(src),
+            vec![
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::Call, "from.t.delete"),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_and_other_sdk_modules_are_not_supabase() {
+        let src = "\
+from app.supabase import create_client as local_make
+from redis import create_client as redis_make
+import supabase_utils
+
+a = local_make(u, k)
+b = redis_make(u, k)
+a.table('x').select()
+b.table('x').select()
+supabase_utils.create_client(u, k).table('x').select()
+";
+        assert_eq!(supabase(src), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn from_table_aliases_inline_constructors_storage_methods_and_chained_returns() {
+        let src = "\
+from supabase import create_client
+import supabase as sbpkg
+
+sb = create_client(u, k)
+auth = sb.auth
+storage = sb.storage
+
+
+def get_client():
+    return create_client(u, k)
+
+
+def run():
+    sb.from_('orders').select('*').execute()
+    auth.get_user()
+    auth.admin.delete_user('u1')
+    storage.list_buckets()
+    storage.create_bucket('avatars')
+    storage.from_('avatars').download('a.png')
+    create_client(u, k).table('logs').insert({'ok': True}).execute()
+    sbpkg.create_client(u, k).from_('events').update({'seen': True}).execute()
+    get_client().table('items').delete().execute()
+    # Chained return-value methods must NOT emit bogus auth/functions calls.
+    sb.auth.get_user().user.model_dump()
+    sb.functions.invoke('notify').json()
+";
+        assert_eq!(
+            supabase(src),
+            vec![
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::Call, "from.orders.select"),
+                pair(UsageKind::Call, "auth.get_user"),
+                pair(UsageKind::Call, "auth.admin.delete_user"),
+                pair(UsageKind::Call, "storage.list_buckets"),
+                pair(UsageKind::Call, "storage.create_bucket"),
+                pair(UsageKind::Call, "storage.download"),
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::Call, "from.logs.insert"),
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::Call, "from.events.update"),
+                pair(UsageKind::Call, "from.items.delete"),
+                pair(UsageKind::Call, "auth.get_user"),
+                pair(UsageKind::Call, "functions.invoke"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cross_file_imported_client_and_module_access_work_without_vendor_marker() {
+        use std::collections::HashSet;
+
+        use crate::detect::{Modules, detect_parsed, module_exports};
+        use crate::prefilter::prefilter;
+
+        let db_src = "\
+from supabase import create_client
+
+sb = create_client(u, k)
+
+
+def get_client():
+    return create_client(u, k)
+";
+        let routes_src = "\
+from app.db import sb, get_client
+import app.db as db
+
+
+def list_all():
+    sb.table('orders').select('*').execute()
+    db.sb.from_('invoices').select('*').execute()
+    get_client().storage.list_buckets()
+    db.get_client().auth.get_user().user.model_dump()
+";
+        // Confirm `routes_src` has no supabase prefilter marker of its own.
+        let routes_vendors = prefilter(routes_src.as_bytes());
+        assert!(!routes_vendors.supabase);
+
+        let index = OperationIndex::default();
+        let files: HashSet<String> = ["app/db.py".to_owned(), "app/routes.py".to_owned()]
+            .into_iter()
+            .collect();
+        let mut modules = Modules::new(files);
+        let db_exports = module_exports(
+            Language::Python,
+            "app/db.py",
+            db_src,
+            prefilter(db_src.as_bytes()),
+            &index,
+            &modules,
+        )
+        .unwrap();
+        modules.set_exports("app/db.py", db_exports);
+
+        let found: Vec<(String, String)> = detect_parsed(
+            Language::Python,
+            "app/routes.py",
+            routes_src,
+            routes_vendors,
+            &index,
+            &modules,
+        )
+        .unwrap()
+        .finish()
+        .usages
+        .into_iter()
+        .filter(|u| u.vendor == "supabase")
+        .map(|u| (format!("{:?}", u.kind), u.sdk_path))
+        .collect();
+        assert_eq!(
+            found,
+            vec![
+                pair(UsageKind::Call, "from.orders.select"),
+                pair(UsageKind::Call, "from.invoices.select"),
+                pair(UsageKind::Call, "storage.list_buckets"),
+                pair(UsageKind::Call, "auth.get_user"),
+            ]
+        );
+    }
+
+    #[test]
+    fn supabase_client_submodule_keyword_args_schema_and_parenthesized_callees() {
+        let src = "\
+from supabase.client import create_client
+
+sb = create_client(u, k)
+billing = sb.schema('billing')
+
+
+def run():
+    sb.table(table_name='orders').select('*').execute()
+    sb.from_(table='invoices').insert({}).execute()
+    sb.storage.from_(id='avatars').upload('a.png', b'x')
+    sb.rpc(fn='close_day', params={}).execute()
+    sb.schema('billing').table('ledgers').select('*').execute()
+    sb.schema('billing').rpc('reconcile', {}).execute()
+    billing.table('payouts').update({'paid': True}).execute()
+    (sb.table)('parenthesized').select('*').execute()
+    ((sb.table('nested')).delete)().execute()
+";
+        assert_eq!(
+            supabase(src),
+            vec![
+                pair(UsageKind::ClientInit, "createClient"),
+                pair(UsageKind::Call, "from.orders.select"),
+                pair(UsageKind::Call, "from.invoices.insert"),
+                pair(UsageKind::Call, "storage.upload"),
+                pair(UsageKind::Call, "rpc.close_day"),
+                pair(UsageKind::Call, "from.ledgers.select"),
+                pair(UsageKind::Call, "rpc.reconcile"),
+                pair(UsageKind::Call, "from.payouts.update"),
+                pair(UsageKind::Call, "from.parenthesized.select"),
+                pair(UsageKind::Call, "from.nested.delete"),
             ]
         );
     }

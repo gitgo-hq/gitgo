@@ -198,11 +198,15 @@ pub async fn scan_selection(
         usage: &usage,
         model_name: &model_name,
     };
-    let outcomes: Vec<(usize, Outcome)> = futures_util::stream::iter(jobs.iter().enumerate())
-        .map(|(n, job)| {
-            let run = &run;
-            async move { (n, run.part(job).await) }
-        })
+    // The parts' futures are made before the stream, not by a closure inside
+    // it: a closure kept in this future would stop callers from proving it
+    // `Send` (rust-lang/rust#102211). Each starts only when polled.
+    let parts: Vec<_> = jobs
+        .iter()
+        .enumerate()
+        .map(|(n, job)| run.numbered(n, job))
+        .collect();
+    let outcomes: Vec<(usize, Outcome)> = futures_util::stream::iter(parts)
         .buffer_unordered(limits.concurrency)
         .collect()
         .await;
@@ -316,6 +320,11 @@ impl Run<'_> {
     fn add_usage(&self, usage: TokenUsage) {
         let mut total = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         *total = total.plus(usage);
+    }
+
+    /// [`Self::part`] with the job's place in the list.
+    async fn numbered(&self, n: usize, job: &Job<'_>) -> (usize, Outcome) {
+        (n, self.part(job).await)
     }
 
     async fn part(&self, job: &Job<'_>) -> Outcome {

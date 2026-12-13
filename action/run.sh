@@ -185,8 +185,14 @@ md_jq='def md:
   def code:
     tostring
     | gsub("[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"; " ")
-    | gsub("\\|"; "\\|")
-    | gsub("`"; "&#96;");'
+    | gsub("(?<bs>\\\\*)\\|"; "\(.bs)\(.bs)\\|")
+    | (([scan("`+") | length] | max) // 0) as $max
+    | ("`" * ($max + 1)) as $f
+    | if $max > 0 or (test("^ | $") and test("[^ ]")) then
+        "\($f) \(.) \($f)"
+      else
+        "\($f)\(.)\($f)"
+      end;'
 
 # Whether `pr-comment` should post/update for this run's finding count.
 should_comment() {
@@ -249,17 +255,17 @@ upsert_pr_comment() {
     badge_footer "$verdict"
   } > "$full_body"
 
-  # Cap body cleanly below GitHub's 65,536-character comment limit.
-  if [ "$(wc -c < "$full_body")" -gt 60000 ]; then
-    head -c 59800 "$full_body" > "$out_dir/pr-comment-cut.md"
-    {
-      cat "$out_dir/pr-comment-cut.md"
-      printf '\n\n_(Truncated. See the workflow run summary for the full list.)_\n'
-      badge_footer "$verdict"
-    } > "$full_body"
-  fi
-
-  jq -n --rawfile body "$full_body" '{body: $body}' > "$payload"
+  # Cap body cleanly below GitHub's 65,536-character comment limit using jq
+  # character slicing so multi-byte UTF-8 characters (e.g. `—`, `→`) are never
+  # split mid-codepoint.
+  local trunc_tail="$out_dir/pr-comment-trunc-tail.md"
+  {
+    printf '\n\n_(Truncated. See the workflow run summary for the full list.)_\n'
+    badge_footer "$verdict"
+  } > "$trunc_tail"
+  jq -n --rawfile body "$full_body" --rawfile tail "$trunc_tail" '
+    {body: (if ($body | length) > 60000 then $body[:59800] + $tail else $body end)}
+  ' > "$payload"
 
   # Write bearer header to a 0600 curl config file so the token never appears in argv.
   (
@@ -281,7 +287,7 @@ upsert_pr_comment() {
   local api_url="${GITHUB_API_URL:-https://api.github.com}"
   api_url="${api_url%/}"
 
-  local existing_id='' page=1 http_code='' page_count=0
+  local existing_id='' fallback_bot_id='' page=1 http_code='' page_count=0
   while [ "$page" -le 5 ]; do
     http_code="$(curl -sS --max-time 30 -K "$cfg" \
       -w '%{http_code}' -o "$resp" \
@@ -291,29 +297,51 @@ upsert_pr_comment() {
       rm -f "$cfg"
       return 0
     fi
-    existing_id="$(jq -r --arg m "$marker" '[.[] | select((.body // "") | contains($m))][0].id // empty' "$resp" 2>/dev/null || true)"
+    existing_id="$(jq -r --arg m "$marker" '[.[] | select((.user.login == "github-actions[bot]") and ((.body // "") | startswith($m)))][0].id // empty' "$resp" 2>/dev/null || true)"
     if [[ "$existing_id" =~ ^[0-9]+$ ]]; then
       break
     fi
     existing_id=''
+    if [ -z "$fallback_bot_id" ]; then
+      fallback_bot_id="$(jq -r --arg m "$marker" '[.[] | select((.user.type == "Bot") and ((.body // "") | startswith($m)))][0].id // empty' "$resp" 2>/dev/null || true)"
+      if ! [[ "$fallback_bot_id" =~ ^[0-9]+$ ]]; then
+        fallback_bot_id=''
+      fi
+    fi
     page_count="$(jq 'length' "$resp" 2>/dev/null || echo 0)"
     if [ "${page_count:-0}" -lt 100 ]; then
       break
     fi
     page=$((page + 1))
   done
-
-  local method=POST upsert_url="${api_url}/repos/${repo}/issues/${pr_number}/comments"
-  if [ -n "$existing_id" ]; then
-    method=PATCH
-    upsert_url="${api_url}/repos/${repo}/issues/comments/${existing_id}"
+  if [ -z "$existing_id" ]; then
+    existing_id="$fallback_bot_id"
   fi
-  http_code="$(curl -sS --max-time 30 -K "$cfg" \
-    -X "$method" \
-    -H "Content-Type: application/json" \
-    --data-binary "@$payload" \
-    -w '%{http_code}' -o "$resp" \
-    "$upsert_url" 2>/dev/null || echo "000")"
+
+  local comments_url="${api_url}/repos/${repo}/issues/${pr_number}/comments"
+  if [ -n "$existing_id" ]; then
+    http_code="$(curl -sS --max-time 30 -K "$cfg" \
+      -X PATCH \
+      -H "Content-Type: application/json" \
+      --data-binary "@$payload" \
+      -w '%{http_code}' -o "$resp" \
+      "${api_url}/repos/${repo}/issues/comments/${existing_id}" 2>/dev/null || echo "000")"
+    if [ "$http_code" = 403 ] || [ "$http_code" = 404 ]; then
+      http_code="$(curl -sS --max-time 30 -K "$cfg" \
+        -X POST \
+        -H "Content-Type: application/json" \
+        --data-binary "@$payload" \
+        -w '%{http_code}' -o "$resp" \
+        "$comments_url" 2>/dev/null || echo "000")"
+    fi
+  else
+    http_code="$(curl -sS --max-time 30 -K "$cfg" \
+      -X POST \
+      -H "Content-Type: application/json" \
+      --data-binary "@$payload" \
+      -w '%{http_code}' -o "$resp" \
+      "$comments_url" 2>/dev/null || echo "000")"
+  fi
   rm -f "$cfg"
   case "$http_code" in
     200 | 201) ;;
@@ -478,7 +506,7 @@ check_versions() {
   while read -r vendor api url file; do
     [ -n "$file" ] && [ "$url" != - ] || continue
     mkdir -p "$(dirname "$specs/$file")"
-    curl -fsSL --retry 3 --max-time 300 -o "$specs/$file" "$url" ||
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 -o "$specs/$file" "$url" ||
       fail "cannot download the $vendor API description for $api from $url. The runner needs access to that host."
   done < "$list"
 
@@ -535,12 +563,15 @@ check_versions() {
         jq -r "$md_jq"'
           [(.findings // [])[] | select(.severity == "breaking" or .severity == "risky")]
           | sort_by({"breaking": 0, "risky": 1}[.severity] // 2) | .[:20][]
-          | "| `\(.file | code):\(.line)` | \(.severity | md) | \(.message | md) | `\(.rule_id | code)` |"
+          | "| \("\(.file):\(.line)" | code) | \(.severity | md) | \(.message | md) | \(.rule_id | code) |"
         ' "$report"
         if [ "$findings_count" -gt 20 ]; then
           echo
           echo "First 20 of ${findings_count} findings. See the job summary for the full list."
         fi
+      elif [ "$conclusion" = neutral ]; then
+        echo
+        echo "Not all of the API version change was checked. The job summary says why."
       else
         echo
         echo "No breaking or risky API changes found."
@@ -634,7 +665,7 @@ case "${INPUT_MODE:-auto}" in
             | sort_by(if .level == "error" then 0 else 1 end) | .[:20][]
             | (.locations[0].physicalLocation // {}) as $loc
             | "\($loc.artifactLocation.uri // "?" | urldecode):\($loc.region.startLine // 1)" as $where
-            | "| `\($where | code)` | \(if .level == "error" then "blocking" else "warning" end) | `\(.ruleId // "gitgo" | code)` | \(.message.text // "" | md) |"
+            | "| \($where | code) | \(if .level == "error" then "blocking" else "warning" end) | \(.ruleId // "gitgo" | code) | \(.message.text // "" | md) |"
           ' "$report"
           if [ "$findings_count" -gt 20 ]; then
             echo
@@ -819,7 +850,7 @@ changes_table() {
     [(.changes // [])[] | select($info or .severity != "info")]
     | sort_by({"breaking": 0, "risky": 1}[.severity] // 2) | .[:$cap][]
     | (.location.surface // {}) as $s
-    | "| \(.severity | md) | \(if $s.kind == "operation" then "`\($s.method | code) \($s.path | code)`" elif $s.kind == "webhook" then "webhook `\($s.name | code)`" else "" end) | \(.message | md) | `\(.rule_id | code)` |"
+    | "| \(.severity | md) | \(if $s.kind == "operation" then "\($s.method) \($s.path)" | code elif $s.kind == "webhook" then "webhook \($s.name | code)" else "" end) | \(.message | md) | \(.rule_id | code) |"
   ' "$1"
   n="$(jq --argjson info "$info" '[(.changes // [])[] | select($info or .severity != "info")] | length' "$1")"
   if [ "$n" -gt "$cap" ]; then echo; echo "First ${cap} of ${n}."; fi
@@ -896,7 +927,7 @@ if [ "${INPUT_SCAN:-true}" = true ]; then
           (.runs[0].results // [])[:100][]
           | (.locations[0].physicalLocation // {}) as $loc
           | ("\($loc.artifactLocation.uri // "?" | urldecode):\($loc.region.startLine // "?")" | code) as $where
-          | "| `\($where)` | \(.level | md) | \(.message.text // "" | md) |"
+          | "| \($where) | \(.level | md) | \(.message.text // "" | md) |"
         ' "$report"
         if [ "$total" -gt 100 ]; then echo; echo "First 100 of ${total}. The full SARIF report is the \`report\` output."; fi
         annotation_note
@@ -919,7 +950,7 @@ if [ "${INPUT_SCAN:-true}" = true ]; then
   if should_comment "$findings_count"; then
     comment_body="$out_dir/pr-comment.md"
     {
-      if [ "$total" -gt 0 ]; then
+      if [ "$findings_count" -gt 0 ]; then
         echo "### GitGo: ${gate} ($(count "$total" finding) in the code, ${breaking} breaking)"
         echo
         echo "| Where | Severity | Change |"
@@ -929,7 +960,7 @@ if [ "${INPUT_SCAN:-true}" = true ]; then
           | sort_by(if .level == "error" then 0 else 1 end) | .[:20][]
           | (.locations[0].physicalLocation // {}) as $loc
           | ("\($loc.artifactLocation.uri // "?" | urldecode):\($loc.region.startLine // "?")" | code) as $where
-          | "| `\($where)` | \(.level | md) | \(.message.text // "" | md) |"
+          | "| \($where) | \(.level | md) | \(.message.text // "" | md) |"
         ' "$report"
         if [ "$findings_count" -gt 20 ]; then echo; echo "First 20 of ${findings_count} findings. See the job summary for the full list."; fi
       elif [ "$no_calls" = true ]; then

@@ -14,7 +14,7 @@ pub mod stripe;
 
 pub use stripe::{
     KNOWN_FIELD_REMOVALS, KNOWN_OPERATION_REMOVALS, KnownRemoval, api_version_gte,
-    is_consecutive_api_version, known_field_removal, known_operation_removal,
+    known_field_removal, known_operation_removal,
 };
 
 use serde::Serialize;

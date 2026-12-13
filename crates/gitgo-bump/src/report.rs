@@ -119,15 +119,15 @@ fn short(sha: &str) -> &str {
 /// would end the cell.
 fn code(text: &str) -> String {
     const MAX: usize = 120;
-    let mut clean: String = text
+    let normalized: String = text
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .filter(|c| *c != '`' && !c.is_control())
-        .take(MAX)
         .collect();
-    if text.chars().count() > MAX {
+    let mut clean: String = normalized.chars().take(MAX).collect();
+    if normalized.chars().count() > MAX {
         clean.push('…');
     }
     if clean.is_empty() {
@@ -143,8 +143,10 @@ fn location(ctx: &Context<'_>, path: &str, line: Option<u32>) -> String {
     let label = code(&line.map_or_else(|| path.to_owned(), |l| format!("{path}:{l}")));
     match ctx.blob_base {
         Some(base) => {
+            let base = base.trim_end_matches('/');
+            let encoded = encode_path(path);
             let anchor = line.map(|l| format!("#L{l}")).unwrap_or_default();
-            format!("[{label}]({base}{}{anchor})", encode_path(path))
+            format!("[{label}]({base}/{encoded}{anchor})")
         }
         None => label,
     }
@@ -220,6 +222,22 @@ fn heading(change: &VersionChange) -> String {
     }
 }
 
+fn pin_also_in_suffix(also_in: &[String], ctx: &Context<'_>) -> String {
+    const SHOWN: usize = 3;
+    if also_in.is_empty() {
+        return String::new();
+    }
+    let mut names: Vec<String> = also_in
+        .iter()
+        .take(SHOWN)
+        .map(|p| location(ctx, p, None))
+        .collect();
+    if also_in.len() > SHOWN {
+        names.push("…".to_owned());
+    }
+    format!(" (+{} more: {})", also_in.len(), names.join(", "))
+}
+
 /// What changed and where, in a sentence or two.
 fn evidence(out: &mut String, change: &VersionChange, ctx: &Context<'_>) {
     for sdk in &change.sdk_changes {
@@ -248,9 +266,10 @@ fn evidence(out: &mut String, change: &VersionChange, ctx: &Context<'_>) {
                     .join(", ")
             }
         };
+        let also = pin_also_in_suffix(&pin.also_in, ctx);
         let _ = writeln!(
             out,
-            "- Pinned version {} to {} in {}",
+            "- Pinned version {} to {} in {}{also}",
             list(&pin.from),
             list(&pin.to),
             location(ctx, &pin.path, pin.line),
@@ -968,5 +987,78 @@ mod tests {
         let text = clip("é".repeat(MAX_BODY));
         assert!(text.len() < MAX_BODY + 200);
         assert!(text.ends_with("finding.)\n"));
+    }
+
+    #[test]
+    fn code_checks_length_after_collapsing_whitespace_and_stripping_backticks() {
+        let padded = format!("{}short", "   ".repeat(50));
+        assert_eq!(code(&padded), "`short`");
+        let ticks = format!("{}ab", "`".repeat(130));
+        assert_eq!(code(&ticks), "`ab`");
+        let exact = "a".repeat(120);
+        assert_eq!(code(&exact), format!("`{exact}`"));
+        let over = "a".repeat(121);
+        assert_eq!(code(&over), format!("`{}…`", "a".repeat(120)));
+    }
+
+    #[test]
+    fn location_normalizes_missing_or_extra_trailing_slash_on_blob_base() {
+        for base in [
+            "https://github.com/o/r/blob/0123456789abcdef",
+            "https://github.com/o/r/blob/0123456789abcdef/",
+            "https://github.com/o/r/blob/0123456789abcdef///",
+        ] {
+            let ctx = Context {
+                head_sha: "0123456789abcdef",
+                blob_base: Some(base),
+                fail_on: FailOn::Breaking,
+                fix: FixAction::None,
+            };
+            assert_eq!(
+                location(&ctx, "src/pay.ts", Some(12)),
+                "[`src/pay.ts:12`](https://github.com/o/r/blob/0123456789abcdef/src/pay.ts#L12)",
+                "blob_base={base:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn evidence_renders_multi_file_pin_summary_with_also_in() {
+        let change = VersionChange {
+            vendor: Vendor::Stripe,
+            from: ApiRef::Version("2023-10-16".into()),
+            to: ApiRef::Version("2024-06-20".into()),
+            why: Why::PinChanged,
+            sdk_changes: Vec::new(),
+            pin_changes: vec![crate::detect::PinChange {
+                vendor: Vendor::Stripe,
+                ecosystem: crate::vendor::Ecosystem::Npm,
+                path: "src/a.ts".into(),
+                line: Some(4),
+                from: vec!["2023-10-16".into()],
+                to: vec!["2024-06-20".into()],
+                also_in: vec!["src/b.ts".into(), "src/c.ts".into()],
+            }],
+            notes: Vec::new(),
+            sources: Vec::new(),
+            sdk_built_for: None,
+            sdk_built_for_unknown: Vec::new(),
+        };
+        let rendered = render(
+            &[Finding {
+                change: &change,
+                outcome: Outcome::NotCompared {
+                    reason: "missing spec",
+                },
+            }],
+            &plain_ctx(),
+        );
+        assert!(
+            rendered
+                .summary
+                .contains("`src/a.ts:4` (+2 more: `src/b.ts`, `src/c.ts`)"),
+            "{}",
+            rendered.summary
+        );
     }
 }

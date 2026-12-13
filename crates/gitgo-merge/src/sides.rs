@@ -14,6 +14,7 @@
 //! * new uses of a name the result marks deprecated (`deprecated_use`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
@@ -38,6 +39,19 @@ const BUDGET: u64 = 96 << 20;
 /// Code files larger than this are not read for names (generated code).
 const MAX_CODE: u64 = 1 << 20;
 
+/// Whether dependency lockfiles in this merge are also checked by an external
+/// dependency scanner (such as `gitgo check --deps`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DepsCheckMode {
+    /// No external dependency check ran.
+    #[default]
+    Unchecked,
+    /// Offline dependency checks ran, without OSV security advisory lookups.
+    Offline,
+    /// Online dependency checks (including OSV security advisory lookups) ran.
+    Online,
+}
+
 /// Runs every check for merging `tip` into `target`, giving `result`
 /// (`result == tip` for a fast-forward). A check that can hold the branch
 /// and cannot finish (git failed, or ran out of time) is an error: the
@@ -50,6 +64,19 @@ pub fn check(
     tip: &Oid,
     result: &Oid,
 ) -> Result<Vec<Problem>, Error> {
+    check_with_deps_mode(repo, policy, target, tip, result, DepsCheckMode::Unchecked)
+}
+
+/// Like [`check`], with an explicit [`DepsCheckMode`] indicating whether an
+/// external dependency scanner (offline or online OSV lookup) also runs.
+pub fn check_with_deps_mode(
+    repo: &Repo,
+    policy: &Policy,
+    target: &Oid,
+    tip: &Oid,
+    result: &Oid,
+    deps_check: DepsCheckMode,
+) -> Result<Vec<Problem>, Error> {
     let mut problems = Vec::new();
     let merged = result != tip;
     let base = repo.merge_bases(target, tip)?.into_iter().next();
@@ -61,6 +88,7 @@ pub fn check(
         tip,
         result,
         merged,
+        deps_check,
         &mut problems,
     )?;
     if !policy.allow_breaking {
@@ -992,6 +1020,111 @@ fn path_matches_manifest(path: &str, expected: &[&str]) -> bool {
     })
 }
 
+/// Largest lock file read to list the versions it moved.
+const MAX_LOCK: u64 = 64 << 20;
+
+/// Cumulative file-count and byte budget for lock-file diffing, matching
+/// [`MAX_FILES`] and [`BUDGET`] in [`files`].
+struct LockBudget {
+    files_read: usize,
+    max_files: usize,
+    bytes_spent: u64,
+    max_bytes: u64,
+}
+
+fn read_lock_side(
+    repo: &Repo,
+    rev: &Oid,
+    path: &str,
+    budget: &mut LockBudget,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let Some(entry) = repo.file_at(rev, path).map_err(|e| e.to_string())? else {
+        return Ok(BTreeMap::new());
+    };
+    if !entry.mode.starts_with("100") {
+        return Err(format!("{path} is not a regular file"));
+    }
+    let size = match repo
+        .object_sizes(&[&entry.oid])
+        .map_err(|e| e.to_string())?
+        .first()
+    {
+        Some(Some((kind, sz))) if kind == "blob" => *sz,
+        Some(Some((kind, _))) => return Err(format!("{path} is a {kind}, not a blob")),
+        _ => return Err(format!("no object for {path}")),
+    };
+    if size > MAX_LOCK {
+        return Err(format!("{path} is over {} MiB", MAX_LOCK >> 20));
+    }
+    if budget.bytes_spent.saturating_add(size) > budget.max_bytes {
+        return Err(format!(
+            "lockfile read budget ({} MiB) exceeded",
+            budget.max_bytes >> 20
+        ));
+    }
+    budget.bytes_spent = budget.bytes_spent.saturating_add(size);
+    let bytes = repo
+        .blob(&entry.oid, MAX_LOCK)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{path} is over {} MiB", MAX_LOCK >> 20))?;
+    let decoded = crate::gate::text_of(&bytes);
+    let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+    let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for p in gitgo_inventory::parse_lockfile(path, text)? {
+        versions.entry(p.name).or_default().insert(p.version);
+    }
+    Ok(versions)
+}
+
+/// `name old -> new` for each package whose locked versions differ between
+/// `from` and `to` in the lock file `path`, by name. A side without the file
+/// has no versions (`(none)`). Errors when a side cannot be read or parsed,
+/// is not a regular file, or exceeds the cumulative lock-file budget.
+fn moved_versions(
+    repo: &Repo,
+    path: &str,
+    from: &Oid,
+    to: &Oid,
+    budget: &mut LockBudget,
+) -> Result<Vec<String>, String> {
+    if budget.files_read >= budget.max_files {
+        return Err(format!(
+            "lockfile count budget ({}) exceeded",
+            budget.max_files
+        ));
+    }
+    budget.files_read += 1;
+    let old = read_lock_side(repo, from, path, budget)?;
+    let new = read_lock_side(repo, to, path, budget)?;
+    let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    let show = |v: Option<&BTreeSet<String>>| {
+        v.map_or_else(
+            || "(none)".to_owned(),
+            |v| v.iter().cloned().collect::<Vec<_>>().join(", "),
+        )
+    };
+    Ok(names
+        .into_iter()
+        .filter(|n| old.get(*n) != new.get(*n))
+        .map(|n| format!("{n} {} -> {}", show(old.get(n)), show(new.get(n))))
+        .collect())
+}
+
+/// The first few moves, then how many more.
+fn summarize_moves(moved: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut out = moved
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if moved.len() > SHOWN {
+        let _ = write!(out, "; and {} more", moved.len() - SHOWN);
+    }
+    out
+}
+
 /// Lock-file checks: flags dependency lockfiles modified by the merge, blocks
 /// git line-merged lockfiles edited on both sides (unless overridden via
 /// `policy.ignore_paths`), and warns when a branch edits a lockfile without
@@ -1006,20 +1139,45 @@ fn lock_files(
     base: Option<&Oid>,
     target: &Oid,
     tip: &Oid,
+    result: &Oid,
     merged: bool,
     changes: &[Change],
+    deps_check: DepsCheckMode,
     problems: &mut Vec<Problem>,
 ) -> Result<(), Error> {
-    // Versions a lock file now pins are not looked up in any advisory here.
-    for c in changes
-        .iter()
-        .filter(|c| c.status != 'D' && lockfile(c.path()))
-    {
-        problems.push(Problem::warn(
-            "dependencies_unchecked",
-            Some(c.path()),
-            "changes locked dependency versions; they are not checked here against security advisories".into(),
-        ));
+    // Versions a lock file now pins are not looked up in any advisory here
+    // unless online dependency checking is enabled. The warning names the
+    // packages whose locked version moved and the command that checks them.
+    let check_cmd = format!("gitgo check --base {} --deps .", policy.target);
+    let how = match deps_check {
+        DepsCheckMode::Online => None,
+        DepsCheckMode::Offline => Some("offline mode did not check security advisories"),
+        DepsCheckMode::Unchecked => Some("not checked here against security advisories"),
+    };
+    if let Some(how) = how {
+        let mut budget = LockBudget {
+            files_read: 0,
+            max_files: MAX_FILES,
+            bytes_spent: 0,
+            max_bytes: BUDGET,
+        };
+        for c in changes
+            .iter()
+            .filter(|c| c.status != 'D' && lockfile(c.path()))
+        {
+            let what = match moved_versions(repo, c.path(), target, result, &mut budget) {
+                Ok(moved) if moved.is_empty() => {
+                    "changes the lock file (no registry version change parsed)".to_owned()
+                }
+                Ok(moved) => format!("locked versions moved: {}", summarize_moves(&moved)),
+                Err(e) => format!("could not read the locked versions: {e}"),
+            };
+            problems.push(Problem::warn(
+                "dependencies_unchecked",
+                Some(c.path()),
+                format!("{what}; {how}. Run `{check_cmd}` to check them."),
+            ));
+        }
     }
     let branch_changes: Vec<Change> = match base {
         Some(b) => repo.diff_tree(b, tip)?,
@@ -1088,10 +1246,13 @@ fn files(
     tip: &Oid,
     result: &Oid,
     merged: bool,
+    deps_check: DepsCheckMode,
     problems: &mut Vec<Problem>,
 ) -> Result<(), Error> {
     let changes = repo.diff_tree(target, result)?;
-    lock_files(repo, policy, base, target, tip, merged, &changes, problems)?;
+    lock_files(
+        repo, policy, base, target, tip, result, merged, &changes, deps_check, problems,
+    )?;
     let mut eligible: Vec<&Change> = changes
         .iter()
         .filter(|c| c.status != 'D' && c.new_mode.starts_with("100"))
@@ -2800,6 +2961,77 @@ mod tests {
     }
 
     #[test]
+    fn unchecked_lockfile_warning_names_moved_packages_and_the_check_command() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-sides-lock-moves-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(["-c", "commit.gpgSign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let lock = |v: &str| {
+            format!(
+                "{{\"lockfileVersion\":3,\"packages\":{{\"\":{{\"name\":\"app\"}},\"node_modules/lodash\":{{\"version\":\"{v}\"}}}}}}\n"
+            )
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+        std::fs::write(dir.join("package-lock.json"), lock("4.17.20")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let main_tip = Oid::parse(&git(&["rev-parse", "main"])).unwrap();
+
+        git(&["checkout", "-q", "-b", "feat/lock"]);
+        std::fs::write(dir.join("package-lock.json"), lock("4.17.21")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "bump lodash"]);
+        let feat_tip = Oid::parse(&git(&["rev-parse", "feat/lock"])).unwrap();
+        git(&["checkout", "-q", "main"]);
+
+        let repo = Repo::open(&dir).unwrap();
+        let policy = Policy::default();
+        let offline = check_with_deps_mode(
+            &repo,
+            &policy,
+            &main_tip,
+            &feat_tip,
+            &feat_tip,
+            DepsCheckMode::Offline,
+        )
+        .unwrap();
+        let detail = offline
+            .iter()
+            .find(|p| p.code == "dependencies_unchecked")
+            .map(|p| p.detail.clone())
+            .unwrap_or_default();
+        assert!(
+            detail.starts_with("locked versions moved: lodash 4.17.20 -> 4.17.21;"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("offline mode did not check security advisories")
+                && detail.ends_with("Run `gitgo check --base main --deps .` to check them."),
+            "{detail}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn lock_files_by_shape() {
         for p in [
             "Cargo.lock",
@@ -2864,5 +3096,261 @@ mod tests {
             "infra/main.tf",
             corresponding_manifests(".terraform.lock.hcl")
         ));
+    }
+
+    #[test]
+    fn deps_check_mode_controls_dependencies_unchecked_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-sides-deps-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(["-c", "commit.gpgSign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+        std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let main_tip = Oid::parse(&git(&["rev-parse", "main"])).unwrap();
+
+        git(&["checkout", "-q", "-b", "feat/deps"]);
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"name\":\"app\",\"version\":\"1.0.0\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\nimporters: {}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "update deps"]);
+        let feat_tip = Oid::parse(&git(&["rev-parse", "feat/deps"])).unwrap();
+        git(&["checkout", "-q", "main"]);
+
+        let repo = Repo::open(&dir).unwrap();
+        let policy = Policy::default();
+
+        let unchecked = check_with_deps_mode(
+            &repo,
+            &policy,
+            &main_tip,
+            &feat_tip,
+            &feat_tip,
+            DepsCheckMode::Unchecked,
+        )
+        .unwrap();
+        assert!(
+            unchecked.iter().any(|p| {
+                p.code == "dependencies_unchecked"
+                    && p.detail
+                        .contains("not checked here against security advisories")
+            }),
+            "{unchecked:?}"
+        );
+
+        let offline = check_with_deps_mode(
+            &repo,
+            &policy,
+            &main_tip,
+            &feat_tip,
+            &feat_tip,
+            DepsCheckMode::Offline,
+        )
+        .unwrap();
+        assert!(
+            offline.iter().any(|p| {
+                p.code == "dependencies_unchecked"
+                    && p.detail
+                        .starts_with("changes the lock file (no registry version change parsed);")
+                    && p.detail
+                        .contains("offline mode did not check security advisories")
+                    && p.detail
+                        .ends_with("Run `gitgo check --base main --deps .` to check them.")
+            }),
+            "{offline:?}"
+        );
+
+        let online = check_with_deps_mode(
+            &repo,
+            &policy,
+            &main_tip,
+            &feat_tip,
+            &feat_tip,
+            DepsCheckMode::Online,
+        )
+        .unwrap();
+        assert!(
+            !online.iter().any(|p| p.code == "dependencies_unchecked"),
+            "online mode must suppress dependencies_unchecked: {online:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn moved_versions_rejects_non_regular_entries_and_enforces_budgets() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-sides-lock-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(["-c", "commit.gpgSign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(
+            dir.join("package-lock.json"),
+            "{\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"app\"},\"node_modules/a\":{\"version\":\"1.0.0\"}}}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let c1 = Oid::parse(&git(&["rev-parse", "HEAD"])).unwrap();
+
+        std::fs::write(
+            dir.join("package-lock.json"),
+            "{\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"app\"},\"node_modules/a\":{\"version\":\"1.0.1\"}}}\n",
+        )
+        .unwrap();
+        // Add a symlink entry (mode 120000) directly via git index so test is portable.
+        let target_blob = git(&["rev-parse", "HEAD:package-lock.json"]);
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{target_blob},yarn.lock"),
+        ]);
+        git(&["add", "package-lock.json"]);
+        git(&["commit", "-q", "-m", "bump and symlink"]);
+        let c2 = Oid::parse(&git(&["rev-parse", "HEAD"])).unwrap();
+
+        let repo = Repo::open(&dir).unwrap();
+
+        // 1. Symlink lockfile (mode 120000) is refused.
+        let mut sym_budget = LockBudget {
+            files_read: 0,
+            max_files: MAX_FILES,
+            bytes_spent: 0,
+            max_bytes: BUDGET,
+        };
+        let sym_err = moved_versions(&repo, "yarn.lock", &c1, &c2, &mut sym_budget).unwrap_err();
+        assert!(sym_err.contains("not a regular file"), "{sym_err}");
+
+        // 2. Cumulative file-count budget is enforced.
+        let mut file_budget = LockBudget {
+            files_read: 1,
+            max_files: 1,
+            bytes_spent: 0,
+            max_bytes: BUDGET,
+        };
+        let file_err =
+            moved_versions(&repo, "package-lock.json", &c1, &c2, &mut file_budget).unwrap_err();
+        assert!(file_err.contains("count budget"), "{file_err}");
+
+        // 3. Cumulative byte budget is enforced.
+        let mut byte_budget = LockBudget {
+            files_read: 0,
+            max_files: MAX_FILES,
+            bytes_spent: 0,
+            max_bytes: 16,
+        };
+        let byte_err =
+            moved_versions(&repo, "package-lock.json", &c1, &c2, &mut byte_budget).unwrap_err();
+        assert!(byte_err.contains("read budget"), "{byte_err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn moved_versions_decodes_utf16_lockfiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-sides-utf16-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(["-c", "commit.gpgSign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let to_utf16le = |s: &str| -> Vec<u8> {
+            let mut out = vec![0xff, 0xfe];
+            out.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+            out
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(
+            dir.join("requirements.txt"),
+            to_utf16le("requests==2.31.0\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init utf16"]);
+        let c1 = Oid::parse(&git(&["rev-parse", "HEAD"])).unwrap();
+
+        std::fs::write(
+            dir.join("requirements.txt"),
+            to_utf16le("requests==2.32.3\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "bump utf16"]);
+        let c2 = Oid::parse(&git(&["rev-parse", "HEAD"])).unwrap();
+
+        let repo = Repo::open(&dir).unwrap();
+        let mut budget = LockBudget {
+            files_read: 0,
+            max_files: MAX_FILES,
+            bytes_spent: 0,
+            max_bytes: BUDGET,
+        };
+        let moved = moved_versions(&repo, "requirements.txt", &c1, &c2, &mut budget).unwrap();
+        assert_eq!(moved, vec!["requests 2.31.0 -> 2.32.3"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

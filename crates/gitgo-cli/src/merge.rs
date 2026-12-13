@@ -1,7 +1,7 @@
 //! `gitgo merge`: keep many branches merging into one target without losing
 //! work. See the `gitgo-merge` crate for what each step checks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -137,6 +137,10 @@ enum MergeCommand {
         /// limit). Defaults to `.gitgo/config.toml` or 7.
         #[arg(long)]
         stale_days: Option<u32>,
+        /// Omit per-branch and per-overlap full file lists in `--json` output
+        /// (retains `file_count` and conflict lists for compact agent/CI payloads).
+        #[arg(long)]
+        summary: bool,
     },
     /// Merge every ready branch into the target, check the result, and move
     /// the target only if nobody else moved it meanwhile.
@@ -204,7 +208,8 @@ struct TrainArgs {
     dry_run: bool,
     /// A shell command run in a checkout of the result (exit 0 passes); the
     /// branch that breaks it is found by bisection and held. Defaults to
-    /// `.gitgo/config.toml` `merge.check_commands` unless `--no-check` is set.
+    /// `.gitgo/config.toml` `merge.check_commands` unless `--no-check` or
+    /// `--dry-run` is set.
     #[arg(long)]
     check: Option<String>,
     /// Skip `.gitgo/config.toml` `merge.check_commands`.
@@ -272,6 +277,21 @@ struct TrainArgs {
     /// running branch checks (disabled by default so runs stay offline).
     #[arg(long)]
     hydrate_partial: bool,
+    /// Merge a branch whose API impact the built-in check could not compare
+    /// (no API description for the version). The summary says so. By default
+    /// such a branch waits.
+    #[arg(long)]
+    allow_unchecked_api: bool,
+    /// Merge a dependency change that moves a direct dependency to a new minor
+    /// or major version when no build or test command is configured. By
+    /// default such a branch waits.
+    #[arg(long)]
+    allow_unbuilt_deps: bool,
+    /// Merge branches that still have uncommitted changes in a linked worktree
+    /// (only their committed tips are merged, with a warning). By default
+    /// dirty branches wait until committed or stashed.
+    #[arg(long)]
+    allow_dirty_branches: bool,
     /// Disable speculative parallel deterministic gate pre-validation and run
     /// all branch checks strictly serially.
     #[arg(long = "no-parallel-gates")]
@@ -436,6 +456,7 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
             budget,
             only,
             stale_days,
+            summary,
         } => {
             if let Some(days) = stale_days {
                 policy.stale_days = (*days > 0).then_some(*days);
@@ -447,6 +468,7 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
                     pairs: !no_pairs,
                     budget: Duration::from_secs(*budget),
                     only: only.iter().map(|n| short_name(n).to_owned()).collect(),
+                    compute_hunks: !*summary,
                 },
             )?;
             if json {
@@ -454,6 +476,39 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
                 if let Some(rows) = v["branches"].as_array_mut() {
                     for (b, row) in m.branches.iter().zip(rows) {
                         shown_paths(&b.conflicts, &mut row["conflicts"]);
+                        if *summary && let Some(obj) = row.as_object_mut() {
+                            let file_count = b.files.len();
+                            obj.remove("files");
+                            obj.insert("file_count".to_owned(), serde_json::json!(file_count));
+                        }
+                    }
+                }
+                if *summary && let Some(rows) = v["overlaps"].as_array_mut() {
+                    for (ov, row) in m.overlaps.iter().zip(rows) {
+                        if let Some(obj) = row.as_object_mut() {
+                            let file_count = ov.files.len();
+                            obj.remove("files");
+                            obj.insert("file_count".to_owned(), serde_json::json!(file_count));
+                        }
+                    }
+                }
+                if *summary && let Some(rows) = v["dirty_worktrees"].as_array_mut() {
+                    for row in rows {
+                        if let Some(obj) = row.as_object_mut() {
+                            let file_count = obj
+                                .get("files")
+                                .and_then(serde_json::Value::as_array)
+                                .map_or(0, Vec::len);
+                            obj.remove("files");
+                            obj.insert("file_count".to_owned(), serde_json::json!(file_count));
+                        }
+                    }
+                }
+                if *summary && let Some(rows) = v["worktrees"].as_array_mut() {
+                    for row in rows {
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.remove("dirty_files");
+                        }
                     }
                 }
                 print_json(&v)?;
@@ -475,7 +530,7 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
             if t.no_co_author {
                 policy.co_author = None;
             }
-            let effective_check = build_train_check(
+            let checks = build_train_check(
                 &repo,
                 &policy,
                 t,
@@ -488,7 +543,13 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
                 &policy,
                 &TrainOptions {
                     dry_run: t.dry_run,
-                    check: effective_check,
+                    check: checks.build,
+                    check_is_build: checks.has_build_check,
+                    analysis: checks.analysis,
+                    allow_unchecked_api: t.allow_unchecked_api,
+                    allow_dirty_branches: t.allow_dirty_branches,
+                    defer: checks.defer,
+                    deps_check: checks.deps_check,
                     check_timeout: Duration::from_secs(t.check_timeout),
                     block_drops: !t.report_drops,
                     drop_budget: Duration::from_secs(t.drop_budget.max(1)),
@@ -501,9 +562,15 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
                 },
             )?;
             if json {
-                print_json(&r)?;
+                print_json(&TrainJsonReport {
+                    report: &r,
+                    skipped_config_checks: checks.skipped_config_checks.clone(),
+                })?;
             } else {
-                print!("{}", render_train(&r, t.dry_run, &cmd));
+                print!(
+                    "{}",
+                    render_train(&r, t.dry_run, &cmd, &checks.skipped_config_checks)
+                );
             }
             let attention = r.branches.iter().any(|b| b.outcome.needs_attention())
                 || matches!(
@@ -960,6 +1027,9 @@ fn resolve_cmd(
                         job.target_tip.short(),
                         job.work_dir().display()
                     );
+                    if let Some(warn) = &job.source_worktree_dirty {
+                        println!("warning: {}", gitgo_merge::one_line(warn));
+                    }
                     for c in &job.conflicts {
                         let how = if c
                             .kinds
@@ -1129,18 +1199,77 @@ fn resolve_cmd(
     }
 }
 
+/// Maximum pairwise conflict paths shown per overlap in text output.
+const MAX_TEXT_CONFLICT_PATHS: usize = 5;
+/// Maximum pairwise branch overlap rows printed in text output before capping.
+const MAX_TEXT_PAIR_OVERLAPS: usize = 15;
+/// Maximum active dirty overlap rows printed in text output before capping.
+const MAX_TEXT_DIRTY_OVERLAPS: usize = 25;
+
+fn short_worktree_path(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let clean = match (p.parent().and_then(|d| d.file_name()), p.file_name()) {
+        (Some(parent), Some(name)) => {
+            format!("{}/{}", parent.to_string_lossy(), name.to_string_lossy())
+        }
+        (None, Some(name)) => name.to_string_lossy().into_owned(),
+        _ => path.to_owned(),
+    };
+    gitgo_merge::one_line(&clean).into_owned()
+}
+
+fn format_dirty_counts(c: &map::DirtyCounts) -> String {
+    let mut parts = vec![
+        format!("{} staged", c.staged),
+        format!("{} mod", c.modified),
+        format!("{} untr", c.untracked),
+    ];
+    if c.unmerged > 0 {
+        parts.push(format!("{} unmerged", c.unmerged));
+    }
+    parts.join(", ")
+}
+
 #[allow(
     clippy::too_many_lines,
-    reason = "linear text formatter for branch map, capabilities, overlaps, and next steps"
+    reason = "linear text formatter for branch map, detached worktrees, overlaps, and next steps"
 )]
 fn render_map(m: &map::BranchMap, cmd: &str) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "{} at {}", m.target, m.target_tip.short());
+    let target_wt = m
+        .worktrees
+        .iter()
+        .find(|w| w.branch.as_deref() == Some(m.target.as_str()));
+    let target_name = gitgo_merge::one_line(&m.target);
+    if let Some(wt) = target_wt
+        && wt.total_dirty_files > 0
+    {
+        let _ = writeln!(
+            s,
+            "{target_name} at {} ({} uncommitted: {} — train will park)",
+            m.target_tip.short(),
+            wt.total_dirty_files,
+            format_dirty_counts(&wt.counts)
+        );
+    } else if let Some(wt) = target_wt
+        && let Some(err) = &wt.error
+    {
+        let _ = writeln!(
+            s,
+            "{target_name} at {} (worktree uninspected: {} — train will park)",
+            m.target_tip.short(),
+            gitgo_merge::one_line(err)
+        );
+    } else {
+        let _ = writeln!(s, "{target_name} at {}", m.target_tip.short());
+    }
     if !m.capabilities.is_standard() {
         let mut notes = Vec::new();
         if m.capabilities.partial_clone {
             match &m.capabilities.partial_filter {
-                Some(filter) => notes.push(format!("partial clone ({filter})")),
+                Some(filter) => {
+                    notes.push(format!("partial clone ({})", gitgo_merge::one_line(filter)));
+                }
                 None => notes.push("partial clone".to_owned()),
             }
         }
@@ -1158,7 +1287,7 @@ fn render_map(m: &map::BranchMap, cmd: &str) -> String {
     let width = m
         .branches
         .iter()
-        .map(|b| b.name.len())
+        .map(|b| gitgo_merge::one_line(&b.name).len())
         .max()
         .unwrap_or(0)
         .max(6);
@@ -1172,13 +1301,36 @@ fn render_map(m: &map::BranchMap, cmd: &str) -> String {
     for b in &m.branches {
         let (label, detail) = match &b.state {
             State::Merged => ("merged", String::new()),
+            State::Uncommitted => {
+                let d = match &b.worktree {
+                    Some(wt) if wt.error.is_some() => format!(
+                        "worktree uninspected: {} in {}",
+                        gitgo_merge::one_line(wt.error.as_deref().unwrap_or("")),
+                        short_worktree_path(&wt.path)
+                    ),
+                    Some(wt) => format!(
+                        "{} uncommitted ({}) in {}",
+                        wt.total_dirty_files,
+                        format_dirty_counts(&wt.counts),
+                        short_worktree_path(&wt.path)
+                    ),
+                    None => "uncommitted changes".to_owned(),
+                };
+                ("DIRTY", d)
+            }
             State::Clean => ("clean", format!("{} file(s)", b.files.len())),
             State::Conflicts => {
                 let listed: Vec<String> = b
                     .conflicts
                     .iter()
                     .take(4)
-                    .map(|c| format!("{} ({})", c.display_path(), c.labels().join(", ")))
+                    .map(|c| {
+                        format!(
+                            "{} ({})",
+                            gitgo_merge::one_line(&c.display_path()),
+                            c.labels().join(", ")
+                        )
+                    })
                     .collect();
                 let more = b.conflicts.len().saturating_sub(listed.len());
                 let mut detail = listed.join(", ");
@@ -1193,9 +1345,27 @@ fn render_map(m: &map::BranchMap, cmd: &str) -> String {
                     .to_owned(),
             ),
             State::Unrelated => ("UNRELATED", "no common history".to_owned()),
-            State::Excluded { reason } => ("excluded", reason.clone()),
+            State::Excluded { reason } => ("excluded", gitgo_merge::one_line(reason).into_owned()),
         };
         let mut flags = Vec::new();
+        if !matches!(b.state, State::Uncommitted)
+            && let Some(wt) = &b.worktree
+        {
+            if let Some(err) = &wt.error {
+                flags.push(format!(
+                    "worktree uninspected: {} in {}",
+                    gitgo_merge::one_line(err),
+                    short_worktree_path(&wt.path)
+                ));
+            } else if wt.total_dirty_files > 0 {
+                flags.push(format!(
+                    "{} uncommitted ({}) in {}",
+                    wt.total_dirty_files,
+                    format_dirty_counts(&wt.counts),
+                    short_worktree_path(&wt.path)
+                ));
+            }
+        }
         if b.stale {
             flags.push(format!("stale: {} days behind", b.behind_days.unwrap_or(0)));
         }
@@ -1203,7 +1373,7 @@ fn render_map(m: &map::BranchMap, cmd: &str) -> String {
             flags.push("draft tip".to_owned());
         }
         if let Some(h) = &b.hold {
-            flags.push(format!("held: {h}"));
+            flags.push(format!("held: {}", gitgo_merge::one_line(h)));
         }
         let flags = if flags.is_empty() {
             String::new()
@@ -1212,24 +1382,118 @@ fn render_map(m: &map::BranchMap, cmd: &str) -> String {
         };
         let row = format!(
             "  {label:<9}  {:<width$}  {:>5}  {:>6}  {detail}{flags}",
-            b.name, b.ahead, b.behind
+            gitgo_merge::one_line(&b.name),
+            b.ahead,
+            b.behind
         );
         let _ = writeln!(s, "{}", row.trim_end());
     }
+    let detached_wts: Vec<&map::WorktreeStatus> =
+        m.worktrees.iter().filter(|w| w.detached).collect();
+    if !detached_wts.is_empty() {
+        let _ = writeln!(s, "Detached worktrees:");
+        for w in detached_wts {
+            let tag = if w.orphaned_commits > 0 {
+                "ORPHANED"
+            } else {
+                "detached"
+            };
+            let head_s = w
+                .head
+                .as_ref()
+                .map_or_else(|| "unborn  ".to_owned(), |o| o.short().to_owned());
+            let delta = match (w.ahead, w.behind) {
+                (Some(a), Some(b)) => format!("+{a}/-{b}"),
+                _ => String::new(),
+            };
+            let dirty_s = if let Some(err) = &w.error {
+                format!("uninspected ({})", gitgo_merge::one_line(err))
+            } else if w.prunable {
+                "prunable (directory missing)".to_owned()
+            } else if w.total_dirty_files > 0 {
+                format!(
+                    "{} uncommitted ({})",
+                    w.total_dirty_files,
+                    format_dirty_counts(&w.counts)
+                )
+            } else {
+                "clean".to_owned()
+            };
+            let mut notes = Vec::new();
+            if w.orphaned_commits > 0 {
+                notes.push(format!(
+                    "{} not on any branch",
+                    plural(w.orphaned_commits, "commit", "commits")
+                ));
+            }
+            if matches!(w.merge_state, Some(State::Conflicts)) {
+                notes.push(format!("CONFLICTS ({} files)", w.conflicts.len()));
+            }
+            let suffix = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", notes.join("; "))
+            };
+            let _ = writeln!(
+                s,
+                "  {tag:<9}  {}  {head_s}  {delta:<7}  {dirty_s}{suffix}",
+                short_worktree_path(&w.path)
+            );
+        }
+    }
     if !m.overlaps.is_empty() {
         let _ = writeln!(s, "Branches touching the same files:");
-        for o in &m.overlaps {
+        let mut sorted_overlaps: Vec<&map::Overlap> = m.overlaps.iter().collect();
+        sorted_overlaps.sort_by_key(|o| o.conflicts.as_ref().is_none_or(Vec::is_empty));
+        for o in sorted_overlaps.iter().take(MAX_TEXT_PAIR_OVERLAPS) {
             let conflicts = match &o.conflicts {
                 Some(c) if c.is_empty() => "merge cleanly".to_owned(),
-                Some(c) => format!("CONFLICT in {}", c.join(", ")),
+                Some(c) => {
+                    let preview: Vec<String> = c
+                        .iter()
+                        .take(MAX_TEXT_CONFLICT_PATHS)
+                        .map(|p| gitgo_merge::one_line(p).into_owned())
+                        .collect();
+                    let extra = c.len().saturating_sub(preview.len());
+                    if extra > 0 {
+                        format!(
+                            "CONFLICT in {} ... and {extra} more (use --json for all)",
+                            preview.join(", ")
+                        )
+                    } else {
+                        format!("CONFLICT in {}", preview.join(", "))
+                    }
+                }
                 None => "not checked".to_owned(),
             };
+            let files_preview: Vec<String> = o
+                .files
+                .iter()
+                .take(4)
+                .map(|f| gitgo_merge::one_line(f).into_owned())
+                .collect();
             let files = if o.files.len() > 4 {
-                format!("{} and {} more", o.files[..4].join(", "), o.files.len() - 4)
+                format!(
+                    "{} and {} more",
+                    files_preview.join(", "),
+                    o.files.len() - 4
+                )
             } else {
-                o.files.join(", ")
+                files_preview.join(", ")
             };
-            let _ = writeln!(s, "  {} + {}: {files} ({conflicts})", o.a, o.b);
+            let _ = writeln!(
+                s,
+                "  {} + {}: {files} ({conflicts})",
+                gitgo_merge::one_line(&o.a),
+                gitgo_merge::one_line(&o.b)
+            );
+        }
+        if m.overlaps.len() > MAX_TEXT_PAIR_OVERLAPS {
+            let _ = writeln!(
+                s,
+                "  ... and {} more pairs (use --json for all)",
+                m.overlaps.len() - MAX_TEXT_PAIR_OVERLAPS
+            );
         }
     }
     if m.partial {
@@ -1238,20 +1502,88 @@ fn render_map(m: &map::BranchMap, cmd: &str) -> String {
     if !m.dirty_worktrees.is_empty() {
         let _ = writeln!(s, "Uncommitted worktrees:");
         for w in &m.dirty_worktrees {
-            let label = w.branch.as_deref().unwrap_or("(detached)");
-            let preview = if w.files.len() > 4 {
-                format!("{} and {} more", w.files[..4].join(", "), w.files.len() - 4)
+            let label = w.branch.as_deref().map_or_else(
+                || "(detached)".to_owned(),
+                |b| gitgo_merge::one_line(b).into_owned(),
+            );
+            let total = w.total_dirty_files.max(w.files.len());
+            let preview_items: Vec<String> = w
+                .files
+                .iter()
+                .take(4)
+                .map(|f| gitgo_merge::one_line(f).into_owned())
+                .collect();
+            let preview = if total > 4 {
+                let trunc = if w.dirty_files_truncated {
+                    ", truncated"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} and {} more ({}{trunc})",
+                    preview_items.join(", "),
+                    total.saturating_sub(4),
+                    format_dirty_counts(&w.counts)
+                )
+            } else if !w.counts.is_empty() {
+                format!(
+                    "{} ({})",
+                    preview_items.join(", "),
+                    format_dirty_counts(&w.counts)
+                )
             } else {
-                w.files.join(", ")
+                preview_items.join(", ")
             };
-            let _ = writeln!(s, "  {label} ({}): {preview}", w.path);
+            let _ = writeln!(
+                s,
+                "  {label} ({}): {preview}",
+                gitgo_merge::one_line(&w.path)
+            );
         }
     }
     if !m.dirty_overlaps.is_empty() {
-        let _ = writeln!(s, "Active uncommitted file overlaps:");
-        for o in &m.dirty_overlaps {
-            let _ = writeln!(s, "  {}: {}", o.file, o.holders.join(", "));
+        let _ = writeln!(
+            s,
+            "Active uncommitted file overlaps ({}):",
+            plural(m.dirty_overlaps.len(), "file", "files")
+        );
+        for o in m.dirty_overlaps.iter().take(MAX_TEXT_DIRTY_OVERLAPS) {
+            let holders: Vec<String> = o
+                .holders
+                .iter()
+                .map(|h| gitgo_merge::one_line(h).into_owned())
+                .collect();
+            let hunk_note = match o.hunk_overlap {
+                Some(true) => " (hunks overlap)",
+                Some(false) => " (disjoint hunks)",
+                None => "",
+            };
+            let _ = writeln!(
+                s,
+                "  {}: {}{hunk_note}",
+                gitgo_merge::one_line(&o.file),
+                holders.join(", ")
+            );
         }
+        if m.dirty_overlaps.len() > MAX_TEXT_DIRTY_OVERLAPS {
+            let _ = writeln!(
+                s,
+                "  ... and {} more (use --json for all)",
+                m.dirty_overlaps.len() - MAX_TEXT_DIRTY_OVERLAPS
+            );
+        }
+    }
+    if m.uninspected_worktrees > 0 || m.worktrees_truncated {
+        let _ = writeln!(
+            s,
+            "warning: {} could not be safely inspected{}",
+            plural(m.uninspected_worktrees, "worktree", "worktrees"),
+            if m.worktrees_truncated {
+                " (worktree scan cap/budget reached)"
+            } else {
+                ""
+            }
+        );
     }
     map_next_steps(m, cmd, &mut s);
     s
@@ -1301,15 +1633,29 @@ fn render_check(r: &gitgo_merge::gate::CheckReport) -> String {
 }
 
 /// What to run next after the map: the train for clean branches, a
-/// resolution for conflicting ones.
+/// resolution for conflicting ones, and guidance for dirty/orphaned worktrees.
+#[allow(
+    clippy::too_many_lines,
+    reason = "linear rendering of prioritized actionable next-step suggestions for the branch map"
+)]
 fn map_next_steps(m: &map::BranchMap, cmd: &str, s: &mut String) {
+    let is_branch_dirty = |b: &map::BranchStatus| {
+        b.worktree
+            .as_ref()
+            .is_some_and(|w| w.total_dirty_files > 0 || w.error.is_some())
+    };
     let clean_names: std::collections::HashSet<&str> = m
         .branches
         .iter()
-        .filter(|b| matches!(b.state, State::Clean) && b.hold.is_none())
+        .filter(|b| matches!(b.state, State::Clean) && b.hold.is_none() && !is_branch_dirty(b))
         .map(|b| b.name.as_str())
         .collect();
     let clean = clean_names.len();
+    let dirty_branches = m
+        .branches
+        .iter()
+        .filter(|b| matches!(b.state, State::Uncommitted) || is_branch_dirty(b))
+        .count();
     let clean_pairwise_conflicts = m.overlaps.iter().any(|o| {
         clean_names.contains(o.a.as_str())
             && clean_names.contains(o.b.as_str())
@@ -1332,25 +1678,65 @@ fn map_next_steps(m: &map::BranchMap, cmd: &str, s: &mut String) {
             conflicted.push(name);
         }
     }
+    if dirty_branches > 0 {
+        let _ = writeln!(
+            s,
+            "next: commit or stash uncommitted edits in {} (or snapshot via `{cmd} snapshot --all-worktrees`) before running `{cmd} train`",
+            plural(
+                dirty_branches,
+                "dirty branch worktree",
+                "dirty branch worktrees"
+            )
+        );
+    }
     if clean > 0 {
+        let target_dirty = m.worktrees.iter().any(|w| {
+            w.branch.as_deref() == Some(m.target.as_str())
+                && (w.total_dirty_files > 0 || w.error.is_some())
+        });
+        let park_note = if target_dirty {
+            format!(
+                " (will park at refs/gitgo/train/{} while {} has uncommitted changes)",
+                gitgo_merge::one_line(&m.target),
+                gitgo_merge::one_line(&m.target)
+            )
+        } else {
+            String::new()
+        };
         if clean_pairwise_conflicts {
             let _ = writeln!(
                 s,
-                "next: {cmd} train merges the clean branches (deferring mutually conflicting ones)"
+                "next: {cmd} train merges the clean branches (deferring mutually conflicting ones){park_note}"
             );
         } else {
             let _ = writeln!(
                 s,
-                "next: {cmd} train merges the {}",
+                "next: {cmd} train merges the {}{park_note}",
                 plural(clean, "clean branch", "clean branches")
             );
         }
+    }
+    let orphaned_detached = m
+        .worktrees
+        .iter()
+        .filter(|w| w.detached && w.orphaned_commits > 0)
+        .count();
+    if orphaned_detached > 0 {
+        let _ = writeln!(
+            s,
+            "review detached: {} hold commits not on any branch; create a branch in each worktree to include them in the train",
+            plural(orphaned_detached, "detached worktree", "detached worktrees")
+        );
     }
     if let Some((first, rest)) = conflicted.split_first() {
         let also = if rest.is_empty() {
             String::new()
         } else {
-            format!(" (then {})", rest.join(", "))
+            let rest_clean: Vec<String> = rest
+                .iter()
+                .map(|r| gitgo_merge::one_line(r).into_owned())
+                .collect();
+            format!(" (then {})", rest_clean.join(", "))
         };
         let _ = writeln!(
             s,
@@ -1360,11 +1746,24 @@ fn map_next_steps(m: &map::BranchMap, cmd: &str, s: &mut String) {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+struct TrainJsonReport<'a> {
+    #[serde(flatten)]
+    report: &'a train::TrainReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_config_checks: Vec<String>,
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "linear text formatter for train outcomes, warnings, drops, target move, and badge"
 )]
-fn render_train(r: &train::TrainReport, dry_run: bool, cmd: &str) -> String {
+fn render_train(
+    r: &train::TrainReport,
+    dry_run: bool,
+    cmd: &str,
+    skipped_config_checks: &[String],
+) -> String {
     let mut s = String::new();
     // A dry run records nothing: say what would happen.
     // Merged into a result the target did not move to: ready, not landed.
@@ -1443,11 +1842,31 @@ fn render_train(r: &train::TrainReport, dry_run: bool, cmd: &str) -> String {
             r.target,
             now.as_ref().map_or("deleted", gitgo_merge::Oid::short)
         ),
-        TargetMove::Parked { parked, to, why } => {
+        TargetMove::Parked {
+            parked,
+            to,
+            why,
+            dry_run: true,
+        } => {
             writeln!(
                 s,
-                "{} not moved: {why}\nnext: run the train again once that is fixed (the merged result waits at {parked}, {})",
-                r.target,
+                "dry run: {} would park at {parked} ({}): {}",
+                gitgo_merge::one_line(&r.target),
+                to.short(),
+                gitgo_merge::one_line(why)
+            )
+        }
+        TargetMove::Parked {
+            parked,
+            to,
+            why,
+            dry_run: false,
+        } => {
+            writeln!(
+                s,
+                "{} not moved: {}\nnext: run the train again once that is fixed (the merged result waits at {parked}, {})",
+                gitgo_merge::one_line(&r.target),
+                gitgo_merge::one_line(why),
                 to.short()
             )
         }
@@ -1459,6 +1878,54 @@ fn render_train(r: &train::TrainReport, dry_run: bool, cmd: &str) -> String {
             )
         }
     };
+    if let Some(note) = &r.api_not_checked {
+        let _ = writeln!(s, "API impact not checked: {}", gitgo_merge::one_line(note));
+    }
+    if !r.detached_unmerged_worktrees.is_empty() {
+        let all_orphaned = r
+            .detached_unmerged_worktrees
+            .iter()
+            .all(|d| d.orphaned_commits > 0);
+        let summary = if all_orphaned {
+            "hold unmerged commits not on any branch"
+        } else {
+            "hold orphaned/unmerged or uncommitted work"
+        };
+        let _ = writeln!(
+            s,
+            "note: {} detached worktree(s) {summary} (run `{cmd} status` to inspect):",
+            r.detached_unmerged_worktrees.len()
+        );
+        for d in &r.detached_unmerged_worktrees {
+            let head_s = d
+                .head
+                .as_ref()
+                .map_or_else(|| "unborn".to_owned(), |o| o.short().to_owned());
+            let mut bits = Vec::new();
+            if d.orphaned_commits > 0 {
+                bits.push(format!(
+                    "{} orphaned",
+                    plural(d.orphaned_commits, "commit", "commits")
+                ));
+            } else if let Some(a) = d.ahead
+                && a > 0
+            {
+                bits.push(format!("+{a} ahead"));
+            }
+            if d.total_dirty_files > 0 {
+                bits.push(format!("{} uncommitted", d.total_dirty_files));
+            }
+            if let Some(err) = &d.error {
+                bits.push(format!("uninspected: {}", gitgo_merge::one_line(err)));
+            }
+            let _ = writeln!(
+                s,
+                "  {} ({head_s}): {}",
+                short_worktree_path(&d.path),
+                bits.join(", ")
+            );
+        }
+    }
     if r.hydrated_objects > 0 {
         let _ = writeln!(
             s,
@@ -1468,6 +1935,13 @@ fn render_train(r: &train::TrainReport, dry_run: bool, cmd: &str) -> String {
     }
     if r.checks_run > 0 {
         let _ = writeln!(s, "check runs: {}", r.checks_run);
+    }
+    if !skipped_config_checks.is_empty() {
+        let _ = writeln!(
+            s,
+            "note: --dry-run skipped `.gitgo/config.toml` `merge.check_commands` ({}); pass `--check` explicitly or omit `--dry-run` to run them",
+            skipped_config_checks.join("; ")
+        );
     }
     train_next_steps(r, cmd, &mut s);
     if let Some(line) = crate::badge::train_line(r) {
@@ -1536,6 +2010,20 @@ fn next_step(cmd: &str, branch: &str, reason: &str) -> String {
         )
     } else if reason.starts_with(train::DROP_CHECK_TIMED_OUT) {
         format!("give it longer: {cmd} train --drop-budget 300 --only {b}")
+    } else if reason.starts_with(train::DIRTY_WORKTREE) {
+        format!(
+            "commit or stash uncommitted changes in that worktree, or run `{cmd} train --allow-dirty-branches --only {b}`"
+        )
+    } else if reason.starts_with(train::WORKTREE_UNINSPECTED) {
+        format!("fix the worktree error above before merging {branch}")
+    } else if reason.starts_with(train::API_NOT_CHECKED) {
+        format!(
+            "pass `--specs DIR` (see `gitgo bump --list-specs`), or `{cmd} train --allow-unchecked-api --only {b}`"
+        )
+    } else if reason.starts_with(train::DEPS_UNBUILT) {
+        format!(
+            "add `merge.check_commands` in `.gitgo/config.toml` (or `--check CMD`), or `{cmd} train --allow-unbuilt-deps --only {b}`"
+        )
     } else if reason.starts_with(train::DROP_CHECK_FAILED) {
         format!(
             "fix what git reported and run the train again; or compare {branch} with the target by hand and, if nothing is lost: {cmd} train --report-drops --only {b}"
@@ -1630,21 +2118,98 @@ fn repo_mentions_known_vendor(repo_dir: &std::path::Path) -> bool {
         "Gemfile",
         "composer.json",
     ] {
-        let Ok(f) = std::fs::File::open(repo_dir.join(file)) else {
+        let path = repo_dir.join(file);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        let mut buf = String::new();
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(crate::cli_common::open_nofollow_nonblock_flags());
+        }
+        let Ok(f) = opts.open(&path) else {
+            continue;
+        };
+        if !f.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+        let mut raw = Vec::new();
         if f.take(MAX_MANIFEST_HINT_BYTES)
-            .read_to_string(&mut buf)
+            .read_to_end(&mut raw)
             .is_ok()
         {
-            let lower = buf.to_ascii_lowercase();
+            let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
             if VENDOR_HINTS.iter().any(|hint| lower.contains(hint)) {
                 return true;
             }
         }
     }
     false
+}
+
+/// The checks one train or ship run composes: the user's build or test
+/// command, the built-in analysis, branches deferred before the run, the
+/// active dependency check mode, and any config commands skipped by `--dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrainChecks {
+    pub(crate) build: Option<String>,
+    pub(crate) has_build_check: bool,
+    pub(crate) analysis: Option<String>,
+    pub(crate) defer: BTreeMap<String, String>,
+    pub(crate) deps_check: gitgo_merge::sides::DepsCheckMode,
+    pub(crate) skipped_config_checks: Vec<String>,
+}
+
+fn resolve_effective_only(
+    repo: &Repo,
+    policy: &Policy,
+    holds: &Holds,
+    target_tip: &gitgo_merge::Oid,
+    branches: &[gitgo_merge::BranchRef],
+    only: &[String],
+) -> Option<std::collections::HashSet<String>> {
+    if only.is_empty() {
+        return None;
+    }
+    let by_name: std::collections::HashMap<&str, &gitgo_merge::BranchRef> =
+        branches.iter().map(|b| (b.name.as_str(), b)).collect();
+    let normalized: Vec<&str> = only.iter().map(|s| short_name(s)).collect();
+    let explicit_resolve_for: std::collections::HashSet<&str> = normalized
+        .iter()
+        .filter_map(|name| resolve::resolution_of(name))
+        .collect();
+    let mut picked = std::collections::HashSet::with_capacity(normalized.len());
+    for name in normalized {
+        if name != policy.target
+            && resolve::resolution_of(name).is_none()
+            && !explicit_resolve_for.contains(name)
+            && let Some(b) = by_name.get(name)
+            && policy.excluded(&b.name).is_none()
+            && !repo.is_ancestor(&b.tip, target_tip).unwrap_or(false)
+            && !holds.get(&b.name, &b.tip).is_some_and(|h| {
+                h.manual
+                    || !(h.reason.starts_with("conflicts with")
+                        || h.reason.starts_with("check `")
+                        || h.reason.starts_with("stale:"))
+            })
+        {
+            let res_name = resolve::resolve_branch(&b.name, &b.tip);
+            if let Some(res) = by_name.get(res_name.as_str())
+                && policy.excluded(&res.name).is_none()
+                && repo.is_ancestor(&b.tip, &res.tip).unwrap_or(false)
+            {
+                picked.insert(res_name);
+                continue;
+            }
+        }
+        picked.insert(name.to_owned());
+    }
+    Some(picked)
 }
 
 fn inspect_candidate_changes(
@@ -1660,19 +2225,33 @@ fn inspect_candidate_changes(
     let Ok(branches) = repo.branches() else {
         return BuiltinCheckScope::default();
     };
-    let only_set: std::collections::HashSet<&str> = only.iter().map(|s| short_name(s)).collect();
+    let holds = Holds::load(repo).unwrap_or_default();
+    let effective_only = resolve_effective_only(repo, policy, &holds, &target_tip, &branches, only);
     let has_vendors =
         !configured_vendors.is_empty() || has_specs || repo_mentions_known_vendor(repo.dir());
     let mut scope = BuiltinCheckScope::default();
-    for b in branches {
+    for b in &branches {
         if b.name == policy.target {
             continue;
         }
-        if !only_set.is_empty() && !only_set.contains(b.name.as_str()) {
+        if effective_only
+            .as_ref()
+            .is_some_and(|set| !set.contains(b.name.as_str()))
+        {
             continue;
         }
         if policy.excluded(&b.name).is_some() {
             continue;
+        }
+        if repo.is_ancestor(&b.tip, &target_tip).unwrap_or(false) {
+            continue;
+        }
+        if let Some(h) = holds.get(&b.name, &b.tip) {
+            let flag_set = (policy.allow_ci && h.reason.contains("--allow-ci"))
+                || (policy.allow_breaking && h.reason.contains("--allow-breaking"));
+            if h.manual || !flag_set {
+                continue;
+            }
         }
         let base = repo
             .merge_bases(&target_tip, &b.tip)
@@ -1720,6 +2299,403 @@ pub(crate) fn compose_check_commands(commands: &[String]) -> Option<String> {
     }
 }
 
+/// Switches for the built-in analysis steps.
+#[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "internal CLI flag bundle passed to analysis_check"
+)]
+struct AnalysisOpts<'a> {
+    specs: Option<&'a std::path::Path>,
+    no_api_check: bool,
+    no_deps_check: bool,
+    deps_online: bool,
+    cfg_deps_enabled: bool,
+    cfg_vendors: &'a [String],
+    only: &'a [String],
+}
+
+/// Exit code of the bump step when the API impact could not be compared
+/// (`gitgo bump --require-checked`): the train defers the branch.
+const BUMP_NOT_CHECKED: u8 = 3;
+
+/// The built-in analysis for a run: the dependency delta, then the API
+/// check and the bump. Each step is its own subshell in a chain, so a
+/// failure stops the chain with its own exit code; only the bump step
+/// reports "not checked" (exit 3).
+fn analysis_check(
+    repo: &Repo,
+    policy: &Policy,
+    o: AnalysisOpts<'_>,
+) -> Result<(Option<String>, gitgo_merge::sides::DepsCheckMode), Error> {
+    let scope = inspect_candidate_changes(repo, policy, o.only, o.cfg_vendors, o.specs.is_some());
+    let deps_needed = !o.no_deps_check && o.cfg_deps_enabled && scope.any_lockfile;
+    let api_needed = !o.no_api_check && scope.any_manifest_or_api_source;
+    if !deps_needed && !api_needed {
+        return Ok((None, gitgo_merge::sides::DepsCheckMode::Unchecked));
+    }
+    // Looked up only when a step runs: without it the built-in checks
+    // cannot run, so that is an error, never a quiet skip.
+    let exe = std::env::current_exe().map_err(|e| {
+        Error::Invalid(format!(
+            "cannot find the gitgo binary to run the built-in checks: {e}"
+        ))
+    })?;
+    let exe_q = posix_shell_word(&exe.to_string_lossy(), "gitgo executable path")?;
+    let target_tip = repo.commit(&policy.target)?;
+    let base_q = posix_shell_word(target_tip.as_str(), "target commit")?;
+    let mut parts: Vec<String> = Vec::new();
+    let mut deps_check = gitgo_merge::sides::DepsCheckMode::Unchecked;
+    if deps_needed {
+        let offline = format!("{exe_q} check --base {base_q} --deps --fail-on block --offline .");
+        if o.deps_online {
+            deps_check = gitgo_merge::sides::DepsCheckMode::Online;
+            // `check` exits 2 when it cannot finish, as when the
+            // advisory lookup fails: run it again offline then, so an
+            // outage never holds a branch.
+            parts.push(subshell(&format!(
+                "{exe_q} check --base {base_q} --deps --fail-on block .\n\
+                 s=$?\n\
+                 if [ \"$s\" -ne 2 ]; then exit \"$s\"; fi\n\
+                 echo \"warning: OSV advisory lookup failed; fell back to offline dependency checks\" >&2\n\
+                 {offline}"
+            )));
+        } else {
+            deps_check = gitgo_merge::sides::DepsCheckMode::Offline;
+            parts.push(offline);
+        }
+    }
+    if api_needed {
+        let specs_q = match o.specs {
+            Some(specs) => {
+                let abs_specs = if specs.is_absolute() {
+                    specs.to_path_buf()
+                } else {
+                    std::env::current_dir().map_or_else(|_| specs.to_path_buf(), |d| d.join(specs))
+                };
+                Some(posix_shell_word(
+                    &abs_specs.to_string_lossy(),
+                    "--specs path",
+                )?)
+            }
+            None => None,
+        };
+        let mut api_cmd = format!("{exe_q} check --base {base_q} --api --fail-on block");
+        if let Some(ref sq) = specs_q {
+            let _ = write!(api_cmd, " --specs {sq}");
+        }
+        api_cmd.push_str(" .");
+        parts.push(api_cmd);
+
+        let mut bump = format!("{exe_q} bump --base {base_q} --fail-on breaking --require-checked");
+        if let Some(ref sq) = specs_q {
+            let _ = write!(bump, " --specs {sq}");
+        }
+        bump.push_str(" .");
+        // Exit 2 here is bump refusing the flag or failing to run: the API
+        // was not compared, so it is never a pass.
+        parts.push(subshell(&format!(
+            "{bump}\n\
+             s=$?\n\
+             if [ \"$s\" -eq 2 ]; then\n\
+             echo \"API impact could not be compared: gitgo bump exited 2\" >&2\n\
+             exit {BUMP_NOT_CHECKED}\n\
+             fi\n\
+             exit \"$s\""
+        )));
+    }
+    Ok((Some(parts.join(" && ")), deps_check))
+}
+
+/// Manifests whose direct dependencies a lockfile pins in the same folder.
+const MANIFEST_NAMES: &[&str] = &[
+    "package.json",
+    "Cargo.toml",
+    "pyproject.toml",
+    "go.mod",
+    "Gemfile",
+    "composer.json",
+];
+
+/// The (major, minor) of a locked version, or `None` when it has none.
+fn major_minor(version: &str) -> Option<(u64, u64)> {
+    let v = version.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Largest lockfile or manifest read for the dependency check.
+const DEPS_FILE_MAX: u64 = 16 << 20;
+
+/// What a file read at one commit gives: nothing, a file that cannot be
+/// read (with the reason), or its text.
+enum Read {
+    Absent,
+    Unreadable(String),
+    Text(String),
+}
+
+fn read_text(repo: &Repo, commit: &gitgo_merge::Oid, path: &str) -> Result<Read, Error> {
+    let Some(entry) = repo.file_at(commit, path)? else {
+        return Ok(Read::Absent);
+    };
+    if entry.kind != "blob" {
+        return Ok(Read::Unreadable("it is not a regular file".into()));
+    }
+    Ok(match repo.blob(&entry.oid, DEPS_FILE_MAX)? {
+        Some(bytes) => Read::Text(String::from_utf8_lossy(&bytes).into_owned()),
+        None => Read::Unreadable("it is larger than 16 MiB".into()),
+    })
+}
+
+/// The major numbers a dependency's requirements mention, and whether some
+/// requirement names none (then any locked copy may be the declared one).
+#[derive(Default)]
+struct Declared {
+    majors: BTreeSet<u64>,
+    any: bool,
+}
+
+type DeclaredMap = BTreeMap<(gitgo_inventory::Ecosystem, String), Declared>;
+
+/// Every dependency declared by a manifest anywhere in the tree at `tip`, so
+/// a workspace member's dependencies count. The flag is false when a
+/// manifest could not be read.
+fn declared_dependencies(
+    repo: &Repo,
+    tip: &gitgo_merge::Oid,
+) -> Result<(DeclaredMap, bool), Error> {
+    let listed = repo.ok(&[
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        "--name-only",
+        tip.as_str(),
+    ])?;
+    let mut out = DeclaredMap::new();
+    let mut complete = true;
+    for raw in listed.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let path = String::from_utf8_lossy(raw).into_owned();
+        let file = path.rsplit('/').next().unwrap_or(path.as_str());
+        if !MANIFEST_NAMES.contains(&file) {
+            continue;
+        }
+        let Read::Text(text) = read_text(repo, tip, &path)? else {
+            complete = false;
+            continue;
+        };
+        let Some(m) = gitgo_inventory::parse_manifest(&path, &text) else {
+            continue;
+        };
+        for d in &m.dependencies {
+            let entry = out
+                .entry((m.ecosystem, m.ecosystem.normalize(&d.name)))
+                .or_default();
+            let req = d
+                .requirement
+                .as_deref()
+                .or(d.version.as_deref())
+                .unwrap_or("");
+            let nums: BTreeSet<u64> = req
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|t| t.parse().ok())
+                .collect();
+            if nums.is_empty() {
+                entry.any = true;
+            } else {
+                entry.majors.extend(nums);
+            }
+        }
+    }
+    Ok((out, complete))
+}
+
+/// What one lockfile's change came to for the dependency check.
+enum Moves {
+    Found(Vec<String>),
+    Unreadable(String),
+}
+
+/// Direct dependencies of one lockfile whose locked minor or major version
+/// changed in `tip` (a dependency added or removed is not a move). A
+/// lockfile that cannot be read at all is reported as such, never as "no
+/// moves".
+fn lockfile_moves(
+    repo: &Repo,
+    base: &gitgo_merge::Oid,
+    tip: &gitgo_merge::Oid,
+    lock_path: &str,
+    declared: &DeclaredMap,
+) -> Result<Moves, Error> {
+    type Copies = BTreeSet<(u64, u64)>;
+    let file = lock_path.rsplit('/').next().unwrap_or(lock_path);
+    let unreadable = |why: &str| Moves::Unreadable(format!("`{file}` could not be read: {why}"));
+    let (old_text, new_text) = match (
+        read_text(repo, base, lock_path)?,
+        read_text(repo, tip, lock_path)?,
+    ) {
+        // Added or removed is not a move.
+        (Read::Absent, _) | (_, Read::Absent) => return Ok(Moves::Found(Vec::new())),
+        (Read::Unreadable(why), _) | (_, Read::Unreadable(why)) => return Ok(unreadable(&why)),
+        (Read::Text(o), Read::Text(n)) => (o, n),
+    };
+    let (old_pkgs, new_pkgs) = match (
+        gitgo_inventory::parse_lockfile(lock_path, &old_text),
+        gitgo_inventory::parse_lockfile(lock_path, &new_text),
+    ) {
+        (Ok(o), Ok(n)) => (o, n),
+        (Err(e), _) | (_, Err(e)) => return Ok(unreadable(&e)),
+    };
+    let mut copies: BTreeMap<(gitgo_inventory::Ecosystem, String), (Copies, Copies)> =
+        BTreeMap::new();
+    // A declared dependency whose version cannot be read as major.minor
+    // cannot be shown unmoved: it counts as moved.
+    let mut moved: BTreeSet<String> = BTreeSet::new();
+    for (pkgs, side) in [(&old_pkgs, 0), (&new_pkgs, 1)] {
+        for p in pkgs {
+            let key = (p.ecosystem, p.name.clone());
+            if !declared.contains_key(&key) {
+                continue;
+            }
+            match major_minor(&p.version) {
+                Some(mm) => {
+                    let slot = copies.entry(key).or_default();
+                    if side == 0 {
+                        slot.0.insert(mm);
+                    } else {
+                        slot.1.insert(mm);
+                    }
+                }
+                None => {
+                    moved.insert(p.name.clone());
+                }
+            }
+        }
+    }
+    for (key, (old, new)) in copies {
+        // A name can have several locked copies (a transitive one beside
+        // the declared one): only the copies the manifests' requirements
+        // name are compared. None named, or none matching: all of them.
+        let Some(d) = declared.get(&key) else {
+            continue;
+        };
+        let pick = |set: Copies| -> Copies {
+            let named: Copies = set
+                .iter()
+                .copied()
+                .filter(|(major, _)| d.any || d.majors.contains(major))
+                .collect();
+            if named.is_empty() { set } else { named }
+        };
+        let (old, new) = (pick(old), pick(new));
+        // Added or removed is not a move: only a version on both sides.
+        if !old.is_empty() && !new.is_empty() && old != new {
+            moved.insert(key.1);
+        }
+    }
+    Ok(Moves::Found(moved.into_iter().collect()))
+}
+
+/// The reason a branch waits when its dependency change was not built or
+/// tested. `detail` says what was found.
+fn deps_defer_reason(detail: &str) -> String {
+    format!(
+        "{}{detail}; add check_commands under [merge] in .gitgo/config.toml, or pass --allow-unbuilt-deps",
+        gitgo_merge::train::DEPS_UNBUILT
+    )
+}
+
+/// Branches whose lockfile moves a direct dependency to a new minor or
+/// major version, or whose lockfile cannot be read: they are deferred when
+/// no build or test runs. Patch and transitive moves stay warnings.
+fn unbuilt_dependency_defers(
+    repo: &Repo,
+    policy: &Policy,
+    only: &[String],
+) -> Result<BTreeMap<String, String>, Error> {
+    let mut out = BTreeMap::new();
+    let target_tip = repo.commit(&policy.target)?;
+    let branches = repo.branches()?;
+    let holds = Holds::load(repo).unwrap_or_default();
+    let effective_only = resolve_effective_only(repo, policy, &holds, &target_tip, &branches, only);
+    for b in branches {
+        if b.name == policy.target
+            || effective_only
+                .as_ref()
+                .is_some_and(|set| !set.contains(b.name.as_str()))
+            || policy.excluded(&b.name).is_some()
+            || repo.is_ancestor(&b.tip, &target_tip).unwrap_or(false)
+        {
+            continue;
+        }
+        // Nothing to compare against is a reason to wait, never a pass.
+        let base = match repo.merge_bases(&target_tip, &b.tip) {
+            Ok(v) => {
+                if let Some(base) = v.into_iter().next() {
+                    base
+                } else {
+                    out.insert(
+                        b.name.clone(),
+                        deps_defer_reason("no common commit with the target"),
+                    );
+                    continue;
+                }
+            }
+            Err(e) => {
+                out.insert(
+                    b.name.clone(),
+                    deps_defer_reason(&format!("could not compare with the target: {e}")),
+                );
+                continue;
+            }
+        };
+        let changes = match repo.diff_tree(&base, &b.tip) {
+            Ok(c) => c,
+            Err(e) => {
+                out.insert(
+                    b.name.clone(),
+                    deps_defer_reason(&format!("could not read the branch's changes: {e}")),
+                );
+                continue;
+            }
+        };
+        let lockfiles: Vec<&str> = changes
+            .iter()
+            .filter(|c| c.status != 'D' && gitgo_merge::sides::is_lockfile(c.path()))
+            .map(gitgo_merge::Change::path)
+            .collect();
+        if lockfiles.is_empty() {
+            continue;
+        }
+        let (declared, complete) = declared_dependencies(repo, &b.tip)?;
+        let mut names: Vec<String> = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
+        if !complete {
+            problems.push("a manifest in the tree could not be read".to_owned());
+        }
+        for lock in lockfiles {
+            match lockfile_moves(repo, &base, &b.tip, lock, &declared)? {
+                Moves::Found(found) => names.extend(found),
+                Moves::Unreadable(why) => problems.push(why),
+            }
+        }
+        let mut parts = Vec::new();
+        if !names.is_empty() {
+            names.sort();
+            names.dedup();
+            parts.push(format!("{} (minor or major)", names.join(", ")));
+        }
+        parts.extend(problems);
+        if !parts.is_empty() {
+            out.insert(b.name.clone(), deps_defer_reason(&parts.join("; ")));
+        }
+    }
+    Ok(out)
+}
+
 fn build_train_check(
     repo: &Repo,
     policy: &Policy,
@@ -1727,95 +2703,115 @@ fn build_train_check(
     cfg_check_commands: &[String],
     cfg_deps_enabled: bool,
     cfg_vendors: &[String],
-) -> Result<Option<String>, Error> {
-    let mut parts: Vec<String> = Vec::new();
-    let target_tip = repo.commit(&policy.target)?;
-    let scope = inspect_candidate_changes(repo, policy, &t.only, cfg_vendors, t.specs.is_some());
-    if let Ok(exe) = std::env::current_exe() {
-        let exe_q = shell_word(&exe.to_string_lossy());
-        let base_q = shell_word(target_tip.as_str());
-        if !t.no_deps_check && cfg_deps_enabled && scope.any_lockfile {
-            let offline =
-                format!("{exe_q} check --base {base_q} --deps --fail-on block --offline .");
-            if t.deps_online && !t.offline {
-                // `check` exits 2 when it cannot finish, as when the
-                // advisory lookup fails: run it again offline then, so an
-                // outage never holds a branch.
-                parts.push(subshell(&format!(
-                    "{exe_q} check --base {base_q} --deps --fail-on block .\n\
-                     s=$?\n\
-                     if [ \"$s\" -ne 2 ]; then exit \"$s\"; fi\n\
-                     {offline}"
-                )));
-            } else {
-                parts.push(offline);
-            }
+) -> Result<TrainChecks, Error> {
+    let mut skipped_config_checks: Vec<String> = Vec::new();
+    let build = if let Some(cmd) = t.check.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(subshell(cmd))
+    } else if !t.no_check {
+        let non_empty_cfg: Vec<String> = cfg_check_commands
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if t.dry_run {
+            skipped_config_checks = non_empty_cfg;
+            None
+        } else {
+            compose_check_commands(&non_empty_cfg)
         }
-        if !t.no_api_check && scope.any_manifest_or_api_source {
-            parts.push(format!(
-                "{exe_q} check --base {base_q} --api --fail-on block ."
-            ));
-            let mut bump_cmd = format!("{exe_q} bump --base {base_q} --fail-on breaking");
-            if let Some(specs) = &t.specs {
-                let abs_specs = if specs.is_absolute() {
-                    specs.clone()
-                } else {
-                    std::env::current_dir().map_or_else(|_| specs.clone(), |d| d.join(specs))
-                };
-                let _ = write!(
-                    bump_cmd,
-                    " --specs {}",
-                    shell_word(&abs_specs.to_string_lossy())
-                );
-            }
-            bump_cmd.push_str(" .");
-            parts.push(bump_cmd);
-        }
-    }
-    if let Some(cmd) = t.check.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        parts.push(subshell(cmd));
-    } else if !t.no_check
-        && let Some(joined) = compose_check_commands(cfg_check_commands)
-    {
-        parts.push(joined);
-    }
-    if parts.is_empty() {
-        Ok(None)
     } else {
-        Ok(Some(parts.join(" && ")))
-    }
+        None
+    };
+    let has_build_check = build.is_some();
+    let (analysis, deps_check) = analysis_check(
+        repo,
+        policy,
+        AnalysisOpts {
+            specs: t.specs.as_deref(),
+            no_api_check: t.no_api_check,
+            no_deps_check: t.no_deps_check,
+            deps_online: t.deps_online && !t.offline,
+            cfg_deps_enabled,
+            cfg_vendors,
+            only: &t.only,
+        },
+    )?;
+    // Nothing built or tested: a direct dependency that moved minor or major
+    // waits for a person (or a build check) instead of merging unbuilt.
+    let defer = if build.is_none() && skipped_config_checks.is_empty() && !t.allow_unbuilt_deps {
+        unbuilt_dependency_defers(repo, policy, &t.only)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(TrainChecks {
+        build,
+        has_build_check,
+        analysis,
+        defer,
+        deps_check,
+        skipped_config_checks,
+    })
 }
 
-/// `word`, quoted for a POSIX shell when it needs to be.
-fn shell_word(word: &str) -> String {
+/// The built-in analysis `merge ship` runs with its check (no API spec
+/// directory is given: an API impact then waits, see `--allow-unchecked-api`).
+pub(crate) fn ship_analysis(
+    repo: &Repo,
+    policy: &Policy,
+    only: &[String],
+    cfg_deps_enabled: bool,
+    cfg_vendors: &[String],
+) -> Result<(Option<String>, gitgo_merge::sides::DepsCheckMode), Error> {
+    analysis_check(
+        repo,
+        policy,
+        AnalysisOpts {
+            specs: None,
+            no_api_check: false,
+            no_deps_check: false,
+            deps_online: false,
+            cfg_deps_enabled,
+            cfg_vendors,
+            only,
+        },
+    )
+}
+
+/// Strict POSIX `/bin/sh` single-quoting for commands passed to `/bin/sh -c`.
+/// Rejects any control character (including newlines and NULs) rather than
+/// emitting bash-only `$'...'` syntax that POSIX `dash` misparses.
+fn posix_shell_word(word: &str, label: &str) -> Result<String, Error> {
+    if word.chars().any(char::is_control) {
+        return Err(Error::Invalid(format!(
+            "{label} contains control characters and cannot be passed to `/bin/sh`"
+        )));
+    }
+    Ok(posix_quote(word))
+}
+
+fn posix_quote(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_./=:@+,".contains(c));
     if plain {
         word.to_owned()
-    } else if word.chars().any(char::is_control) {
-        // `$'…'` keeps a newline in a name on one printed line, and still
-        // pastes into bash or zsh as the same name.
-        let mut out = String::from("$'");
-        for c in word.chars() {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '\'' => out.push_str("\\'"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if c.is_control() => {
-                    use std::fmt::Write as _;
-                    let _ = write!(out, "\\x{:02x}", u32::from(c));
-                }
-                c => out.push(c),
-            }
-        }
-        out.push('\'');
-        out
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// `word`, quoted for a POSIX shell when it needs to be (never emits
+/// bash-only `$'...'` syntax; control characters are flattened for one-line
+/// display safety).
+fn shell_word(word: &str) -> String {
+    if word.chars().any(char::is_control) {
+        let safe = gitgo_merge::one_line(word);
+        posix_quote(&safe)
+    } else {
+        posix_quote(word)
     }
 }
 
@@ -2305,6 +3301,7 @@ mod tests {
         assert!(!first.is_empty(), "the other worktree was not saved");
         let main_state = gitgo_merge::snapshot::lock_dir(&main_repo).unwrap();
         assert!(!main_state.join("snapshot.pending").exists());
+        main_lock.unlock().unwrap();
         drop(main_lock);
         // A run over every worktree skips the one being saved, and marks
         // that one's own pending pass.
@@ -2317,6 +3314,7 @@ mod tests {
         assert_eq!(tip("feat"), first);
         let other_state = gitgo_merge::snapshot::lock_dir(&other_repo).unwrap();
         assert!(other_state.join("snapshot.pending").exists());
+        other_lock.unlock().unwrap();
         drop(other_lock);
         run.all_worktrees = false;
         assert_eq!(snapshot_cmd(&other_repo, &run).unwrap(), ExitCode::SUCCESS);
@@ -2452,6 +3450,7 @@ mod tests {
             stale: false,
             draft: false,
             hold: None,
+            worktree: None,
         };
         let branch_map = map::BranchMap {
             target: "main".to_owned(),
@@ -2467,6 +3466,9 @@ mod tests {
             shallow: false,
             dirty_worktrees: Vec::new(),
             dirty_overlaps: Vec::new(),
+            worktrees: Vec::new(),
+            uninspected_worktrees: 0,
+            worktrees_truncated: false,
             capabilities: gitgo_merge::RepoCapabilities::default(),
         };
         let rendered = render_map(&branch_map, &cmd);
@@ -2503,7 +3505,7 @@ mod tests {
         train: super::TrainArgs,
     }
 
-    fn train_check(repo: &gitgo_merge::Repo, args: &[&str]) -> String {
+    fn train_checks(repo: &gitgo_merge::Repo, args: &[&str]) -> super::TrainChecks {
         use clap::Parser as _;
         let cli =
             TrainCli::try_parse_from(std::iter::once("train").chain(args.iter().copied())).unwrap();
@@ -2515,7 +3517,6 @@ mod tests {
             true,
             &[],
         )
-        .unwrap()
         .unwrap()
     }
 
@@ -2537,15 +3538,16 @@ mod tests {
         git(&dir, &["checkout", "-q", "main"]);
         let repo = gitgo_merge::Repo::open(&dir).unwrap();
 
-        let plain = train_check(&repo, &["--check", "true # unit"]);
+        let plain = train_checks(&repo, &["--check", "true # unit"]);
+        let analysis = plain.analysis.clone().unwrap();
         assert!(
-            plain.contains(" --deps --fail-on block --offline ."),
-            "{plain}"
+            analysis.contains(" --deps --fail-on block --offline ."),
+            "{analysis}"
         );
-        assert!(!plain.contains("block .\n"), "{plain}");
-        assert!(plain.ends_with("&& (\ntrue # unit\n)"), "{plain}");
+        assert!(!analysis.contains("block .\n"), "{analysis}");
+        assert_eq!(plain.build.as_deref(), Some("(\ntrue # unit\n)"));
 
-        let online = train_check(&repo, &["--deps-online"]);
+        let online = train_checks(&repo, &["--deps-online"]).analysis.unwrap();
         assert!(online.contains(" --deps --fail-on block .\n"), "{online}");
         assert!(
             online.contains(" --deps --fail-on block --offline ."),
@@ -2574,15 +3576,178 @@ mod tests {
             ("2", "0", true),
             ("2", "1", false),
         ] {
-            let status = std::process::Command::new("/bin/sh")
+            let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&script)
                 .env("ONLINE", on)
                 .env("OFFLINE", off)
-                .status()
+                .output()
                 .unwrap();
-            assert_eq!(status.success(), passes, "online {on}, offline {off}");
+            assert_eq!(out.status.success(), passes, "online {on}, offline {off}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if on == "2" {
+                assert!(
+                    stderr.contains("warning: OSV advisory lookup failed; fell back to offline dependency checks"),
+                    "expected fallback stderr warning for online=2: {stderr}"
+                );
+            }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers candidate filtering, deps mode, build check, and dry-run config command skipping"
+    )]
+    fn build_train_check_tracks_build_check_deps_mode_and_candidate_filters() {
+        use clap::Parser as _;
+        let dir = scratch("train-built-check-scope");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        git(&dir, &["add", "README.md"]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+
+        // 1) Already-merged branch touching Cargo.lock must be ignored.
+        git(&dir, &["checkout", "-q", "-b", "feat/already-merged"]);
+        std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        git(&dir, &["add", "Cargo.lock"]);
+        git(&dir, &["commit", "-q", "-m", "merged lock"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        git(&dir, &["merge", "-q", "--ff-only", "feat/already-merged"]);
+
+        // 2) Held branch touching pnpm-lock.yaml must be ignored.
+        git(&dir, &["checkout", "-q", "-b", "feat/held-lock"]);
+        std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        git(&dir, &["add", "pnpm-lock.yaml"]);
+        git(&dir, &["commit", "-q", "-m", "held lock"]);
+        git(&dir, &["checkout", "-q", "main"]);
+
+        let repo = gitgo_merge::Repo::open(&dir).unwrap();
+        super::Holds::hold(&repo, "feat/held-lock", "manual hold").unwrap();
+
+        let cli = TrainCli::try_parse_from(["train"]).unwrap();
+        let none_built = super::build_train_check(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &cli.train,
+            &[],
+            true,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(none_built.build, None);
+        assert_eq!(none_built.analysis, None);
+        assert!(!none_built.has_build_check);
+        assert_eq!(
+            none_built.deps_check,
+            gitgo_merge::sides::DepsCheckMode::Unchecked
+        );
+
+        // 3) Auto-resolve branch `resolve/<tip8>/feat/conflict` touching yarn.lock
+        // is inspected when `--only feat/conflict` is passed.
+        git(&dir, &["checkout", "-q", "-b", "feat/conflict"]);
+        std::fs::write(dir.join("README.md"), "branch\n").unwrap();
+        git(&dir, &["add", "README.md"]);
+        git(&dir, &["commit", "-q", "-m", "branch edit"]);
+        let conflict_tip =
+            gitgo_merge::Oid::parse(git_stdout(&dir, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let res_branch = gitgo_merge::resolve::resolve_branch("feat/conflict", &conflict_tip);
+        git(&dir, &["checkout", "-q", "-b", &res_branch]);
+        std::fs::write(dir.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+        git(&dir, &["add", "yarn.lock"]);
+        git(&dir, &["commit", "-q", "-m", "resolved with yarn lock"]);
+        git(&dir, &["checkout", "-q", "main"]);
+
+        let only_cli =
+            TrainCli::try_parse_from(["train", "--only", "feat/conflict", "--deps-online"])
+                .unwrap();
+        let res_built = super::build_train_check(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &only_cli.train,
+            &[],
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(res_built.analysis.is_some());
+        assert!(!res_built.has_build_check);
+        assert_eq!(
+            res_built.deps_check,
+            gitgo_merge::sides::DepsCheckMode::Online
+        );
+
+        // Supplying a real check command flips `has_build_check` to true.
+        let with_build = super::build_train_check(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &only_cli.train,
+            &["true".to_owned()],
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(with_build.has_build_check);
+        assert_eq!(
+            with_build.deps_check,
+            gitgo_merge::sides::DepsCheckMode::Online
+        );
+
+        // Under `--dry-run`, `.gitgo/config.toml` `merge.check_commands` must NOT
+        // auto-execute unless the user passes an explicit `--check` command.
+        let dry_cli = TrainCli::try_parse_from(["train", "--dry-run"]).unwrap();
+        let dry_built = super::build_train_check(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &dry_cli.train,
+            &["echo untrusted-repo-cmd".to_owned()],
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(!dry_built.has_build_check);
+        assert!(
+            !dry_built
+                .build
+                .as_deref()
+                .unwrap_or("")
+                .contains("untrusted-repo-cmd"),
+            "dry-run must not auto-execute config check_commands: {:?}",
+            dry_built.build
+        );
+
+        let dry_explicit_cli =
+            TrainCli::try_parse_from(["train", "--dry-run", "--check", "cargo test"]).unwrap();
+        let dry_explicit = super::build_train_check(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &dry_explicit_cli.train,
+            &["echo untrusted-repo-cmd".to_owned()],
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(dry_explicit.has_build_check);
+        assert!(
+            dry_explicit
+                .build
+                .as_deref()
+                .unwrap_or("")
+                .contains("cargo test"),
+            "explicit --check must still run under --dry-run: {:?}",
+            dry_explicit.build
+        );
+        assert!(
+            !dry_explicit
+                .build
+                .as_deref()
+                .unwrap_or("")
+                .contains("untrusted-repo-cmd"),
+            "{:?}",
+            dry_explicit.build
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2603,7 +3768,7 @@ mod tests {
         let repo = gitgo_merge::Repo::open(&dir).unwrap();
 
         let cli = TrainCli::try_parse_from(["train"]).unwrap();
-        let with_vendor = super::build_train_check(
+        let with_vendor_built = super::build_train_check(
             &repo,
             &gitgo_merge::Policy::default(),
             &cli.train,
@@ -2611,30 +3776,38 @@ mod tests {
             true,
             &["stripe".to_owned()],
         )
-        .unwrap()
-        .expect("configured vendor should wire built-in API + bump checks");
+        .unwrap();
+        assert!(!with_vendor_built.has_build_check);
+        assert_eq!(
+            with_vendor_built.deps_check,
+            gitgo_merge::sides::DepsCheckMode::Unchecked
+        );
+        let with_vendor = with_vendor_built
+            .analysis
+            .expect("configured vendor should wire built-in API + bump checks");
         assert!(
             with_vendor.contains("check --base") && with_vendor.contains("--api --fail-on block"),
             "{with_vendor}"
         );
         assert!(
-            with_vendor.contains("bump --base") && with_vendor.contains("--fail-on breaking"),
+            with_vendor.contains("bump --base")
+                && with_vendor.contains("--fail-on breaking --require-checked"),
             "{with_vendor}"
         );
 
         let no_api = TrainCli::try_parse_from(["train", "--no-api-check"]).unwrap();
-        assert_eq!(
-            super::build_train_check(
-                &repo,
-                &gitgo_merge::Policy::default(),
-                &no_api.train,
-                &[],
-                true,
-                &["stripe".to_owned()],
-            )
-            .unwrap(),
-            None
-        );
+        let no_api_built = super::build_train_check(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &no_api.train,
+            &[],
+            true,
+            &["stripe".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(no_api_built.analysis, None);
+        assert_eq!(no_api_built.build, None);
+        assert!(!no_api_built.has_build_check);
 
         // Without any configured check or vendor/lockfile changes, render_train must
         // NEVER claim "verified, 0 regressions" when checks_run == 0.
@@ -2655,10 +3828,15 @@ mod tests {
             }],
             target_move: gitgo_merge::train::TargetMove::Moved { to, dry_run: false },
             checks_run: 0,
+            build_checks_run: 0,
+            analysis_runs: 0,
+            build_verified: false,
+            api_not_checked: None,
+            detached_unmerged_worktrees: Vec::new(),
             capabilities: gitgo_merge::RepoCapabilities::default(),
             hydrated_objects: 0,
         };
-        let rendered = super::render_train(&unchecked_report, false, "gitgo merge");
+        let rendered = super::render_train(&unchecked_report, false, "gitgo merge", &[]);
         assert!(
             !rendered.contains("verified, 0 regressions"),
             "unchecked train must never claim verified: {rendered}"
@@ -2666,6 +3844,107 @@ mod tests {
         assert!(
             rendered.contains("unchecked — no check command ran") || !crate::badge::enabled(),
             "{rendered}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dry_run_records_and_renders_skipped_config_check_commands() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct TrainCli {
+            #[command(flatten)]
+            train: super::TrainArgs,
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-merge-dry-run-checks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(["-c", "commit.gpgSign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "# demo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let repo = gitgo_merge::Repo::open(&dir).unwrap();
+        let dry_cli = TrainCli::try_parse_from(["train", "--dry-run"]).unwrap();
+        let dry_built = super::build_train_check(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &dry_cli.train,
+            &[
+                "cargo test --lib".to_owned(),
+                "  ".to_owned(),
+                "cargo clippy".to_owned(),
+            ],
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(!dry_built.has_build_check);
+        assert_eq!(
+            dry_built.skipped_config_checks,
+            vec!["cargo test --lib".to_owned(), "cargo clippy".to_owned()]
+        );
+
+        let report = gitgo_merge::train::TrainReport {
+            target: "main".to_owned(),
+            from: gitgo_merge::Oid::parse(&"1".repeat(40)).unwrap(),
+            branches: Vec::new(),
+            target_move: gitgo_merge::train::TargetMove::Unchanged,
+            checks_run: 0,
+            build_checks_run: 0,
+            analysis_runs: 0,
+            build_verified: false,
+            api_not_checked: None,
+            detached_unmerged_worktrees: Vec::new(),
+            capabilities: gitgo_merge::RepoCapabilities::default(),
+            hydrated_objects: 0,
+        };
+        let dry_text = super::render_train(
+            &report,
+            true,
+            "gitgo merge",
+            &dry_built.skipped_config_checks,
+        );
+        assert!(
+            dry_text.contains("--dry-run skipped `.gitgo/config.toml` `merge.check_commands`")
+                && dry_text.contains("cargo test --lib; cargo clippy"),
+            "{dry_text}"
+        );
+        let dry_json = serde_json::to_value(super::TrainJsonReport {
+            report: &report,
+            skipped_config_checks: dry_built.skipped_config_checks,
+        })
+        .unwrap();
+        assert_eq!(
+            dry_json["skipped_config_checks"],
+            serde_json::json!(["cargo test --lib", "cargo clippy"])
+        );
+        let normal_json = serde_json::to_value(super::TrainJsonReport {
+            report: &report,
+            skipped_config_checks: Vec::new(),
+        })
+        .unwrap();
+        assert!(
+            normal_json.get("skipped_config_checks").is_none(),
+            "empty skipped_config_checks must be omitted from JSON: {normal_json}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2901,5 +4180,508 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn posix_shell_word_and_shell_word_never_emit_bash_ansi_c_quoting_and_reject_controls() {
+        assert_eq!(super::shell_word("plain/path-1.rs"), "plain/path-1.rs");
+        assert_eq!(super::shell_word("it's a path"), "'it'\\''s a path'");
+        // Never emits bash-only `$'...'`, even when input contains newlines or controls.
+        let with_nl = super::shell_word("bad\nline");
+        assert!(!with_nl.starts_with("$'"), "{with_nl}");
+        assert!(!with_nl.contains('\n'), "{with_nl}");
+
+        // `posix_shell_word` strictly rejects control chars before building `/bin/sh -c` commands.
+        assert!(super::posix_shell_word("/tmp/ok dir/specs", "--specs").is_ok());
+        assert!(super::posix_shell_word("/tmp/bad\ndir", "--specs").is_err());
+        assert!(super::posix_shell_word("/tmp/bad\0dir", "--specs").is_err());
+        assert!(super::posix_shell_word("/tmp/bad\x1bdir", "--specs").is_err());
+
+        // Verify quoted output round-trips cleanly through POSIX `/bin/sh -c`.
+        let tricky = "a 'quoted' $HOME $(id) `uname` path";
+        let q = super::posix_shell_word(tricky, "test").unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s' {q}"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), tricky);
+    }
+
+    #[test]
+    fn render_map_sanitizes_newlines_and_caps_pairwise_conflict_paths() {
+        let oid = gitgo_merge::Oid::parse(&"1".repeat(40)).unwrap();
+        let many_conflicts: Vec<String> = (1..=12).map(|i| format!("src/c{i}.rs")).collect();
+        let bm = map::BranchMap {
+            target: "main".to_owned(),
+            target_tip: oid.clone(),
+            branches: Vec::new(),
+            overlaps: vec![map::Overlap {
+                a: "feat/a".to_owned(),
+                b: "feat/b".to_owned(),
+                files: vec!["src/c1.rs".to_owned()],
+                conflicts: Some(many_conflicts),
+            }],
+            partial: false,
+            shallow: false,
+            dirty_worktrees: vec![map::DirtyWorktree {
+                path: "/tmp/wt\nFORGED LINE".to_owned(),
+                branch: Some("feat/evil".to_owned()),
+                files: vec!["evil\nfile.rs".to_owned()],
+                head: Some(oid.clone()),
+                detached: false,
+                counts: map::DirtyCounts {
+                    staged: 0,
+                    modified: 1,
+                    untracked: 0,
+                    unmerged: 0,
+                },
+                total_dirty_files: 1,
+                dirty_files_truncated: false,
+                ahead: Some(0),
+                behind: Some(0),
+                orphaned_commits: 0,
+                merge_state: None,
+                conflicts: Vec::new(),
+                error: None,
+            }],
+            dirty_overlaps: vec![map::DirtyOverlap {
+                file: "foo\nbar.rs".to_owned(),
+                holders: vec!["worktree:a\nb".to_owned(), "branch:c".to_owned()],
+                hunk_overlap: Some(true),
+            }],
+            worktrees: Vec::new(),
+            uninspected_worktrees: 0,
+            worktrees_truncated: false,
+            capabilities: gitgo_merge::RepoCapabilities::default(),
+        };
+        let rendered = super::render_map(&bm, "gitgo merge");
+        assert!(
+            rendered.contains("... and 7 more (use --json for all)"),
+            "expected pairwise conflict path cap: {rendered}"
+        );
+        assert!(
+            !rendered
+                .lines()
+                .any(|l| l.trim_start().starts_with("FORGED LINE")),
+            "newline injection must not forge a standalone line: {rendered}"
+        );
+        assert!(rendered.contains("(hunks overlap)"), "{rendered}");
+    }
+
+    const SERDE_MANIFEST: &str =
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n";
+
+    fn cargo_lock(pkgs: &[(&str, &str)]) -> String {
+        let mut s = String::from("version = 3\n");
+        for (name, version) in pkgs {
+            let _ = write!(
+                s,
+                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            );
+        }
+        s
+    }
+
+    fn branch_with(dir: &std::path::Path, name: &str, files: &[(&str, String)]) {
+        git(dir, &["checkout", "-q", "-b", name, "main"]);
+        for (path, text) in files {
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        git(dir, &["commit", "-q", "-am", name]);
+        git(dir, &["checkout", "-q", "main"]);
+    }
+
+    fn defers_of(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+        let repo = gitgo_merge::Repo::open(dir).unwrap();
+        super::unbuilt_dependency_defers(&repo, &gitgo_merge::Policy::default(), &[]).unwrap()
+    }
+
+    #[test]
+    fn a_direct_minor_move_defers_when_nothing_builds_it() {
+        let dir = scratch("deps-defer");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        let manifest =
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n";
+        let lock = |serde: &str, itoa: &str| cargo_lock(&[("serde", serde), ("itoa", itoa)]);
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("Cargo.lock"), lock("1.0.100", "1.0.1")).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        for (branch, serde, itoa) in [
+            ("feat/minor", "1.1.0", "1.0.1"),
+            ("feat/patch", "1.0.101", "1.0.1"),
+            ("feat/transitive", "1.0.100", "1.1.0"),
+        ] {
+            git(&dir, &["checkout", "-q", "-b", branch, "main"]);
+            std::fs::write(dir.join("Cargo.lock"), lock(serde, itoa)).unwrap();
+            git(&dir, &["commit", "-q", "-am", branch]);
+            git(&dir, &["checkout", "-q", "main"]);
+        }
+        let repo = gitgo_merge::Repo::open(&dir).unwrap();
+        let defers =
+            super::unbuilt_dependency_defers(&repo, &gitgo_merge::Policy::default(), &[]).unwrap();
+        let reason = defers.get("feat/minor").expect("minor move defers");
+        assert!(
+            reason.starts_with(gitgo_merge::train::DEPS_UNBUILT) && reason.contains("serde"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("--allow-unbuilt-deps") && reason.contains("check_commands"),
+            "{reason}"
+        );
+        assert!(!defers.contains_key("feat/patch"), "{defers:?}");
+        assert!(!defers.contains_key("feat/transitive"), "{defers:?}");
+
+        let with_build = train_checks(&repo, &["--check", "true"]);
+        assert!(with_build.defer.is_empty(), "{:?}", with_build.defer);
+        let allowed = train_checks(&repo, &["--allow-unbuilt-deps"]);
+        assert!(allowed.defer.is_empty(), "{:?}", allowed.defer);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_members_direct_minor_move_defers() {
+        let dir = scratch("deps-workspace");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(dir.join("crates/a")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("crates/a/Cargo.toml"), SERDE_MANIFEST).unwrap();
+        std::fs::write(dir.join("Cargo.lock"), cargo_lock(&[("serde", "1.0.100")])).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        branch_with(
+            &dir,
+            "feat/minor",
+            &[("Cargo.lock", cargo_lock(&[("serde", "1.1.0")]))],
+        );
+        branch_with(
+            &dir,
+            "feat/patch",
+            &[("Cargo.lock", cargo_lock(&[("serde", "1.0.101")]))],
+        );
+        let defers = defers_of(&dir);
+        let reason = defers
+            .get("feat/minor")
+            .expect("a member's minor move defers");
+        assert!(reason.contains("serde"), "{reason}");
+        assert!(!defers.contains_key("feat/patch"), "{defers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lockfile_that_cannot_be_read_defers_the_branch() {
+        let dir = scratch("deps-unreadable");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"x\"\ndependencies = [\"requests==2.31.0\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("pdm.lock"), "requests 2.31.0\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        branch_with(
+            &dir,
+            "feat/pdm",
+            &[("pdm.lock", "requests 3.0.0\n".to_owned())],
+        );
+        let defers = defers_of(&dir);
+        let reason = defers
+            .get("feat/pdm")
+            .expect("an unreadable lockfile defers");
+        assert!(
+            reason.starts_with(gitgo_merge::train::DEPS_UNBUILT)
+                && reason.contains("pdm.lock")
+                && reason.contains("could not be read"),
+            "{reason}"
+        );
+        let repo = gitgo_merge::Repo::open(&dir).unwrap();
+        let with_build = train_checks(&repo, &["--check", "true"]);
+        assert!(with_build.defer.is_empty(), "{:?}", with_build.defer);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_transitive_copy_moving_alone_is_not_a_direct_move() {
+        let dir = scratch("deps-copies");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("Cargo.toml"), SERDE_MANIFEST).unwrap();
+        let both =
+            |declared: &str, other: &str| cargo_lock(&[("serde", declared), ("serde", other)]);
+        std::fs::write(dir.join("Cargo.lock"), both("1.0.100", "0.9.0")).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        branch_with(
+            &dir,
+            "feat/copy",
+            &[("Cargo.lock", both("1.0.100", "0.10.0"))],
+        );
+        branch_with(
+            &dir,
+            "feat/declared",
+            &[("Cargo.lock", both("1.1.0", "0.9.0"))],
+        );
+        let defers = defers_of(&dir);
+        assert!(!defers.contains_key("feat/copy"), "{defers:?}");
+        assert!(defers.contains_key("feat/declared"), "{defers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_bump_step_maps_bump_exit_codes_to_not_checked_never_pass() {
+        let dir = scratch("bump-exit");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("package.json"), "{\"dependencies\":{}}\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        git(&dir, &["checkout", "-q", "-b", "feat/pkg", "main"]);
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"dependencies\":{\"stripe\":\"^23.2.0\"}}\n",
+        )
+        .unwrap();
+        git(&dir, &["commit", "-q", "-am", "pkg"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        let repo = gitgo_merge::Repo::open(&dir).unwrap();
+        let checks = train_checks(&repo, &["--deps-online"]);
+        let analysis = checks.analysis.expect("manifest change runs the analysis");
+        assert!(analysis.contains(" bump --base "), "{analysis}");
+        assert!(analysis.contains("--require-checked"), "{analysis}");
+
+        let exe = super::shell_word(&std::env::current_exe().unwrap().to_string_lossy());
+        let fake = dir.join("fake-gitgo");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$1\" in check) exit 0;; bump) exit \"$BUMP\";; esac\n",
+        )
+        .unwrap();
+        let stand_in = format!("/bin/sh {}", super::shell_word(&fake.to_string_lossy()));
+        let script = analysis.replace(&exe, &stand_in);
+        for (bump, expect) in [("0", 0), ("1", 1), ("2", 3), ("3", 3)] {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .env("BUMP", bump)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(expect), "bump exit {bump}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unbuilt_dependency_defers_resolves_only_to_resolution_branch() {
+        let dir = scratch("deps-defer-resolve");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("Cargo.toml"), SERDE_MANIFEST).unwrap();
+        std::fs::write(dir.join("Cargo.lock"), cargo_lock(&[("serde", "1.0.100")])).unwrap();
+        std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+
+        // `feat/a` bumps serde 1.0 -> 1.1 and edits `shared.txt`.
+        git(&dir, &["checkout", "-q", "-b", "feat/a", "main"]);
+        std::fs::write(dir.join("Cargo.lock"), cargo_lock(&[("serde", "1.1.0")])).unwrap();
+        std::fs::write(dir.join("shared.txt"), "feat a\n").unwrap();
+        git(&dir, &["commit", "-q", "-am", "feat a"]);
+        let a_tip =
+            gitgo_merge::Oid::parse(git_stdout(&dir, &["rev-parse", "HEAD"]).trim()).unwrap();
+
+        // Advance `main` on `shared.txt`, then create `resolve/<tip8>/feat/a` containing `feat/a`.
+        git(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("shared.txt"), "main\n").unwrap();
+        git(&dir, &["commit", "-q", "-am", "main"]);
+
+        let res_name = gitgo_merge::resolve::resolve_branch("feat/a", &a_tip);
+        git(&dir, &["checkout", "-q", "-b", &res_name, "main"]);
+        let _ = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-commit",
+                "--no-ff",
+                "feat/a",
+            ])
+            .current_dir(&dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            dir.join(".git/MERGE_HEAD").exists(),
+            "conflicting merge must record MERGE_HEAD"
+        );
+        std::fs::write(dir.join("shared.txt"), "resolved\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "resolved feat/a"]);
+        git(&dir, &["checkout", "-q", "main"]);
+
+        let repo = gitgo_merge::Repo::open(&dir).unwrap();
+        let defers = super::unbuilt_dependency_defers(
+            &repo,
+            &gitgo_merge::Policy::default(),
+            &["feat/a".to_owned()],
+        )
+        .unwrap();
+        assert!(
+            defers.contains_key(&res_name),
+            "passing --only feat/a must defer its active resolution branch `{res_name}`: {defers:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn render_map_caps_pairwise_and_dirty_overlaps_and_prioritizes_conflicts() {
+        let oid = gitgo_merge::Oid::parse(&"1".repeat(40)).unwrap();
+        let mut overlaps = Vec::new();
+        for i in 0..20 {
+            overlaps.push(map::Overlap {
+                a: format!("feat/clean-{i:02}"),
+                b: format!("feat/other-{i:02}"),
+                files: vec!["shared.rs".to_owned()],
+                conflicts: Some(Vec::new()),
+            });
+        }
+        // Put a CONFLICT pair at the very end; it MUST be prioritized ahead of clean pairs.
+        overlaps.push(map::Overlap {
+            a: "feat/zzz-a".to_owned(),
+            b: "feat/zzz-b".to_owned(),
+            files: vec!["hot.rs".to_owned()],
+            conflicts: Some(vec!["hot.rs".to_owned()]),
+        });
+
+        let dirty_overlaps: Vec<map::DirtyOverlap> = (0..30)
+            .map(|i| map::DirtyOverlap {
+                file: format!("src/f{i:02}.rs"),
+                holders: vec!["worktree:a".to_owned(), "worktree:b".to_owned()],
+                hunk_overlap: Some(true),
+            })
+            .collect();
+
+        let bm = map::BranchMap {
+            target: "main".to_owned(),
+            target_tip: oid,
+            branches: Vec::new(),
+            overlaps,
+            partial: false,
+            shallow: false,
+            dirty_worktrees: Vec::new(),
+            dirty_overlaps,
+            worktrees: Vec::new(),
+            uninspected_worktrees: 0,
+            worktrees_truncated: false,
+            capabilities: gitgo_merge::RepoCapabilities::default(),
+        };
+
+        let rendered = super::render_map(&bm, "gitgo merge");
+        assert!(
+            rendered.contains("feat/zzz-a + feat/zzz-b: hot.rs (CONFLICT in hot.rs)"),
+            "CONFLICT pair must be shown before clean pairs when capped: {rendered}"
+        );
+        assert!(
+            rendered.contains("... and 6 more pairs (use --json for all)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("... and 5 more (use --json for all)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn render_train_detached_note_is_truthful_when_commits_are_on_another_branch() {
+        let oid = gitgo_merge::Oid::parse(&"1".repeat(40)).unwrap();
+        let make_report = |orphaned_commits: usize| gitgo_merge::train::TrainReport {
+            target: "main".to_owned(),
+            from: oid.clone(),
+            branches: Vec::new(),
+            target_move: gitgo_merge::train::TargetMove::Unchanged,
+            checks_run: 0,
+            build_checks_run: 0,
+            analysis_runs: 0,
+            build_verified: false,
+            api_not_checked: None,
+            detached_unmerged_worktrees: vec![gitgo_merge::train::DetachedWorktreeNotice {
+                path: "/tmp/wt-det".to_owned(),
+                head: Some(oid.clone()),
+                ahead: Some(2),
+                behind: Some(0),
+                orphaned_commits,
+                total_dirty_files: 0,
+                error: None,
+            }],
+            capabilities: gitgo_merge::RepoCapabilities::default(),
+            hydrated_objects: 0,
+        };
+
+        let on_branch = super::render_train(&make_report(0), false, "gitgo merge", &[]);
+        assert!(
+            !on_branch.contains("not on any branch")
+                && on_branch.contains("hold orphaned/unmerged or uncommitted work"),
+            "{on_branch}"
+        );
+
+        let orphaned = super::render_train(&make_report(2), false, "gitgo merge", &[]);
+        assert!(
+            orphaned.contains("hold unmerged commits not on any branch"),
+            "{orphaned}"
+        );
+    }
+
+    #[test]
+    fn repo_mentions_known_vendor_rejects_symlinks_and_fifos() {
+        let base = scratch("vendor-symlink");
+        let repo_dir = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{"dependencies":{"stripe":"^14"}}"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.join("package.json"), repo_dir.join("package.json")).unwrap();
+            assert!(
+                !super::repo_mentions_known_vendor(&repo_dir),
+                "symlinked manifest must not be read"
+            );
+            std::fs::remove_file(repo_dir.join("package.json")).unwrap();
+
+            let fifo = repo_dir.join("Cargo.toml");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo runs");
+            assert!(status.success());
+            assert!(
+                !super::repo_mentions_known_vendor(&repo_dir),
+                "FIFO manifest must be ignored without blocking"
+            );
+            std::fs::remove_file(&fifo).unwrap();
+        }
+
+        std::fs::write(
+            repo_dir.join("package.json"),
+            r#"{"dependencies":{"stripe":"^14"}}"#,
+        )
+        .unwrap();
+        assert!(super::repo_mentions_known_vendor(&repo_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -20,7 +20,7 @@ use gitgo_core::{ApiUsage, UsageKind};
 use serde::Serialize;
 
 use crate::detect::pins::{is_shopify_version, is_stripe_version, shopify_enum_member};
-use crate::detect::{Detection, PinChange, SdkChange, SourceKind};
+use crate::detect::{Detection, NullApiVersion, PinChange, SdkChange, SourceKind};
 use crate::tables::{
     DefaultApi, SHOPIFY_NODE_VERSION_REQUIRED_SINCE, SHOPIFY_NODE_VERSION_REQUIRED_SOURCE,
     built_for, default_api,
@@ -638,18 +638,62 @@ fn built_for_unknown(sdks: &[SdkChange]) -> Vec<String> {
     unknown
 }
 
-fn from_pin(pin: &PinChange, sdks: &[SdkChange]) -> VersionChange {
-    // A pin only removed falls back to the SDK's default; GitGo knows it
-    // only when the pull request also names the SDK release.
+fn safe_location(path: &str, line: u32) -> String {
+    let clean: String = path
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !matches!(c, '`' | '\\' | '|' | '[' | ']' | '<' | '>') && !c.is_control())
+        .collect();
+    if clean.is_empty() {
+        format!("line {line}")
+    } else {
+        format!("`{clean}:{line}`")
+    }
+}
+
+fn null_api_version_note(ov: &NullApiVersion) -> Note {
+    Note {
+        text: format!(
+            "{} sets `apiVersion: null`, so wire requests use the Stripe account default \
+             (which GitGo cannot see) while SDK types and methods follow the installed SDK.",
+            safe_location(&ov.path, ov.line)
+        ),
+        source: None,
+    }
+}
+
+fn push_unique_note(notes: &mut Vec<Note>, note: Note) {
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+fn from_pin(
+    pin: &PinChange,
+    sdks: &[SdkChange],
+    null_overrides: &[&NullApiVersion],
+) -> VersionChange {
+    // A pin replaced with `apiVersion: null` uses the Stripe account default;
+    // a pin simply removed falls back to the SDK's default.
     let to = if pin.to.is_empty() {
-        sdk_side(sdks, true)
+        if null_overrides.is_empty() {
+            sdk_side(sdks, true)
+        } else {
+            ApiRef::AccountDefault
+        }
     } else {
         single(&pin.to)
     };
     let from = single(&pin.from);
+    let mut notes = notes_for(sdks, &from, &to);
+    for ov in null_overrides {
+        push_unique_note(&mut notes, null_api_version_note(ov));
+    }
     VersionChange {
         vendor: pin.vendor,
-        notes: notes_for(sdks, &from, &to),
+        notes,
         sources: sources_for(sdks),
         from,
         to,
@@ -739,13 +783,30 @@ fn resolve_packages(
         .iter()
         .filter(|p| p.vendor == vendor && p.ecosystem == ecosystem)
         .collect();
+    let null_overrides: Vec<&NullApiVersion> = detection
+        .null_api_versions
+        .iter()
+        .filter(|n| n.vendor == vendor && n.ecosystem == ecosystem)
+        .collect();
+    let mut attached_nulls = vec![false; null_overrides.len()];
     // A changed pin is the change for its package; that package's SDK
     // release only travels along as evidence.
     let mut pinning = vec![false; packages.len()];
     for pin in &pin_changes {
         let package = package_holding(&packages, &pin.path);
         let sdks = package.map_or(&[][..], |i| packages[i].sdks.as_slice());
-        merge(out, from_pin(pin, sdks));
+        let mut pin_nulls = Vec::new();
+        for (idx, ov) in null_overrides.iter().enumerate() {
+            let same_pkg = match package {
+                Some(pkg_i) => package_holding(&packages, &ov.path) == Some(pkg_i),
+                None => ov.path == pin.path || pin.also_in.iter().any(|p| p == &ov.path),
+            };
+            if same_pkg {
+                attached_nulls[idx] = true;
+                pin_nulls.push(*ov);
+            }
+        }
+        merge(out, from_pin(pin, sdks, &pin_nulls));
         if let Some(i) = package {
             pinning[i] = true;
         }
@@ -782,11 +843,63 @@ fn resolve_packages(
             held.entry(pin.value.as_str()).or_default().insert(i);
         }
     }
-    pinned_sdk_changes(out, vendor, &packages, &held);
-    for (package, _) in packages.iter().zip(&pinning).filter(|(_, pins)| !**pins) {
-        for sdk in &package.sdks {
-            merge(out, sdk_default(vendor, sdk));
+    pinned_sdk_changes(
+        out,
+        vendor,
+        &packages,
+        &held,
+        &null_overrides,
+        &mut attached_nulls,
+    );
+    for (pkg_idx, (package, _)) in packages
+        .iter()
+        .zip(&pinning)
+        .enumerate()
+        .filter(|(_, (_, pins))| !**pins)
+    {
+        let mut pkg_notes = Vec::new();
+        for (idx, ov) in null_overrides.iter().enumerate() {
+            if package_holding(&packages, &ov.path) == Some(pkg_idx) {
+                attached_nulls[idx] = true;
+                push_unique_note(&mut pkg_notes, null_api_version_note(ov));
+            }
         }
+        for sdk in &package.sdks {
+            let mut vc = sdk_default(vendor, sdk);
+            for note in &pkg_notes {
+                push_unique_note(&mut vc.notes, note.clone());
+            }
+            merge(out, vc);
+        }
+    }
+    emit_unattached_null_overrides(out, vendor, &null_overrides, &attached_nulls);
+}
+
+fn emit_unattached_null_overrides(
+    out: &mut Vec<VersionChange>,
+    vendor: Vendor,
+    null_overrides: &[&NullApiVersion],
+    attached_nulls: &[bool],
+) {
+    for (idx, ov) in null_overrides.iter().enumerate() {
+        if attached_nulls[idx] || !ov.introduced {
+            continue;
+        }
+        merge(
+            out,
+            VersionChange {
+                vendor,
+                from: ApiRef::AccountDefault,
+                to: ApiRef::AccountDefault,
+                why: Why::PinChanged,
+                sdk_changes: Vec::new(),
+                pin_changes: Vec::new(),
+                notes: vec![null_api_version_note(ov)],
+                sources: Vec::new(),
+                sdk_built_for: None,
+                sdk_built_for_unknown: Vec::new(),
+            },
+        );
     }
 }
 
@@ -819,6 +932,8 @@ fn pinned_sdk_changes(
     vendor: Vendor,
     packages: &[Package],
     held: &BTreeMap<&str, BTreeSet<usize>>,
+    null_overrides: &[&NullApiVersion],
+    attached_nulls: &mut [bool],
 ) {
     let mut checked: BTreeSet<&BTreeSet<usize>> = BTreeSet::new();
     for (value, holders) in held {
@@ -830,6 +945,13 @@ fn pinned_sdk_changes(
         }
         let first = checked.insert(holders);
         let version = ApiRef::Version((*value).to_owned());
+        let mut notes = notes_for(&sdks, &version, &version);
+        for (idx, ov) in null_overrides.iter().enumerate() {
+            if package_holding(packages, &ov.path).is_some_and(|p| holders.contains(&p)) {
+                attached_nulls[idx] = true;
+                push_unique_note(&mut notes, null_api_version_note(ov));
+            }
+        }
         merge(
             out,
             VersionChange {
@@ -837,7 +959,7 @@ fn pinned_sdk_changes(
                 from: version.clone(),
                 to: version.clone(),
                 why: Why::PinnedInCode,
-                notes: notes_for(&sdks, &version, &version),
+                notes,
                 sources: sources_for(&sdks),
                 sdk_built_for: if first { built_for_span(&sdks) } else { None },
                 // Releases GitGo has no version for are named even when
@@ -1590,5 +1712,120 @@ mod tests {
         assert!(covers("apps", "apps/b"));
         assert!(!covers("apps/a", "apps/b"));
         assert!(!covers("app", "apps/b"));
+    }
+
+    #[test]
+    fn null_api_version_override_emits_advisory_note_and_sets_account_default() {
+        // Replacing a dated pin with `apiVersion: null as any` moves `to` to AccountDefault
+        // and explains wire requests vs installed SDK types.
+        let replaced = FileChange {
+            path: "src/stripe.ts".into(),
+            base: Some(
+                "import Stripe from 'stripe';\nconst s = new Stripe(k, { apiVersion: '2024-06-20' });\n"
+                    .into(),
+            ),
+            head: Some(
+                "import Stripe from 'stripe';\nconst s = new Stripe(k, { apiVersion: null as any });\n"
+                    .into(),
+            ),
+        };
+        let changes = resolve(&detect(&[replaced]), &[]);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].from, ApiRef::Version("2024-06-20".into()));
+        assert_eq!(changes[0].to, ApiRef::AccountDefault);
+        assert!(
+            changes[0]
+                .notes
+                .iter()
+                .any(|n| n.text.contains("apiVersion: null")
+                    && n.text.contains("Stripe account default")
+                    && n.text.contains("installed SDK")),
+            "{:?}",
+            changes[0].notes
+        );
+
+        // Standalone `apiVersion: null` alongside an SDK upgrade attaches the advisory note.
+        let standalone = FileChange {
+            path: "src/client.ts".into(),
+            base: Some("import Stripe from 'stripe';\nconst s = new Stripe(k);\n".into()),
+            head: Some(
+                "import Stripe from 'stripe';\nconst s = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+        };
+        let with_sdk = resolve(&detect(&[lock("16.0.0", "18.0.0"), standalone]), &[]);
+        assert_eq!(with_sdk.len(), 1);
+        assert!(
+            with_sdk[0]
+                .notes
+                .iter()
+                .any(|n| n.text.contains("`src/client.ts:2`")
+                    && n.text.contains("Stripe account default")
+                    && n.text.contains("installed SDK")),
+            "{:?}",
+            with_sdk[0].notes
+        );
+
+        // Pre-existing unchanged `apiVersion: null` in a touched file must NOT make Detection
+        // non-empty or emit an unattached advisory change.
+        let preexisting = FileChange {
+            path: "src/existing.ts".into(),
+            base: Some(
+                "import Stripe from 'stripe';\nconst s = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+            head: Some(
+                "import Stripe from 'stripe';\n// comment tweak\nconst s = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+        };
+        let det_pre = detect(&[preexisting]);
+        assert!(det_pre.is_empty(), "{det_pre:?}");
+        assert!(resolve(&det_pre, &[]).is_empty());
+
+        // Newly introduced standalone `apiVersion: null` (without pin or SDK change) makes
+        // Detection non-empty and emits an unattached advisory change.
+        let introduced = FileChange {
+            path: "src/new_null.ts".into(),
+            base: Some("import Stripe from 'stripe';\nconst s = new Stripe(k);\n".into()),
+            head: Some(
+                "import Stripe from 'stripe';\nconst s = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+        };
+        let det_new = detect(&[introduced]);
+        assert!(!det_new.is_empty(), "{det_new:?}");
+        let unattached = resolve(&det_new, &[]);
+        assert_eq!(unattached.len(), 1, "{unattached:?}");
+        assert_eq!(unattached[0].from, ApiRef::AccountDefault);
+        assert_eq!(unattached[0].to, ApiRef::AccountDefault);
+
+        // Removing a dated pin while a pre-existing `apiVersion: null` remains in head still
+        // attaches the override and resolves `to` as AccountDefault.
+        let removed_pin_with_existing_null = FileChange {
+            path: "src/mixed.ts".into(),
+            base: Some(
+                "import Stripe from 'stripe';\nconst a = new Stripe(k, { apiVersion: '2024-06-20' });\nconst b = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+            head: Some(
+                "import Stripe from 'stripe';\nconst a = new Stripe(k);\nconst b = new Stripe(k, { apiVersion: null });\n"
+                    .into(),
+            ),
+        };
+        let det_mixed = detect(&[removed_pin_with_existing_null]);
+        assert!(!det_mixed.is_empty());
+        let resolved_mixed = resolve(&det_mixed, &[]);
+        assert_eq!(resolved_mixed.len(), 1, "{resolved_mixed:?}");
+        assert_eq!(resolved_mixed[0].from, ApiRef::Version("2024-06-20".into()));
+        assert_eq!(resolved_mixed[0].to, ApiRef::AccountDefault);
+        assert!(
+            resolved_mixed[0]
+                .notes
+                .iter()
+                .any(|n| n.text.contains("`src/mixed.ts:3`")),
+            "{:?}",
+            resolved_mixed[0].notes
+        );
     }
 }

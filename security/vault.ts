@@ -8,7 +8,22 @@
 // with a base URL a proxy rewrote on the way. The page seals only to a vault key it has pinned.
 // Plain values exist only inside `seal` and are not kept anywhere.
 
-import type { Sealed, VaultKey } from "./agents";
+export interface VaultKey {
+  kid: string;
+  jwk: { kty: "EC"; crv: "P-256"; x: string; y: string };
+  challenge: string;
+  expires_at: string;
+}
+
+export interface Sealed {
+  /** Vault format version; the server reads 2 only. */
+  v: 2;
+  kid: string;
+  epk: { x: string; y: string };
+  salt: string;
+  iv: string;
+  ct: string;
+}
 
 export const VERSION = 2;
 const INFO = new TextEncoder().encode("gitgo/vault/v2");

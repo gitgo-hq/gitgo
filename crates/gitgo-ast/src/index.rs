@@ -1,6 +1,6 @@
 //! SDK call → `OpenAPI` operation resolution.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gitgo_core::{HttpMethod, OperationRef};
 use gitgo_spec::Document;
@@ -91,6 +91,8 @@ pub struct OperationIndex {
     sdk: HashMap<(String, String), OperationRef>,
     /// Webhook event names (`OpenAPI` 3.1 root `webhooks` keys).
     events: BTreeSet<String>,
+    /// Schema names defined under `/components/schemas`.
+    schemas: HashSet<String>,
     /// A description of an API GitGo has no SDK support for was indexed:
     /// calls to it are plain HTTP requests (`fetch`, `axios`, wrappers).
     http: bool,
@@ -177,7 +179,8 @@ impl OperationIndex {
             }
         }
         if let Some(Value::Object(schemas)) = doc.root().pointer("/components/schemas") {
-            for schema in schemas.values() {
+            for (name, schema) in schemas {
+                index.schemas.insert(name.clone());
                 index.add_stripe_operations(schema);
             }
         }
@@ -238,6 +241,7 @@ impl OperationIndex {
             self.sdk.entry(k).or_insert(v);
         }
         self.events.extend(other.events);
+        self.schemas.extend(other.schemas);
         self.http |= other.http;
         for server in other.servers {
             if !self.servers.contains(&server) {
@@ -368,7 +372,51 @@ impl OperationIndex {
 
     /// True when no spec was indexed: calls resolve by convention, unchecked.
     pub fn is_empty(&self) -> bool {
-        self.templates.is_empty() && self.sdk.is_empty() && self.events.is_empty()
+        self.templates.is_empty()
+            && self.sdk.is_empty()
+            && self.events.is_empty()
+            && self.schemas.is_empty()
+    }
+
+    /// Candidate `/components/schemas` names for a Stripe SDK object type name
+    /// (such as `"Stripe.Discount"`, `"Stripe.InvoiceLineItem"`, `"Discount"`,
+    /// or `"Stripe.Checkout.Session"`).
+    pub fn stripe_schema_candidates(type_name: &str) -> Vec<String> {
+        let rest = type_name
+            .strip_prefix("Stripe.")
+            .or_else(|| type_name.strip_prefix("stripe."))
+            .unwrap_or(type_name);
+        if rest.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if rest == "InvoiceLineItem" {
+            out.push("line_item".to_owned());
+            out.push("invoice_line_item".to_owned());
+            return out;
+        }
+        let segments: Vec<String> = rest.split('.').map(to_snake).collect();
+        if segments.iter().any(String::is_empty) {
+            return Vec::new();
+        }
+        let dotted = segments.join(".");
+        out.push(dotted);
+        if segments.len() > 1 {
+            out.push(segments.join("_"));
+        }
+        out
+    }
+
+    /// The `/components/schemas` name of an indexed Stripe object schema
+    /// (including embedded/expandable-only schemas like `Stripe.Discount` or
+    /// `Stripe.InvoiceLineItem` that have no standalone retrieve endpoint).
+    pub fn resolve_stripe_schema(&self, type_name: &str) -> Option<String> {
+        if self.schemas.is_empty() {
+            return None;
+        }
+        Self::stripe_schema_candidates(type_name)
+            .into_iter()
+            .find(|candidate| self.schemas.contains(candidate))
     }
 
     /// True when an indexed spec lists `name` as a webhook event.

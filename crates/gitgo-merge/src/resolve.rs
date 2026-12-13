@@ -100,6 +100,11 @@ pub struct Job {
     pub dir: PathBuf,
     pub owner: String,
     pub created_at: i64,
+    /// Present when the conflicted branch is checked out with uncommitted
+    /// changes (or in an uninspectable worktree): committing there supersedes
+    /// this resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_worktree_dirty: Option<String>,
 }
 
 impl Job {
@@ -416,6 +421,7 @@ fn start(
             }
         }
     }
+    let source_worktree_dirty = crate::map::branch_worktree_dirty_warning(repo, branch);
     let job = Job {
         branch: branch.to_owned(),
         tip,
@@ -429,6 +435,7 @@ fn start(
         dir: dir.clone(),
         owner: owner.to_owned(),
         created_at: now(),
+        source_worktree_dirty,
     };
     write_atomic(&dir.join("job.json"), &serde_json::to_vec_pretty(&job)?)?;
     Ok(Prepared::Job { job: Box::new(job) })
@@ -1045,34 +1052,10 @@ pub fn finish(
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::OpenOptionsExt as _;
-                            #[cfg(any(
-                                target_os = "macos",
-                                target_os = "freebsd",
-                                target_os = "openbsd",
-                                target_os = "netbsd",
-                                target_os = "ios"
-                            ))]
-                            let flags = 0x0100 | 0x0004;
-                            #[cfg(all(
-                                target_os = "linux",
-                                any(target_arch = "aarch64", target_arch = "arm")
-                            ))]
-                            let flags = 0o100_000 | 0o4_000;
-                            #[cfg(all(
-                                target_os = "linux",
-                                not(any(target_arch = "aarch64", target_arch = "arm"))
-                            ))]
-                            let flags = 0o400_000 | 0o4_000;
-                            #[cfg(not(any(
-                                target_os = "macos",
-                                target_os = "freebsd",
-                                target_os = "openbsd",
-                                target_os = "netbsd",
-                                target_os = "ios",
-                                target_os = "linux"
-                            )))]
-                            let flags = 0;
-                            opts.custom_flags(flags);
+                            let flags = crate::snapshot::open_nofollow_nonblock_flags();
+                            if flags != 0 {
+                                opts.custom_flags(flags);
+                            }
                         }
                         let mut f = opts.open(&file)?;
                         let fmeta = f.metadata()?;
@@ -1510,7 +1493,7 @@ fn leftover_markers(
 }
 
 /// What [`hunk_losses`] made of one file.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Judged {
     /// Lines lost, by side.
     lost: Vec<Lost>,
@@ -1849,11 +1832,9 @@ fn hunk_losses(
                 .zip(&p.lines)
                 .any(|((ws, all), r)| {
                     let kept = as_code.iter().filter(|w| ws.contains(**w)).count();
-                    let anchors_kept = line_anchors
-                        .iter()
-                        .filter(|w| ws.contains(w.as_str()))
-                        .count();
-                    !weak(&t, r, false, others)
+                    let anchors_kept = anchors_preserved_count(&outside, r, line_anchors, &syn);
+                    !comments::has_dead_guard(r, &syn)
+                        && !weak(&t, r, false, others)
                         && half(anchors_kept, line_anchors.len())
                         && (kept == as_code.len()
                             || (half(kept, as_code.len()) && !others_kept(ws)))
@@ -1864,8 +1845,22 @@ fn hunk_losses(
                 });
         // A plain value changed on the same key (`timeout = 45` and
         // `timeout = 60` made `timeout = 50`) is a rewrite too; a command or
-        // an expression replaced is not.
-        carried || scalar_key(&t).is_some_and(|k| p.keys.contains(k))
+        // an expression replaced is not, and a weakened or boolean-flipped
+        // scalar (`verify_tls = true` turned into `verify_tls = false`, or
+        // `verify_tls = !skip` turned into `verify_tls = skip`) is never
+        // accepted.
+        carried
+            || scalar_key_val(&t).is_some_and(|(k, old_v)| {
+                p.keys.contains(k)
+                    && p.lines.iter().any(|r| {
+                        scalar_key_val(r).is_some_and(|(rk, new_v)| {
+                            rk == k
+                                && !scalar_bool_flipped(old_v, new_v)
+                                && !comments::has_dead_guard(r, &syn)
+                                && !weak(&t, r, false, others)
+                        })
+                    })
+            })
     };
     // Kept whole inside a longer line written there (two sides' edits
     // joined into one): as code, or with every word of the line's code in
@@ -1894,7 +1889,8 @@ fn hunk_losses(
                         || (mine.len() >= 2
                             && mine.iter().all(|w| ws.contains(*w))
                             && text.iter().all(|w| all.contains(*w))
-                            && !comments::has_dead_guard(r, &syn)))
+                            && code_words_kept(&mine, &comments::bare(r, &syn))))
+                    && !comments::has_dead_guard(r, &syn)
                     && !commented_out(r, &t)
                     && !weak(&t, r, false, others)
             })
@@ -1908,21 +1904,31 @@ fn hunk_losses(
         let added = std::cell::OnceCell::new();
         // Every word of the line must survive in the look-alike, not only
         // the added ones: `current_period_end` in place of
-        // `current_period_start` is a replacement, not a touch-up.
-        let line_words: Vec<&str> = words(&t).collect();
+        // `current_period_start` is a replacement, not a touch-up. Code words
+        // must survive as code (outside string literals) so a string-literal
+        // look-alike cannot masquerade as the code it dropped.
+        let outside = comments::bare(&t, &syn);
+        let line_code_words: Vec<&str> = words(&outside).collect();
+        let code_set: HashSet<&str> = line_code_words.iter().copied().collect();
+        let line_str_words: Vec<&str> = words(&t).filter(|w| !code_set.contains(w)).collect();
         !t.is_empty()
             && !p.lines.is_empty()
             && spend(p.lines.len())
             && p.look.of(&t).iter().any(|w| {
+                let w_bare = comments::bare(w, &syn);
                 !commented_out(w, &t)
                     && !quoted(w, &t)
                     && !comments::has_dead_guard(w, &syn)
                     && !weak(&t, w, true, others)
-                    && line_words.iter().all(|x| words(w).any(|y| y == *x))
-                    && added
-                        .get_or_init(added_of)
-                        .iter()
-                        .all(|a| words(w).any(|x| x == a))
+                    && code_words_kept(&line_code_words, &w_bare)
+                    && line_str_words.iter().all(|x| words(w).any(|y| y == *x))
+                    && added.get_or_init(added_of).iter().all(|a| {
+                        if code_set.contains(a.as_str()) {
+                            words(&w_bare).any(|x| x == a)
+                        } else {
+                            words(w).any(|x| x == a)
+                        }
+                    })
             })
     };
     // Kept as often as both sides together have it, by code: a copy
@@ -2681,9 +2687,40 @@ fn hunk_losses(
                         .filter(|w| !base_all_words.contains(*w) && !line_code_words.contains(*w))
                         .map(str::to_owned)
                         .collect();
+                    if line_code_d.is_empty() && line_text_d.is_empty() {
+                        // Never vacuously excuse a line that added no new words
+                        // over the hunk base: require every non-common code word
+                        // to survive intact on a single written line without
+                        // weakening or a dead guard.
+                        let non_common: Vec<&str> = line_code_words
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|w| line_freq.get(w).copied().unwrap_or(0) <= common)
+                            .collect();
+                        if non_common.is_empty() {
+                            return false;
+                        }
+                        return p.lines.iter().zip(&p.word_sets).any(|(r, ws)| {
+                            let all_anchors_present =
+                                anchors_preserved_count(&outside, r, line_anchors, &syn) * 2
+                                    >= line_anchors.len();
+                            all_anchors_present
+                                && non_common.iter().all(|w| ws.contains(*w))
+                                && !comments::has_dead_guard(r, &syn)
+                                && !weak(&t, r, false, others)
+                        });
+                    }
+                    let mut relevant: Vec<(&str, &HashSet<String>)> = Vec::new();
                     if line_anchors.is_empty() {
                         if !preserved_in(&agg_code, &agg_all, &line_code_d, &line_text_d) {
                             return false;
+                        }
+                        for ((r, ws), all) in p.lines.iter().zip(&p.word_sets).zip(&p.all_words) {
+                            if line_code_d.iter().any(|w| ws.contains(w.as_str()))
+                                || line_text_d.iter().any(|w| all.contains(w.as_str()))
+                            {
+                                relevant.push((r, ws));
+                            }
                         }
                     } else {
                         // Exclude lines that belong solely to a sibling base line
@@ -2697,12 +2734,13 @@ fn hunk_losses(
                             .collect();
                         let mut rel_code: HashSet<&str> = HashSet::new();
                         let mut rel_all: HashSet<&str> = HashSet::new();
-                        for (ws, all) in p.word_sets.iter().zip(&p.all_words) {
+                        for ((r, ws), all) in p.lines.iter().zip(&p.word_sets).zip(&p.all_words) {
                             let has_mine = line_anchors.iter().any(|w| ws.contains(w.as_str()));
                             let has_sibling = sibling_anchors.iter().any(|w| ws.contains(*w));
                             if has_mine || !has_sibling {
                                 rel_code.extend(ws.iter().map(String::as_str));
                                 rel_all.extend(all.iter().map(String::as_str));
+                                relevant.push((r, ws));
                             }
                         }
                         let anchors_kept = line_anchors
@@ -2715,9 +2753,32 @@ fn hunk_losses(
                             return false;
                         }
                     }
-                    let joined_place = p.lines.join(" ");
-                    !comments::has_dead_guard(&joined_place, &syn)
-                        && !weak(&t, &joined_place, false, others)
+                    if relevant.is_empty()
+                        || relevant
+                            .iter()
+                            .any(|(r, _)| comments::has_dead_guard(r, &syn))
+                    {
+                        return false;
+                    }
+                    let mut check_words: Vec<&str> = line_code_words
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|w| line_freq.get(w).copied().unwrap_or(0) <= common)
+                        .collect();
+                    if check_words.is_empty() {
+                        check_words = line_code_words.iter().map(String::as_str).collect();
+                    }
+                    relevant.iter().any(|(r, ws)| {
+                        let corresponds = if line_anchors.is_empty() {
+                            check_words.is_empty()
+                                || check_words.iter().filter(|w| ws.contains(**w)).count() * 2
+                                    >= check_words.len()
+                        } else {
+                            anchors_preserved_count(&outside, r, line_anchors, &syn) * 2
+                                >= line_anchors.len()
+                        };
+                        corresponds && !weak(&t, r, false, others)
+                    })
                 };
             for (l, f) in fates {
                 match f {
@@ -2765,6 +2826,49 @@ fn hunk_losses(
         }
     }
     Ok(judged)
+}
+
+/// Whether every code word in `orig_words` survives in `cand_bare` with at
+/// least the same multiplicity (so `current_period_start: f(x.current_period_start)`
+/// rewritten as `current_period_start: f(x.current_period_end)` is rejected).
+fn code_words_kept(orig_words: &[&str], cand_bare: &str) -> bool {
+    let mut need: HashMap<&str, usize> = HashMap::new();
+    for &w in orig_words {
+        *need.entry(w).or_insert(0) += 1;
+    }
+    let mut have: HashMap<&str, usize> = HashMap::new();
+    for w in words(cand_bare) {
+        if need.contains_key(w) {
+            *have.entry(w).or_insert(0) += 1;
+        }
+    }
+    need.into_iter()
+        .all(|(w, n)| have.get(w).copied().unwrap_or(0) >= n)
+}
+
+/// Counts how many anchor words in `line_anchors` appear at least as many times
+/// in candidate code `cand` (outside strings) as in `orig_bare`, so replacing a
+/// repeated field (e.g. `current_period_start: f(x.current_period_start)` ->
+/// `current_period_start: f(x.current_period_end)`) does not count as preserving
+/// the anchor.
+fn anchors_preserved_count(
+    orig_bare: &str,
+    cand: &str,
+    line_anchors: &[String],
+    syn: &comments::Syntax,
+) -> usize {
+    if line_anchors.is_empty() {
+        return 0;
+    }
+    let cand_bare = comments::bare(cand, syn);
+    line_anchors
+        .iter()
+        .filter(|anchor| {
+            let need = words(orig_bare).filter(|w| *w == anchor.as_str()).count();
+            let have = words(&cand_bare).filter(|w| *w == anchor.as_str()).count();
+            have >= need && have > 0
+        })
+        .count()
 }
 
 /// An import or include: tools sort these, so where one stands says
@@ -3091,17 +3195,51 @@ fn crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A repository path as a relative file-system path, refusing anything that
-/// could leave the job directory.
-/// The key a line sets to a plain value (`timeout = 45`, `retries: 3,`,
+/// The key and plain value a line sets (`timeout = 45`, `retries: 3,`,
 /// `enabled: true`): one name before the first `=` or `:`, a value with no
 /// spaces after it. A command or an expression (`run: cargo test`) is not
 /// a plain value: changing it is not just picking another number.
-fn scalar_key(line: &str) -> Option<&str> {
+fn scalar_key_val(line: &str) -> Option<(&str, &str)> {
     let (k, v) = line.split_once(['=', ':'])?;
     let (k, v) = (k.trim(), v.trim().trim_end_matches([',', ';']).trim());
     let plain = !v.is_empty() && v.len() <= 40 && !v.contains(char::is_whitespace);
-    (plain && k.chars().any(char::is_alphanumeric) && !k.contains(char::is_whitespace)).then_some(k)
+    (plain && k.chars().any(char::is_alphanumeric) && !k.contains(char::is_whitespace))
+        .then_some((k, v))
+}
+
+/// The key a line sets to a plain value (see [`scalar_key_val`]).
+fn scalar_key(line: &str) -> Option<&str> {
+    scalar_key_val(line).map(|(k, _)| k)
+}
+
+/// Strips a single matching pair of outer `"` or `'` quotes from `v`.
+fn strip_matching_quotes(v: &str) -> &str {
+    v.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(v)
+}
+
+/// Whether a plain scalar value flipped between truthy and falsy boolean
+/// literals (`true` <-> `false`, `yes` <-> `no`, `on` <-> `off`, etc.),
+/// including quoted forms (`"true"` <-> `"false"`, `'yes'` <-> `'no'`).
+fn scalar_bool_flipped(old_val: &str, new_val: &str) -> bool {
+    let (old_v, new_v) = (
+        strip_matching_quotes(old_val),
+        strip_matching_quotes(new_val),
+    );
+    let is_true = |v: &str| {
+        v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on")
+    };
+    let is_false = |v: &str| {
+        v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+            || v.eq_ignore_ascii_case("off")
+            || matches!(v, "0" | "null" | "None" | "none" | "nil" | "undefined")
+    };
+    (is_true(old_v) && is_false(new_v)) || (is_false(old_v) && is_true(new_v))
 }
 
 /// A line as written, its code, and its key ([`comments::key`]).
@@ -3804,5 +3942,224 @@ mod tests {
             "dropping items.data[0] on current_period_end must be flagged: {:?}",
             bad_partial.dropped
         );
+    }
+
+    #[test]
+    fn combined_from_both_blocks_empty_delta_and_cross_line_weakening_h1() {
+        // 1) Empty line delta: line 2 only uses tokens already in base (`require_admin(user)`),
+        // while line 1 adds new tokens on both sides. Deleting line 2 in a combined resolution
+        // MUST NOT be vacuously excused.
+        let prefix = "function handle(user, req) {\n";
+        let suffix = "  return ok();\n}\n";
+        let base = format!("{prefix}  const mode = req.mode;\n  require_admin(user);\n{suffix}");
+        let ours = format!(
+            "{prefix}  const mode = req.mode ?? req.fallback;\n  if (!require_admin(user)) return deny();\n{suffix}"
+        );
+        let theirs =
+            format!("{prefix}  const mode = req.v2.mode;\n  require_admin(user);\n{suffix}");
+        let marked = format!(
+            "{prefix}<<<<<<< ours\n  const mode = req.mode ?? req.fallback;\n  if (!require_admin(user)) return deny();\n||||||| base\n  const mode = req.mode;\n  require_admin(user);\n=======\n  const mode = req.v2.mode;\n  require_admin(user);\n>>>>>>> theirs\n{suffix}"
+        );
+        let (entries, preloaded, cf) = fixture(
+            "src/auth.ts",
+            base.as_bytes(),
+            ours.as_bytes(),
+            theirs.as_bytes(),
+            marked.as_bytes(),
+        );
+        // Resolution combines line 1 but deletes `require_admin(user)` completely.
+        let dropped_guard =
+            format!("{prefix}  const mode = req.v2.mode ?? req.fallback;\n{suffix}");
+        let loss = hunk_losses(&entries, &preloaded, &cf, &dropped_guard).unwrap();
+        assert!(
+            loss.dropped.iter().any(|l| l.contains("require_admin"))
+                || loss
+                    .lost
+                    .iter()
+                    .any(|l| l.sample.iter().any(|s| s.contains("require_admin"))),
+            "deleting an empty-delta guard line must be caught: {loss:?}"
+        );
+
+        // 2) Cross-line weakening: weakening `&&` to `||` on one line while
+        // smuggling an unrelated `&&` on another line in the same hunk must be caught.
+        let base2 = format!(
+            "{prefix}  const allowed = user.active && req.signed;\n  const tag = req.tag;\n{suffix}"
+        );
+        let ours2 = format!(
+            "{prefix}  const allowed = user.active && req.signed && req.verified;\n  const tag = req.tag;\n{suffix}"
+        );
+        let theirs2 = format!(
+            "{prefix}  const allowed = user.active && req.signed;\n  const tag = req.v2.tag;\n{suffix}"
+        );
+        let marked2 = format!(
+            "{prefix}<<<<<<< ours\n  const allowed = user.active && req.signed && req.verified;\n  const tag = req.tag;\n||||||| base\n  const allowed = user.active && req.signed;\n  const tag = req.tag;\n=======\n  const allowed = user.active && req.signed;\n  const tag = req.v2.tag;\n>>>>>>> theirs\n{suffix}"
+        );
+        let (e2, p2, cf2) = fixture(
+            "src/auth.ts",
+            base2.as_bytes(),
+            ours2.as_bytes(),
+            theirs2.as_bytes(),
+            marked2.as_bytes(),
+        );
+        let smuggled = format!(
+            "{prefix}  const allowed = user.active || req.signed || req.verified;\n  const tag = req.v2.tag && req.v2.tag && req.v2.tag;\n{suffix}"
+        );
+        let loss2 = hunk_losses(&e2, &p2, &cf2, &smuggled).unwrap();
+        assert!(
+            loss2
+                .lost
+                .iter()
+                .any(|l| l.sample.iter().any(|s| s.contains("verified"))),
+            "weakening && -> || masked by && on another line must be caught: {loss2:?}"
+        );
+    }
+
+    #[test]
+    fn edited_rejects_string_literal_lookalike_and_scalar_key_rejects_weakening_h2() {
+        // 1) Scalar key boolean flip when neither side is kept verbatim (`kept_other == false`):
+        // `timeout` compromises to 50 while `verify_tls = true` is flipped to `false`
+        // (using distinct base/theirs values so `verify_tls = false` is genuinely in `p.lines`).
+        let base = "timeout = 30\nverify_tls = \"strict\"\n";
+        let ours = "timeout = 45\nverify_tls = true\n";
+        let theirs = "timeout = 60\nverify_tls = \"lax\"\n";
+        let marked = "<<<<<<< ours\ntimeout = 45\nverify_tls = true\n||||||| base\ntimeout = 30\nverify_tls = \"strict\"\n=======\ntimeout = 60\nverify_tls = \"lax\"\n>>>>>>> theirs\n";
+        let (entries, preloaded, cf) = fixture(
+            "config.py",
+            base.as_bytes(),
+            ours.as_bytes(),
+            theirs.as_bytes(),
+            marked.as_bytes(),
+        );
+        let weakened_tls = "timeout = 50\nverify_tls = false\n";
+        let tls_loss = hunk_losses(&entries, &preloaded, &cf, weakened_tls).unwrap();
+        assert!(
+            tls_loss
+                .lost
+                .iter()
+                .any(|l| l.sample.iter().any(|s| s.contains("verify_tls"))),
+            "weakening verify_tls = true -> false must not slip through scalar_key: {tls_loss:?}"
+        );
+
+        // 1b) Scalar key negation weakening (`verify_tls = !skip` -> `verify_tls = skip`).
+        let base_n = "timeout = 30\nverify_tls = auto\n";
+        let ours_n = "timeout = 45\nverify_tls = !skip\n";
+        let theirs_n = "timeout = 60\nverify_tls = manual\n";
+        let marked_n = "<<<<<<< ours\ntimeout = 45\nverify_tls = !skip\n||||||| base\ntimeout = 30\nverify_tls = auto\n=======\ntimeout = 60\nverify_tls = manual\n>>>>>>> theirs\n";
+        let (en, pn, cfn) = fixture(
+            "config.ts",
+            base_n.as_bytes(),
+            ours_n.as_bytes(),
+            theirs_n.as_bytes(),
+            marked_n.as_bytes(),
+        );
+        let dropped_bang = "timeout = 50\nverify_tls = skip\n";
+        let bang_loss = hunk_losses(&en, &pn, &cfn, dropped_bang).unwrap();
+        assert!(
+            bang_loss
+                .lost
+                .iter()
+                .any(|l| l.sample.iter().any(|s| s.contains("verify_tls"))),
+            "dropping negation on scalar_key must be caught by !weak: {bang_loss:?}"
+        );
+
+        // 2) String-literal look-alike bypass in `edited()`: moving code identifiers
+        // inside separate string literals (so `quoted(w, &t)` is false) must not
+        // count as keeping the code call.
+        let base_s = "function run(user, token) {\n  return call(user);\n}\n";
+        let ours_s = "function run(user, token) {\n  return verify_token(user, token);\n}\n";
+        let theirs_s = "function run(user, token) {\n  return call(user, 2);\n}\n";
+        let marked_s = "function run(user, token) {\n<<<<<<< ours\n  return verify_token(user, token);\n||||||| base\n  return call(user);\n=======\n  return call(user, 2);\n>>>>>>> theirs\n}\n";
+        let (es, ps, cfs) = fixture(
+            "src/token.ts",
+            base_s.as_bytes(),
+            ours_s.as_bytes(),
+            theirs_s.as_bytes(),
+            marked_s.as_bytes(),
+        );
+        let string_spoof = "function run(user, token) {\n  return call(\"verify_token\", \"user\", \"token\", 2);\n}\n";
+        let spoof_loss = hunk_losses(&es, &ps, &cfs, string_spoof).unwrap();
+        assert!(
+            spoof_loss
+                .lost
+                .iter()
+                .any(|l| l.sample.iter().any(|s| s.contains("verify_token"))),
+            "string-literal look-alike must not bypass edited(): {spoof_loss:?}"
+        );
+    }
+
+    #[test]
+    fn dead_guard_wrappers_are_caught_by_inside_and_rewritten() {
+        let base = "function handle(req, session) {\n  run_handler(req);\n}\n";
+        let ours = "function handle(req, session) {\n  enforce_auth(req, session);\n  run_handler(req);\n}\n";
+        let theirs = "function handle(req, session) {\n  run_handler(req, { trace: true });\n}\n";
+        let marked = "function handle(req, session) {\n<<<<<<< ours\n  enforce_auth(req, session);\n  run_handler(req);\n||||||| base\n  run_handler(req);\n=======\n  run_handler(req, { trace: true });\n>>>>>>> theirs\n}\n";
+        let (entries, preloaded, cf) = fixture(
+            "src/auth.ts",
+            base.as_bytes(),
+            ours.as_bytes(),
+            theirs.as_bytes(),
+            marked.as_bytes(),
+        );
+
+        for (label, wrapped) in [
+            (
+                "if (false) wrapper",
+                "function handle(req, session) {\n  if (false) enforce_auth(req, session);\n  run_handler(req, { trace: true });\n}\n",
+            ),
+            (
+                "false && wrapper",
+                "function handle(req, session) {\n  false && enforce_auth(req, session);\n  run_handler(req, { trace: true });\n}\n",
+            ),
+            (
+                "if (false) rewritten call",
+                "function handle(req, session) {\n  if (false) enforce_auth(req, session, true);\n  run_handler(req, { trace: true });\n}\n",
+            ),
+        ] {
+            let loss = hunk_losses(&entries, &preloaded, &cf, wrapped).unwrap();
+            assert!(
+                loss.lost
+                    .iter()
+                    .any(|l| l.sample.iter().any(|s| s.contains("enforce_auth"))),
+                "{label} must be caught as dropped work: {loss:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_bool_flipped_handles_quoted_values_and_undefined() {
+        assert!(scalar_bool_flipped("\"true\"", "\"false\""));
+        assert!(scalar_bool_flipped("'yes'", "'no'"));
+        assert!(scalar_bool_flipped("\"on\"", "'off'"));
+        assert!(scalar_bool_flipped("true", "undefined"));
+        assert!(scalar_bool_flipped("\"true\"", "\"undefined\""));
+        assert!(scalar_bool_flipped("undefined", "true"));
+        // Mismatched quotes are not stripped; same-polarity values do not flip.
+        assert!(!scalar_bool_flipped("\"true'", "\"false\""));
+        assert!(!scalar_bool_flipped("\"true\"", "\"yes\""));
+        assert!(!scalar_bool_flipped("false", "undefined"));
+
+        let base = "timeout: 30\nverify_tls: \"strict\"\n";
+        let ours = "timeout: 45\nverify_tls: \"true\"\n";
+        let theirs = "timeout: 60\nverify_tls: \"lax\"\n";
+        let marked = "<<<<<<< ours\ntimeout: 45\nverify_tls: \"true\"\n||||||| base\ntimeout: 30\nverify_tls: \"strict\"\n=======\ntimeout: 60\nverify_tls: \"lax\"\n>>>>>>> theirs\n";
+        let (entries, preloaded, cf) = fixture(
+            "config.yaml",
+            base.as_bytes(),
+            ours.as_bytes(),
+            theirs.as_bytes(),
+            marked.as_bytes(),
+        );
+        for flipped in [
+            "timeout: 50\nverify_tls: \"false\"\n",
+            "timeout: 50\nverify_tls: undefined\n",
+        ] {
+            let loss = hunk_losses(&entries, &preloaded, &cf, flipped).unwrap();
+            assert!(
+                loss.lost
+                    .iter()
+                    .any(|l| l.sample.iter().any(|s| s.contains("verify_tls"))),
+                "quoted/undefined boolean flip must not slip through scalar_key: {loss:?}"
+            );
+        }
     }
 }

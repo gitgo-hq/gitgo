@@ -383,13 +383,15 @@ pub(crate) enum Handle {
     ShopifyAdmin,
     /// Supabase JS/TS client (`createClient`, `createServerClient`, etc.).
     SupabaseClient,
+    /// The Python `supabase` module (`supabase.create_client(...)`).
+    SupabaseModule,
 }
 
 impl Handle {
     pub(crate) const fn vendor(self) -> &'static str {
         match self {
             Self::StripeClient | Self::StripeModule => "stripe",
-            Self::SupabaseClient => "supabase",
+            Self::SupabaseClient | Self::SupabaseModule => "supabase",
             _ => "shopify",
         }
     }
@@ -437,6 +439,9 @@ pub(crate) enum Export {
     Value(Binding),
     /// A function that returns the SDK object.
     Factory(Binding),
+    /// A function whose return type annotation names a Stripe object
+    /// (`(): Promise<Stripe.Subscription>`).
+    ObjectFactory(ReturnObject),
     /// A TypeScript type alias or interface that names Stripe object types.
     Type(TypeExport),
 }
@@ -449,6 +454,10 @@ pub(crate) enum TypeExport {
     /// `export interface Props { invoice: Stripe.Invoice }`: the
     /// properties typed as Stripe objects.
     Members(Vec<(String, ObjectType)>),
+    /// `export type Expanded<T, K> = Omit<T, K> & { ... }` or
+    /// `export type Nullable<T> = T | null`: a generic type alias whose first
+    /// type parameter's fields remain readable on the result.
+    KeepsFirst,
 }
 
 /// A Stripe object type a value is declared as.
@@ -460,7 +469,27 @@ pub(crate) struct ObjectType {
     pub(crate) array: bool,
 }
 
+/// A Stripe object type a function or method declares as its return type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReturnObject {
+    pub(crate) object: ObjectType,
+    /// Wrapped in `Promise<...>` / `PromiseLike<...>`: callers read fields
+    /// only after `await` or `.then(...)`.
+    pub(crate) promise: bool,
+}
+
 pub(crate) type Exports = HashMap<String, Export>;
+
+/// True when `exports` should activate importers that do not mention a vendor
+/// themselves. A module exporting only generic helper aliases
+/// ([`TypeExport::KeepsFirst`]) is commonly imported across an entire repo;
+/// waking inactive importers would fan out to unrelated files, whereas already
+/// active importers still re-run and resolve its aliases cleanly.
+pub(crate) fn wakes_inactive_importers(exports: &Exports) -> bool {
+    exports
+        .values()
+        .any(|e| !matches!(e, Export::Type(TypeExport::KeepsFirst)))
+}
 
 /// The repository's own modules: which source files the scan found and
 /// what SDK objects they export. One per scan, so it also holds the

@@ -4,6 +4,31 @@ Self-maintaining APIs. Verified upgrade PRs before prod breaks.
 
 All notable changes to GitGo are documented here.
 
+## Unreleased
+
+### Repository Lifecycle & Account Sync
+- Removing or disconnecting a repository now immediately clears its findings, scans, security patterns, commits, code areas, active approvals, and inbox activity across the entire workspace, assistant, and MCP tools.
+- Reconnecting a previously removed repository starts cleanly with fresh inventory, dependency links, and vulnerability scans without stale results or duplicate findings.
+- Renamed repositories automatically update across security findings, commits, code areas, and workspace filters.
+- Dashboard views (Security, Scans, Commits, Vendors, and Assistant) now refresh cleanly and clear stale repository filters as soon as a repository or integration is removed.
+
+### CLI & MCP
+- `gitgo merge map` (and `gitgo merge status`) now inspects linked worktrees, surfaces uncommitted changes on each branch, highlights detached worktrees with orphaned commits not on any branch, and prioritizes live cross-worktree file and hunk overlaps.
+- `gitgo merge train` and `gitgo merge ship` now protect uncommitted edits in linked worktrees by deferring dirty branches by default (with `--allow-dirty-branches` to opt in), surface detached worktrees with unmerged work, and report accurately when `--dry-run` would park instead of moving the target branch.
+- `gitgo check` now supports `--api --specs`, reports unreadable lockfiles, version jumps, and lockfile line numbers, and supports scoped `[[security.allow]]` exceptions in `.gitgo/config.toml`.
+- `gitgo bump` now supports `--require-checked` (exiting non-zero when API impact could not be verified), caches spec lookups, summarizes multi-file API version pin changes cleanly, flags unpinned `apiVersion: null` overrides with advisory guidance, and clearly indicates when older base versions require `--specs`.
+- `gitgo ship --json` now returns a structured JSON refusal summary (including the updated target revision) when pulled repository configuration changes check commands.
+- `gitgo merge --dry-run` now clearly reports any configured repository checks skipped during a dry run in both text and `--json` output.
+- `gitgo doctor` now reports linked worktree health (uncommitted worktrees, orphaned detached commits, and active overlaps), validates configured check commands, checks local pre-commit hook configuration, detects Windsurf MCP setups, flags repo-committed or placeholder keys and mismatched server URLs, and verifies installed `gitgo-mcp` binary versions.
+- `gitgo auth status` now preserves server mismatch and placeholder key guidance even when disconnected and displays per-client server URLs accurately.
+- The `gitgo_repos` MCP tool now accepts `owner/name` repository identifiers (with ambiguity protection) across `disconnect`, `insight`, and `scan`, and `gitgo_merge_train` / `gitgo_merge_ship` support `allow_dirty_branches`.
+
+### Security & Reliability
+- Added pull-request dependency bump and security advisory summaries, multi-language hosted scanning for vendor upgrades, and improved five-severity open-findings and vendor usage views in the dashboard.
+- Hardened SQL migration checks with opt-in custom migration directory and row-level security helper settings in `.gitgo/config.toml`.
+- Strengthened pull-request, secret, linked-worktree, and dependency scanning across the CLI, GitHub Action, and cloud checks.
+- Improved background scan, upgrade PR, and notification reliability under high concurrency, retries, and graceful restarts.
+
 ## v1.1.1 — 2026-12-09
 
 ### Attribution & Co-Authoring

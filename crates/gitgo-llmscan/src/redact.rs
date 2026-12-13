@@ -34,6 +34,7 @@ const PREFIXES: &[&str] = &[
     "ASIA",
     "ABSK",
     "AIza",
+    "re_",
     "SG.",
     "sq0atp-",
     "sq0csp-",
@@ -55,6 +56,7 @@ const PREFIXES: &[&str] = &[
     "lin_api_",
     "sbp_",
     "ATATT",
+    "cfut_",
     "gsk_",
     "xai-",
     "hvs.",
@@ -83,6 +85,8 @@ const LONG_PREFIXES: &[(&str, usize)] = &[
     ("glc_", 32),
     ("glsa_", 32),
     ("ABSK", 24),
+    ("re_", 24),
+    ("cfut_", 24),
 ];
 
 /// Unambiguous high-specificity vendor prefixes whose random secrets may
@@ -104,6 +108,7 @@ const NO_DIGIT_PREFIXES: &[&str] = &[
     "sk-proj-",
     "AGE-SECRET-KEY-1",
     "ABSK",
+    "cfut_",
 ];
 
 /// Shortest token after a [`NO_DIGIT_PREFIXES`] prefix with no digit, so
@@ -117,6 +122,10 @@ const BASE64_PREFIXES: &[&str] = &["whsec_", "ABSK", "EAAA", "glc_"];
 /// Maximum body lines masked after a private-key header, so a header whose
 /// block never ends can never wipe the rest of a file to EOF.
 const MAX_PEM_BLOCK_LINES: usize = 256;
+
+/// Maximum pre-body preamble lines (armored headers, blank/empty-string lines,
+/// or comment lines) allowed to keep a [`Pem::Soft`] block alive.
+const MAX_PEM_SOFT_PRE_BODY_LINES: usize = 8;
 
 /// A run of this many base64 characters on a line is key body.
 const PEM_BODY_RUN: usize = 40;
@@ -177,10 +186,53 @@ enum Pem {
     },
     /// After a header in a string that closes on its line, or in prose:
     /// lines that look like key body, at most `left` more. `body`: one did.
+    /// `pre_body`: remaining preamble lines allowed before key body starts.
     Soft {
         left: usize,
         body: bool,
+        pre_body: usize,
     },
+}
+
+fn is_pgp_armored_header_line(body: &str) -> bool {
+    body.contains("Version:")
+        || body.contains("Comment:")
+        || body.contains("Hash:")
+        || body.contains("Charset:")
+}
+
+fn is_pem_blank_or_empty_string_line(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let s = trimmed.trim_end_matches([',', ';', '+', '.', ')', '\\', ' ', '\t']);
+    let Some(q_off) = string_literal_quote_offset(s) else {
+        return false;
+    };
+    let quoted = s[q_off..].trim_end_matches('#');
+    let mut inner = quoted.trim_matches(QUOTES);
+    if inner.len() == quoted.len() {
+        return false;
+    }
+    while let Some(rest) = inner
+        .strip_suffix("\\n")
+        .or_else(|| inner.strip_suffix("\\r"))
+    {
+        inner = rest;
+    }
+    inner.trim().is_empty()
+}
+
+fn is_pem_comment_line(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("--")
+        || trimmed.starts_with(';')
+        || trimmed.starts_with("<!--")
 }
 
 /// True when `body` is masked as part of a private key, given the block
@@ -199,28 +251,76 @@ fn pem_line(body: &str, pem: &mut Pem) -> bool {
             };
             true
         }
-        Pem::Soft { left, body: seen } if left > 0 => {
+        Pem::Soft {
+            left,
+            body: seen,
+            pre_body,
+        } if left > 0 => {
             let end = body.contains("-----END");
             let key = base64_run(body) >= PEM_BODY_RUN
                 || body.contains("Proc-Type:")
                 || body.contains("DEK-Info:")
                 || (seen && pem_tail(body));
-            *pem = if key && !end {
-                Pem::Soft {
+            if key {
+                *pem = if end {
+                    Pem::Off
+                } else {
+                    Pem::Soft {
+                        left: left - 1,
+                        body: true,
+                        pre_body: 0,
+                    }
+                };
+                return true;
+            }
+            if end {
+                *pem = Pem::Off;
+                // An `-----END` straight after a bare header constant holds no key.
+                return seen;
+            }
+            if !seen
+                && pre_body > 0
+                && (is_pgp_armored_header_line(body)
+                    || is_pem_blank_or_empty_string_line(body)
+                    || is_pem_comment_line(body))
+            {
+                *pem = Pem::Soft {
                     left: left - 1,
-                    body: true,
-                }
-            } else {
-                Pem::Off
-            };
-            // An `-----END` straight after a bare header constant holds no key.
-            key || (end && seen)
+                    body: false,
+                    pre_body: pre_body - 1,
+                };
+                return false;
+            }
+            *pem = Pem::Off;
+            false
         }
         _ => {
             *pem = Pem::Off;
             false
         }
     }
+}
+
+fn has_unclosed_quote(prefix: &str, quote: u8) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') && !stray_quote(prefix, i) {
+            in_quote = Some(b);
+        }
+        i += 1;
+    }
+    in_quote == Some(quote)
 }
 
 /// For a line with a private-key header: whether the line is masked, and
@@ -240,13 +340,29 @@ fn pem_header(body: &str) -> Option<(bool, Pem)> {
         u8::try_from(q).is_ok_and(|q| closing_quote(body, end - 1, q, false).is_some())
     } else {
         let rest = body[end..].trim_start();
-        !key_body && !rest.is_empty() && !rest.starts_with(['\\', '<', '%', '&', '"', '\'', '`'])
+        if let Some(q) = rest
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|b| matches!(b, b'"' | b'\'' | b'`'))
+        {
+            !key_body && has_unclosed_quote(&body[..start], q)
+        } else {
+            !key_body
+                && !rest.is_empty()
+                && !rest.starts_with(['\\', '<', '%', '&', '"', '\'', '`'])
+        }
     };
     let mask = !soft || key_body || body[first_end..].contains("-----END");
     let next = if soft {
         Pem::Soft {
             left: MAX_PEM_BLOCK_LINES,
             body: key_body,
+            pre_body: if key_body {
+                0
+            } else {
+                MAX_PEM_SOFT_PRE_BODY_LINES
+            },
         }
     } else {
         Pem::Strict {
@@ -341,19 +457,6 @@ fn strip_trailing_open_quote(prefix: &str) -> (&str, Option<char>) {
         return (strip_trailing_py_string_prefix(rest), Some('\''));
     }
     if let Some(rest) = prefix.strip_suffix('"') {
-        let no_hashes = rest.trim_end_matches('#');
-        if no_hashes.len() < rest.len()
-            && let Some(before_r) = no_hashes.strip_suffix('r')
-        {
-            let before_raw = before_r.strip_suffix(['b', 'c']).unwrap_or(before_r);
-            if before_raw
-                .chars()
-                .next_back()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-            {
-                return (before_raw, Some('"'));
-            }
-        }
         return (strip_trailing_py_string_prefix(rest), Some('"'));
     }
     if let Some(rest) = prefix.strip_suffix('\'') {
@@ -372,14 +475,37 @@ fn is_py_string_prefix_2(a: u8, b: u8) -> bool {
     )
 }
 
+fn rust_raw_string_quote_offset(bytes: &[u8]) -> Option<usize> {
+    let r_pos = match bytes.first()? {
+        b'r' => 0,
+        b'b' | b'c' if bytes.get(1) == Some(&b'r') => 1,
+        _ => return None,
+    };
+    let mut i = r_pos + 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'"') && (hashes > 0 || r_pos == 1) {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 /// Returns the byte length of an optional Python string prefix (`r`, `b`, `f`,
-/// `u`, `rb`, `br`, `rf`, `fr`, case-insensitive) before an opening quote in
-/// `s`, or `None` if `s` does not start with a string literal.
+/// `u`, `rb`, `br`, `rf`, `fr`, case-insensitive) or Rust raw string prefix
+/// (`r#+`, `br#+`, `cr#+`, `cr`) before an opening quote in `s`, or `None` if
+/// `s` does not start with a string literal.
 fn string_literal_quote_offset(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let is_quote = |b: u8| matches!(b, b'"' | b'\'' | b'`');
     if bytes.first().copied().is_some_and(is_quote) {
         return Some(0);
+    }
+    if let Some(off) = rust_raw_string_quote_offset(bytes) {
+        return Some(off);
     }
     if bytes.len() >= 3 && is_py_string_prefix_2(bytes[0], bytes[1]) && is_quote(bytes[2]) {
         return Some(2);
@@ -394,8 +520,30 @@ fn string_literal_quote_offset(s: &str) -> Option<usize> {
 }
 
 /// Strips a standalone trailing Python string prefix (`r`, `b`, `f`, `u`, `rb`,
-/// `br`, `rf`, `fr`, case-insensitive) right before an opening quote.
+/// `br`, `rf`, `fr`, case-insensitive) or Rust raw string prefix (`r#+`,
+/// `br#+`, `cr#+`, `cr`) right before an opening quote.
 fn strip_trailing_py_string_prefix(s: &str) -> &str {
+    let no_hashes = s.trim_end_matches('#');
+    if no_hashes.len() < s.len()
+        && let Some(before_r) = no_hashes.strip_suffix('r')
+    {
+        let before_raw = before_r.strip_suffix(['b', 'c']).unwrap_or(before_r);
+        if before_raw
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        {
+            return before_raw;
+        }
+    }
+    if let Some(before_cr) = s.strip_suffix("cr")
+        && before_cr
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    {
+        return before_cr;
+    }
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && is_py_string_prefix_2(bytes[bytes.len() - 2], bytes[bytes.len() - 1]) {
         let before = bytes.len() - 2;
@@ -1418,7 +1566,8 @@ fn stray_quote(line: &str, open: usize) -> bool {
     if word.is_empty() {
         return false;
     }
-    let prefix = word.len() <= 2 && word.chars().all(|c| "rbfuRBFU".contains(c));
+    let prefix = (word.len() <= 2 && word.chars().all(|c| "rbfuRBFU".contains(c)))
+        || (line.as_bytes()[open] == b'"' && matches!(word, "c" | "cr"));
     !prefix
 }
 
@@ -2817,5 +2966,104 @@ other = 1";
         }
         let src = format!("k = {}{}", "ghs_", "AbCdEfGhIjKlMnOpQrSt");
         assert_eq!(redact(&src), "k = [redacted]");
+    }
+
+    #[test]
+    fn prefixed_single_line_pem_string_stays_soft_and_does_not_wipe_code() {
+        let begin = "-----BEGIN ";
+        let priv_key = "PRIVATE KEY-----";
+        for src in [
+            format!("const msg = \"expected {begin}{priv_key}\";\nlet ok = 1;\nfn keep() {{}}"),
+            format!("let pat = r#\"^{begin}RSA {priv_key}\"#;\nlet ok = 2;"),
+            format!("const t = `prefix {begin}{priv_key}`;\nconst after = true;"),
+            format!("// don't drop \"expected {begin}{priv_key}\"\nlet ok = 3;"),
+        ] {
+            assert_eq!(redact(&src), src, "wiped following code: {src}");
+        }
+    }
+
+    #[test]
+    fn quoted_pgp_array_with_armored_headers_blanks_and_comments_redacts_body() {
+        let body = "QUJDREVG".repeat(8);
+        let src = format!(
+            "PGP = [\n\
+             \x20   \"-----BEGIN {}-----\",\n\
+             \x20   \"Version: GnuPG v2\",\n\
+             \x20   \"Comment: demo key\",\n\
+             \x20   \"Hash: SHA256\",\n\
+             \x20   \"Charset: UTF-8\",\n\
+             \x20   # body follows\n\
+             \x20   \"\",\n\
+             \x20   \"{body}\",\n\
+             \x20   \"=abcd\",\n\
+             \x20   \"-----END {}-----\",\n\
+             ]\n\
+             after = 1",
+            "PGP PRIVATE KEY BLOCK", "PGP PRIVATE KEY BLOCK"
+        );
+        let out = redact(&src);
+        assert!(!out.contains(&body), "PGP key body leaked: {out}");
+        assert!(!out.contains("=abcd"), "PGP checksum tail leaked: {out}");
+        assert!(out.contains("after = 1"), "trailing code lost: {out}");
+
+        // More than 8 pre-body lines expires `Pem::Soft` so distant base64 is not falsely hit.
+        let mut too_far = format!("const H = \"-----BEGIN {} KEY-----\";\n", "RSA PRIVATE");
+        for _ in 0..9 {
+            too_far.push_str("// comment\n");
+        }
+        too_far.push_str("const DATA = \"");
+        too_far.push_str(&body);
+        too_far.push_str("\";\n");
+        assert_eq!(redact(&too_far), too_far);
+    }
+
+    #[test]
+    fn masks_resend_re_and_cloudflare_cfut_prefixes() {
+        let resend = format!("const k = \"{}{}\";", "re_", "AbCdEf1234567890GhIjKlMnOpQr");
+        assert_eq!(redact(&resend), "const k = \"[redacted]\";");
+        // Digitless `re_` identifier and short `re_` token stay unmasked.
+        let re_ident = "const re_abcdefghijklmnopqrstuvwxyz = 1;";
+        assert_eq!(redact(re_ident), re_ident);
+        assert_eq!(
+            redact("const k = \"re_short1234\";"),
+            "const k = \"re_short1234\";"
+        );
+
+        let cfut_digits = format!(
+            "const c = \"{}{}\";",
+            "cfut_", "AbCdEf1234567890GhIjKlMnOpQr"
+        );
+        assert_eq!(redact(&cfut_digits), "const c = \"[redacted]\";");
+        let cfut_alpha = format!("const c = \"{}{}\";", "cfut_", "AbCdEfGhIjKlMnOpQrStUvWxYz");
+        assert_eq!(redact(&cfut_alpha), "const c = \"[redacted]\";");
+        assert_eq!(
+            redact("const c = \"cfut_short123\";"),
+            "const c = \"cfut_short123\";"
+        );
+    }
+
+    #[test]
+    fn rust_raw_string_prefixes_are_masked_inline_and_multiline() {
+        assert_eq!(
+            redact("let db_password = r#\"hunter22\"#;"),
+            "let db_password = r#\"[redacted]\"#;"
+        );
+        assert_eq!(
+            redact("let api_secret = br##\"s3cr3t99\"##;"),
+            "let api_secret = br##\"[redacted]\"##;"
+        );
+        assert_eq!(
+            redact("let token = cr#\"tok998877\"#;"),
+            "let token = cr#\"[redacted]\"#;"
+        );
+        let multiline = "\
+const API_SECRET =
+    r#\"f3a9c2e1d4b5a697\"#;
+const OK = 1;";
+        let want = "\
+const API_SECRET =
+    r#\"[redacted]\"#;
+const OK = 1;";
+        assert_eq!(redact(multiline), want);
     }
 }

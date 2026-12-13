@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::detect::{
     MAX_FOLLOW_STEPS, MAX_TREE_DEPTH, MAX_TREE_WIDTH, Modules, TreeLimit, detect_parsed,
-    local_imports, module_exports,
+    local_imports, module_exports, wakes_inactive_importers,
 };
 use crate::index::OperationIndex;
 use crate::matcher::{ImpactMatcher, Impacts, MAX_FILE_IMPACTS, MatchOptions, sort_impacts};
@@ -44,6 +44,12 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Rounds of export propagation: a client re-exported through this many
 /// modules in a row still resolves.
 const MAX_EXPORT_ROUNDS: usize = 32;
+
+/// Local JS/TS import hops pulled backwards from vendor-active files so
+/// vendor-free type utility modules (`type Nullable<T> = T | null`) and their
+/// barrels compute exports without waking unrelated importers.
+const MAX_HELPER_PULL_HOPS: usize = 2;
+const MAX_HELPER_PULL_FILES: usize = 2_000;
 
 /// Imports of the repository's own modules one scan keeps between pass 1
 /// and pass 2, each a 4-byte file number: 16 MB at most. A repository of
@@ -466,6 +472,7 @@ fn scan_tree(
         .map(|(i, f)| (f.file.as_str(), i))
         .collect();
     let mut importers: Vec<Vec<usize>> = vec![Vec::new(); loaded.len()];
+    let mut imports_of: Vec<Vec<usize>> = vec![Vec::new(); loaded.len()];
     for (i, file) in loaded.iter().enumerate() {
         let mut targets: BTreeSet<usize> = BTreeSet::new();
         for &number in &file.imports {
@@ -479,6 +486,7 @@ fn scan_tree(
         }
         for target in targets {
             importers[target].push(i);
+            imports_of[i].push(target);
         }
     }
     drop(position);
@@ -488,8 +496,57 @@ fn scan_tree(
         .filter(|(_, f)| f.vendors.any())
         .map(|(i, _)| i)
         .collect();
+    // Pull up to 2 hops of local JS/TS modules imported by active files so
+    // vendor-free type utility files (e.g. `type Nullable<T> = T | null` or
+    // barrels re-exporting them) have their exports computed without waking
+    // unrelated files across the repository.
+    let mut helper_only: BTreeSet<usize> = BTreeSet::new();
+    let mut frontier: Vec<usize> = active.iter().copied().collect();
+    for _ in 0..MAX_HELPER_PULL_HOPS {
+        let mut next = Vec::new();
+        for i in frontier {
+            for &target in &imports_of[i] {
+                if helper_only.len() >= MAX_HELPER_PULL_FILES {
+                    break;
+                }
+                if matches!(
+                    loaded[target].language,
+                    Language::TypeScript | Language::Tsx | Language::JavaScript
+                ) && !active.contains(&target)
+                    && helper_only.insert(target)
+                {
+                    next.push(target);
+                }
+            }
+            if helper_only.len() >= MAX_HELPER_PULL_FILES {
+                break;
+            }
+        }
+        if next.is_empty() || helper_only.len() >= MAX_HELPER_PULL_FILES {
+            break;
+        }
+        frontier = next;
+    }
+    drop(imports_of);
+    if !helper_only.is_empty() {
+        let to_read: Vec<usize> = helper_only.iter().copied().collect();
+        let texts: Vec<(usize, Result<String, FileError>)> = to_read
+            .par_iter()
+            .filter(|_| !cancel.is_cancelled())
+            .map(|&i| (i, reread(canonical_root, &loaded[i], options)))
+            .collect();
+        for (i, text) in texts {
+            match text {
+                Ok(text) => loaded[i].text = Some(text),
+                Err(error) => {
+                    report.errors.push(error);
+                    helper_only.remove(&i);
+                }
+            }
+        }
+    }
     let mut limited: HashMap<usize, TreeLimit> = HashMap::new();
-    let mut dirty: BTreeSet<usize> = active.clone();
+    let mut dirty: BTreeSet<usize> = active.union(&helper_only).copied().collect();
     for _ in 0..MAX_EXPORT_ROUNDS {
         if dirty.is_empty() {
             break;
@@ -519,12 +576,13 @@ fn scan_tree(
                 (i, exports)
             })
             .collect();
-        let mut changed: Vec<usize> = Vec::new();
+        let mut changed: Vec<(usize, bool)> = Vec::new();
         for (i, result) in results {
             match result {
                 Ok(exports) => {
+                    let wakes_all = wakes_inactive_importers(&exports);
                     if modules.set_exports(&loaded[i].file, exports) {
-                        changed.push(i);
+                        changed.push((i, wakes_all));
                     }
                 }
                 Err(limit) => {
@@ -534,12 +592,19 @@ fn scan_tree(
         }
         dirty.clear();
         let mut newly: Vec<usize> = Vec::new();
-        for i in changed {
+        for (i, wakes_all) in changed {
             for &importer in &importers[i] {
-                if active.insert(importer) {
-                    newly.push(importer);
+                if wakes_all {
+                    if active.insert(importer)
+                        && !helper_only.remove(&importer)
+                        && loaded[importer].text.is_none()
+                    {
+                        newly.push(importer);
+                    }
+                    dirty.insert(importer);
+                } else if active.contains(&importer) || helper_only.contains(&importer) {
+                    dirty.insert(importer);
                 }
-                dirty.insert(importer);
             }
         }
         // Files that never name a vendor were not kept in memory.
@@ -1176,6 +1241,45 @@ mod tests {
                 .iter()
                 .any(|u| u.span.file == "billing.ts" && u.sdk_path == "subscriptions.retrieve"),
             "expected Stripe call in UTF-16LE file: {:?}",
+            report.usages
+        );
+
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn bomless_utf16_supabase_file_with_cjk_text_is_scanned() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-bomless-utf16-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(dir.join("utils/supabase")).expect("temp dir");
+
+        // BOM-less UTF-16LE, mostly CJK comment text, so ASCII units are a minority.
+        let admin = "import { createClient } from '@supabase/supabase-js';\n\
+                     // 用户名称数据用户名称数据用户名称数据用户名称数据用户名称数据\n\
+                     const supabase = createClient(process.env.SUPABASE_URL!, process.env.KEY!);\n\
+                     export async function listProducts() {\n\
+                       return supabase.from('products').select('*');\n\
+                     }\n";
+        let mut bytes = Vec::new();
+        for unit in admin.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(dir.join("utils/supabase/admin.ts"), &bytes).expect("write admin");
+
+        let report = scan_repo(&dir, &ScanOptions::default(), &gitgo_core::NullSink);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.lossy.is_empty(), "{:?}", report.lossy);
+        assert!(
+            report
+                .usages
+                .iter()
+                .any(|u| u.vendor == "supabase" && u.span.file == "utils/supabase/admin.ts"),
+            "expected Supabase call in BOM-less UTF-16LE file: {:?}",
             report.usages
         );
 

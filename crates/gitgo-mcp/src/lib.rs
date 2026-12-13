@@ -38,16 +38,22 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Child, ExitStatus};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
 pub use cloud::{
-    AccountCreds, CloudClient, CloudReply, CredSource, CurlCloudClient, DEFAULT_API_URL,
-    credentials_path, delete_account_creds, load_account_creds, mask_key, save_account_creds,
-    validate_api_key, validate_api_url,
+    AccountCreds, BatchRequest, CloudClient, CloudReply, CredSource, CredStorage, CurlCloudClient,
+    DEFAULT_API_URL, credentials_path, delete_account_creds, is_headless_env, load_account_creds,
+    mask_key, placeholder_key_note, placeholder_key_note_for, save_account_creds,
+    save_account_creds_with_storage, validate_api_key, validate_api_url,
 };
+
+/// Bounded worker thread pool size for concurrent MCP tool/resource/prompt execution.
+const MCP_WORKER_THREADS: usize = 8;
 
 /// Protocol revisions this server accepts, newest first. A client asking for
 /// anything else gets the newest.
@@ -106,7 +112,7 @@ pub struct RunOutput {
 }
 
 /// Runs the `gitgo` command line. A trait so tests need no binary.
-pub trait Runner {
+pub trait Runner: Sync {
     fn run(&self, args: &[OsString]) -> io::Result<RunOutput>;
 }
 
@@ -339,16 +345,11 @@ pub fn serve_stdio(runner: &dyn Runner) -> io::Result<()> {
 
 /// Serve MCP on stdin/stdout using an explicit [`CloudClient`].
 pub fn serve_stdio_with(runner: &dyn Runner, cloud: &dyn CloudClient) -> io::Result<()> {
-    serve_with(
-        &mut io::stdin().lock(),
-        &mut io::stdout().lock(),
-        runner,
-        cloud,
-    )
+    serve_with(&mut io::stdin().lock(), &mut io::stdout(), runner, cloud)
 }
 
 /// Serve MCP on `input`/`output` until `input` closes or the client goes away.
-pub fn serve<R: BufRead, W: Write>(
+pub fn serve<R: BufRead, W: Write + Send>(
     input: &mut R,
     output: &mut W,
     runner: &dyn Runner,
@@ -357,8 +358,107 @@ pub fn serve<R: BufRead, W: Write>(
     serve_with(input, output, runner, &cloud)
 }
 
+struct WorkerJob {
+    id: Value,
+    method: String,
+    params: Value,
+}
+
+struct OutputState<'a, W: Write> {
+    writer: Mutex<&'a mut W>,
+    stopped: AtomicBool,
+    error: Mutex<Option<io::Error>>,
+}
+
+impl<'a, W: Write> OutputState<'a, W> {
+    fn new(output: &'a mut W) -> Self {
+        Self {
+            writer: Mutex::new(output),
+            stopped: AtomicBool::new(false),
+            error: Mutex::new(None),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn write_reply(&self, reply: &Value) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_stopped() {
+            return false;
+        }
+        match write_message(&mut **guard, reply) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.stopped.store(true, Ordering::Release);
+                false
+            }
+            Err(err) => {
+                self.stopped.store(true, Ordering::Release);
+                let mut slot = self.error.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+                false
+            }
+        }
+    }
+
+    fn into_result(self) -> io::Result<()> {
+        match self
+            .error
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+fn is_concurrent_method(method: &str) -> bool {
+    matches!(method, "tools/call" | "resources/read" | "prompts/get")
+}
+
+fn spawn_mcp_workers<'scope, 'env, W: Write + Send>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    rx: &'env Mutex<mpsc::Receiver<WorkerJob>>,
+    output: &'env OutputState<'_, W>,
+    runner: &'env dyn Runner,
+    cloud: &'env dyn CloudClient,
+) {
+    for _ in 0..MCP_WORKER_THREADS {
+        scope.spawn(move || {
+            loop {
+                let job = {
+                    let guard = rx.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.recv()
+                };
+                let Ok(job) = job else {
+                    break;
+                };
+                if output.is_stopped() {
+                    continue;
+                }
+                let reply = reply_for_request(&job.id, &job.method, &job.params, runner, cloud);
+                let _ = output.write_reply(&reply);
+            }
+        });
+    }
+}
+
 /// Serve MCP on `input`/`output` using an explicit [`CloudClient`].
-pub fn serve_with<R: BufRead, W: Write>(
+///
+/// JSON-RPC lines are read sequentially from `input`. Fast metadata/control requests
+/// (`initialize`, `ping`, `*/list`, notifications, parse errors) are answered inline,
+/// while potentially slow requests (`tools/call`, `resources/read`, `prompts/get`) are
+/// dispatched onto a bounded worker pool so parallel tool calls overlap cleanly. Replies
+/// are serialized to `output` behind a mutex, and EOF waits for all in-flight workers.
+pub fn serve_with<R: BufRead, W: Write + Send>(
     input: &mut R,
     output: &mut W,
     runner: &dyn Runner,
@@ -367,39 +467,75 @@ pub fn serve_with<R: BufRead, W: Write>(
     let limit = u64::try_from(MAX_LINE)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if input.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
-        }
-        let ends_nl = line.ends_with(b"\n");
-        let payload_len = if ends_nl { line.len() - 1 } else { line.len() };
-        let reply = if payload_len > MAX_LINE || (!ends_nl && line.len() > MAX_LINE) {
-            if !ends_nl {
-                skip_line(input)?;
+    let output_state = OutputState::new(output);
+    let (tx, rx) = mpsc::sync_channel::<WorkerJob>(MCP_WORKER_THREADS * 2);
+    let rx = Mutex::new(rx);
+
+    let read_result: io::Result<()> = thread::scope(|scope| {
+        let sender = tx;
+        let output_ref = &output_state;
+        let rx_ref = &rx;
+        let mut workers_started = false;
+        let mut line = Vec::new();
+
+        loop {
+            if output_ref.is_stopped() {
+                break;
             }
-            Some(error_response(
-                &Value::Null,
-                INVALID_REQUEST,
-                "request too large",
-            ))
-        } else {
+            line.clear();
+            if input.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if output_ref.is_stopped() {
+                break;
+            }
+            let ends_nl = line.ends_with(b"\n");
+            let payload_len = if ends_nl { line.len() - 1 } else { line.len() };
+            if payload_len > MAX_LINE || (!ends_nl && line.len() > MAX_LINE) {
+                if !ends_nl {
+                    skip_line(input)?;
+                }
+                let reply = error_response(&Value::Null, INVALID_REQUEST, "request too large");
+                if !output_ref.write_reply(&reply) {
+                    break;
+                }
+                continue;
+            }
             let text = String::from_utf8_lossy(&line);
             let text = text.trim();
             if text.is_empty() {
-                None
-            } else {
-                handle_message_with(text, runner, cloud)
+                continue;
             }
-        };
-        if let Some(reply) = reply {
-            match write_message(output, &reply) {
-                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
-                other => other?,
+            match parse_message(text) {
+                ParsedMessage::Ignore => {}
+                ParsedMessage::Immediate(reply) => {
+                    if !output_ref.write_reply(&reply) {
+                        break;
+                    }
+                }
+                ParsedMessage::Request { id, method, params } => {
+                    if is_concurrent_method(&method) {
+                        if !workers_started {
+                            workers_started = true;
+                            spawn_mcp_workers(scope, rx_ref, output_ref, runner, cloud);
+                        }
+                        if sender.send(WorkerJob { id, method, params }).is_err() {
+                            break;
+                        }
+                    } else {
+                        let reply = reply_for_request(&id, &method, &params, runner, cloud);
+                        if !output_ref.write_reply(&reply) {
+                            break;
+                        }
+                    }
+                }
             }
         }
-    }
+        Ok(())
+    });
+
+    read_result?;
+    output_state.into_result()
 }
 
 /// Drop the rest of an oversized line.
@@ -424,6 +560,72 @@ fn write_message<W: Write>(output: &mut W, message: &Value) -> io::Result<()> {
     output.flush()
 }
 
+enum ParsedMessage {
+    Ignore,
+    Immediate(Value),
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+}
+
+fn parse_message(text: &str) -> ParsedMessage {
+    let Ok(message) = serde_json::from_str::<Value>(text) else {
+        return ParsedMessage::Immediate(error_response(&Value::Null, PARSE_ERROR, "parse error"));
+    };
+    let Some(object) = message.as_object() else {
+        return ParsedMessage::Immediate(error_response(
+            &Value::Null,
+            INVALID_REQUEST,
+            "expected one JSON-RPC object (batches are not supported)",
+        ));
+    };
+    let id = object.get("id").cloned();
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        if object.contains_key("result") || object.contains_key("error") {
+            return ParsedMessage::Ignore;
+        }
+        let reply_id = id
+            .filter(|v| matches!(v, Value::String(_) | Value::Number(_)))
+            .unwrap_or(Value::Null);
+        return ParsedMessage::Immediate(error_response(
+            &reply_id,
+            INVALID_REQUEST,
+            "missing method",
+        ));
+    };
+    let Some(id) = id else {
+        return ParsedMessage::Ignore;
+    };
+    if !matches!(id, Value::String(_) | Value::Number(_)) {
+        return ParsedMessage::Immediate(error_response(
+            &Value::Null,
+            INVALID_REQUEST,
+            "invalid request id",
+        ));
+    }
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    ParsedMessage::Request {
+        id,
+        method: method.to_owned(),
+        params,
+    }
+}
+
+fn reply_for_request(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    runner: &dyn Runner,
+    cloud: &dyn CloudClient,
+) -> Value {
+    match dispatch(method, params, runner, cloud) {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => error_response(id, code, &message),
+    }
+}
+
 /// The reply to one JSON-RPC message, or `None` for a notification.
 pub fn handle_message(text: &str, runner: &dyn Runner) -> Option<Value> {
     let cloud = CurlCloudClient::from_env();
@@ -436,39 +638,13 @@ pub fn handle_message_with(
     runner: &dyn Runner,
     cloud: &dyn CloudClient,
 ) -> Option<Value> {
-    let Ok(message) = serde_json::from_str::<Value>(text) else {
-        return Some(error_response(&Value::Null, PARSE_ERROR, "parse error"));
-    };
-    let Some(object) = message.as_object() else {
-        return Some(error_response(
-            &Value::Null,
-            INVALID_REQUEST,
-            "expected one JSON-RPC object (batches are not supported)",
-        ));
-    };
-    let id = object.get("id").cloned();
-    let Some(method) = object.get("method").and_then(Value::as_str) else {
-        if object.contains_key("result") || object.contains_key("error") {
-            return None;
+    match parse_message(text) {
+        ParsedMessage::Ignore => None,
+        ParsedMessage::Immediate(reply) => Some(reply),
+        ParsedMessage::Request { id, method, params } => {
+            Some(reply_for_request(&id, &method, &params, runner, cloud))
         }
-        let reply_id = id
-            .filter(|v| matches!(v, Value::String(_) | Value::Number(_)))
-            .unwrap_or(Value::Null);
-        return Some(error_response(&reply_id, INVALID_REQUEST, "missing method"));
-    };
-    let id = id?;
-    if !matches!(id, Value::String(_) | Value::Number(_)) {
-        return Some(error_response(
-            &Value::Null,
-            INVALID_REQUEST,
-            "invalid request id",
-        ));
     }
-    let params = object.get("params").unwrap_or(&Value::Null);
-    Some(match dispatch(method, params, runner, cloud) {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => error_response(&id, code, &message),
-    })
 }
 
 fn error_response(id: &Value, code: i64, message: &str) -> Value {
@@ -748,8 +924,9 @@ or narrow `path`, for the full report.]",
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
 
     use super::*;
     use crate::cloud::{encode_segment, parse_chat_sse};
@@ -757,13 +934,13 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct Fake {
-        calls: RefCell<Vec<Vec<String>>>,
+        calls: Mutex<Vec<Vec<String>>>,
         output: RunOutput,
     }
 
     impl Runner for Fake {
         fn run(&self, args: &[OsString]) -> io::Result<RunOutput> {
-            self.calls.borrow_mut().push(
+            self.calls.lock().unwrap().push(
                 args.iter()
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect(),
@@ -777,8 +954,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct FakeCloud {
         auth: Option<(String, String, CredSource)>,
-        requests: RefCell<Vec<RecordedRequest>>,
-        replies: RefCell<VecDeque<Result<CloudReply, String>>>,
+        requests: Mutex<Vec<RecordedRequest>>,
+        replies: Mutex<VecDeque<Result<CloudReply, String>>>,
     }
 
     impl FakeCloud {
@@ -789,8 +966,8 @@ mod tests {
                     "ak_123…9999".to_owned(),
                     CredSource::Env,
                 )),
-                requests: RefCell::default(),
-                replies: RefCell::new(replies.into_iter().map(Ok).collect()),
+                requests: Mutex::default(),
+                replies: Mutex::new(replies.into_iter().map(Ok).collect()),
             }
         }
     }
@@ -807,22 +984,30 @@ mod tests {
             body: Option<&Value>,
             accept_sse: bool,
         ) -> Result<CloudReply, String> {
-            self.requests.borrow_mut().push((
+            self.requests.lock().unwrap().push((
                 method.to_owned(),
                 path.to_owned(),
                 body.cloned(),
                 accept_sse,
             ));
             self.replies
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| Err("no mocked cloud reply queued".to_owned()))
+        }
+
+        fn request_batch(&self, reqs: &[BatchRequest<'_>]) -> Vec<Result<CloudReply, String>> {
+            // Preserve deterministic FIFO queue ordering for offline test assertions.
+            reqs.iter()
+                .map(|req| self.request(req.method, req.path, req.body, req.accept_sse))
+                .collect()
         }
     }
 
     fn fake(code: i32, stdout: &str, stderr: &str) -> Fake {
         Fake {
-            calls: RefCell::default(),
+            calls: Mutex::default(),
             output: RunOutput {
                 code: Some(code),
                 stdout: stdout.to_owned(),
@@ -847,6 +1032,458 @@ mod tests {
         let reply = handle_message_with(&request.to_string(), &runner, cloud).expect("a reply");
         assert_eq!(reply["id"], 9);
         reply
+    }
+
+    /// `ack_all` is scoped like the list it follows: a repository (by id or
+    /// owner/name) and a minimum severity reach the server, so it does not
+    /// mark every open event in the organisation handled.
+    #[test]
+    fn inbox_ack_all_keeps_its_repository_and_severity() {
+        let id = "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d";
+        let cloud = FakeCloud::connected(vec![
+            CloudReply {
+                status: 200,
+                body: r#"{"acknowledged":2}"#.into(),
+            },
+            CloudReply {
+                status: 200,
+                body: format!(
+                    r#"{{"repos":[{{"id":"x","full_name":"acme/web"}},{{"id":"{id}","full_name":"Acme/API"}}]}}"#
+                ),
+            },
+            CloudReply {
+                status: 200,
+                body: r#"{"acknowledged":1}"#.into(),
+            },
+            CloudReply {
+                status: 200,
+                body: r#"{"repos":[]}"#.into(),
+            },
+        ]);
+        let by_id = call_cloud(
+            &cloud,
+            "gitgo_inbox",
+            &json!({"action": "ack_all", "repo": id, "min_severity": "risky", "up_to": 40}),
+        );
+        assert_eq!(by_id["result"]["isError"], false, "{by_id}");
+        let by_name = call_cloud(
+            &cloud,
+            "gitgo_inbox",
+            &json!({"action": "ack_all", "repo": "acme/api"}),
+        );
+        assert_eq!(by_name["result"]["isError"], false, "{by_name}");
+        let unknown = call_cloud(
+            &cloud,
+            "gitgo_inbox",
+            &json!({"action": "list", "repo": "acme/gone"}),
+        );
+        assert_eq!(unknown["result"]["isError"], true, "{unknown}");
+        let bare = call_cloud(
+            &cloud,
+            "gitgo_inbox",
+            &json!({"action": "ack_all", "repo": "api"}),
+        );
+        assert_eq!(bare["result"]["isError"], true, "{bare}");
+        let paths: Vec<(String, String)> = cloud
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _, _)| (m.clone(), p.clone()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (
+                    "POST".to_owned(),
+                    format!("/v1/cloud/events/ack?up_to=40&repo={id}&min_severity=risky")
+                ),
+                ("GET".to_owned(), "/v1/cloud/repos".to_owned()),
+                ("POST".to_owned(), format!("/v1/cloud/events/ack?repo={id}")),
+                ("GET".to_owned(), "/v1/cloud/repos".to_owned()),
+            ]
+        );
+    }
+
+    /// A scope given but blank is refused before anything is sent: read as
+    /// none, it would mark every open event handled or scan the whole repository.
+    #[test]
+    fn a_blank_scope_is_refused_not_widened() {
+        let cloud = FakeCloud::connected(vec![]);
+        for action in ["list", "ack_all"] {
+            let reply = call_cloud(
+                &cloud,
+                "gitgo_inbox",
+                &json!({"action": action, "repo": "  "}),
+            );
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert!(reply.to_string().contains("`repo` is empty"), "{reply}");
+        }
+        let scan = call_cloud(
+            &cloud,
+            "gitgo_codebase_audit",
+            &json!({"action": "scan_codebase", "repo_id": "r1", "scope_path": " \t"}),
+        );
+        assert_eq!(scan["result"]["isError"], true, "{scan}");
+        assert!(scan.to_string().contains("`scope_path` is empty"), "{scan}");
+        let blank_ref = call_cloud(
+            &cloud,
+            "gitgo_codebase_audit",
+            &json!({"action": "scan_codebase", "repo_id": "r1", "git_ref": "  \t "}),
+        );
+        assert_eq!(blank_ref["result"]["isError"], true, "{blank_ref}");
+        assert!(
+            blank_ref
+                .to_string()
+                .contains("`git_ref` is empty: give a branch, tag, or commit SHA"),
+            "{blank_ref}"
+        );
+        assert!(cloud.requests.lock().unwrap().is_empty());
+    }
+
+    /// A repository name matches as written first; one differing only in
+    /// case is used when it is the only one; two such are refused, not guessed.
+    #[test]
+    fn inbox_repo_names_match_exactly_before_ignoring_case() {
+        let both = r#"{"repos":[{"id":"one","full_name":"Acme/API"},{"id":"two","full_name":"acme/api"}]}"#;
+        let cloud = FakeCloud::connected(vec![
+            CloudReply {
+                status: 200,
+                body: both.into(),
+            },
+            CloudReply {
+                status: 200,
+                body: r#"{"acknowledged":1}"#.into(),
+            },
+            CloudReply {
+                status: 200,
+                body: both.into(),
+            },
+        ]);
+        let exact = call_cloud(
+            &cloud,
+            "gitgo_inbox",
+            &json!({"action": "ack_all", "repo": "acme/api"}),
+        );
+        assert_eq!(exact["result"]["isError"], false, "{exact}");
+        let ambiguous = call_cloud(
+            &cloud,
+            "gitgo_inbox",
+            &json!({"action": "ack_all", "repo": "ACME/api"}),
+        );
+        assert_eq!(ambiguous["result"]["isError"], true, "{ambiguous}");
+        assert!(
+            ambiguous.to_string().contains("apart from case"),
+            "{ambiguous}"
+        );
+        let paths: Vec<String> = cloud
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, p, _, _)| p.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/cloud/repos",
+                "/v1/cloud/events/ack?repo=two",
+                "/v1/cloud/repos"
+            ]
+        );
+    }
+
+    /// The overview's `checks` can list every repository of a large
+    /// organisation; the result keeps the worst 200 and says how many there
+    /// are, so it stays whole under the size limit.
+    #[test]
+    fn overview_checks_are_capped_with_their_total() {
+        let checks: Vec<Value> = (0..1_500)
+            .map(|i| json!({"repo_id": format!("0193b0c4-1f2e-7a8b-9c0d-{i:012}"), "status": "failing", "reason": "HTTP 503 from the upstream"}))
+            .collect();
+        let body = json!({"org": {"id": "o1", "name": "Acme"}, "needs_attention": 1500, "attention": [], "checks": checks, "tier": "pro"});
+        let few = json!({"org": {"id": "o1", "name": "Acme"}, "checks": [{"repo_id": "r1", "status": "blocked", "reason": null}]});
+        let cloud = FakeCloud::connected(vec![
+            CloudReply {
+                status: 200,
+                body: body.to_string(),
+            },
+            CloudReply {
+                status: 200,
+                body: few.to_string(),
+            },
+        ]);
+        let many = call_cloud(
+            &cloud,
+            "gitgo_account_overview",
+            &json!({"section": "overview"}),
+        );
+        let out = &many["result"]["structuredContent"];
+        assert_eq!(out["checks"].as_array().map(Vec::len), Some(200), "{many}");
+        assert_eq!(out["checks_total"], 1500);
+        assert_eq!(
+            out["checks"][0]["repo_id"],
+            "0193b0c4-1f2e-7a8b-9c0d-000000000000"
+        );
+        assert_eq!(out["tier"], "pro", "the fields after `checks` survive");
+        let one = call_cloud(
+            &cloud,
+            "gitgo_account_overview",
+            &json!({"section": "overview"}),
+        );
+        assert_eq!(
+            one["result"]["structuredContent"]["checks"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert!(
+            one["result"]["structuredContent"]
+                .get("checks_total")
+                .is_none()
+        );
+
+        // 200 checks with huge 4000-char reasons must be capped so the full
+        // overview stays well under MAX_TEXT and preserves trailing fields.
+        let long_reason = "R".repeat(4_000);
+        let huge_checks: Vec<Value> = (0..200)
+            .map(|i| json!({"repo_id": format!("r-{i}"), "status": "failing", "reason": long_reason}))
+            .collect();
+        let huge_body = json!({"org": {"id": "o1"}, "checks": huge_checks, "tier": "enterprise"});
+        let huge_cloud = FakeCloud::connected(vec![CloudReply {
+            status: 200,
+            body: huge_body.to_string(),
+        }]);
+        let huge_reply = call_cloud(
+            &huge_cloud,
+            "gitgo_account_overview",
+            &json!({"section": "overview"}),
+        );
+        let huge_out = &huge_reply["result"]["structuredContent"];
+        assert_eq!(huge_out["tier"], "enterprise");
+        assert!(
+            huge_out.to_string().len() < MAX_TEXT,
+            "overview with 200 long reasons must stay below MAX_TEXT ({})",
+            huge_out.to_string().len()
+        );
+        let clipped_reason = huge_out["checks"][0]["reason"].as_str().unwrap();
+        assert!(clipped_reason.ends_with('…'), "{clipped_reason}");
+        assert!(clipped_reason.chars().count() <= 241, "{clipped_reason}");
+    }
+
+    #[test]
+    fn overview_checks_clip_all_strings_enforce_zero_keep_budget_and_escape_headroom() {
+        // Non-reason oversized fields are clipped too, an oversized entry at index 0
+        // is dropped (enforcing budget even for `keep == 0`), and hidden-char expansion
+        // under `shown()` stays within MAX_TEXT.
+        let huge_other_field = json!({
+            "org": {"id": "o1"},
+            "checks": [
+                {"repo_id": "r-1", "extra": "X".repeat(5_000), "nested": {"msg": "Y".repeat(5_000)}}
+            ],
+            "tier": "team"
+        });
+        let huge_first_entry = json!({
+            "org": {"id": "o1"},
+            "checks": [
+                {"repo_id": "r-big", "blob": vec![1_234_567_u32; 20_000]}
+            ],
+            "tier": "team"
+        });
+        let hidden_checks: Vec<Value> = (0..200)
+            .map(|i| json!({"repo_id": format!("r-{i}"), "reason": "\u{e0041}".repeat(240)}))
+            .collect();
+        let hidden_body = json!({"org": {"id": "o1"}, "checks": hidden_checks, "tier": "team"});
+        let edge_cloud = FakeCloud::connected(vec![
+            CloudReply {
+                status: 200,
+                body: huge_other_field.to_string(),
+            },
+            CloudReply {
+                status: 200,
+                body: huge_first_entry.to_string(),
+            },
+            CloudReply {
+                status: 200,
+                body: hidden_body.to_string(),
+            },
+        ]);
+
+        let other_reply = call_cloud(
+            &edge_cloud,
+            "gitgo_account_overview",
+            &json!({"section": "overview"}),
+        );
+        let other_sc = &other_reply["result"]["structuredContent"];
+        assert!(
+            other_sc["checks"][0]["extra"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 241
+        );
+        assert!(
+            other_sc["checks"][0]["nested"]["msg"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 241
+        );
+
+        let first_reply = call_cloud(
+            &edge_cloud,
+            "gitgo_account_overview",
+            &json!({"section": "overview"}),
+        );
+        let first_sc = &first_reply["result"]["structuredContent"];
+        assert_eq!(first_sc["checks"].as_array().map(Vec::len), Some(0));
+        assert_eq!(first_sc["checks_total"], 1);
+        assert_eq!(first_sc["tier"], "team");
+
+        let hidden_reply = call_cloud(
+            &edge_cloud,
+            "gitgo_account_overview",
+            &json!({"section": "overview"}),
+        );
+        let hidden_text = hidden_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            hidden_text.len() < MAX_TEXT,
+            "escaped hidden chars must stay below MAX_TEXT ({})",
+            hidden_text.len()
+        );
+        assert_eq!(hidden_reply["result"]["structuredContent"]["tier"], "team");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers Ok/Err/Env placeholder notes and git remote command hardening"
+    )]
+    fn account_auth_placeholder_note_covers_ok_and_err_for_non_env_and_git_remotes_scrubs_env() {
+        let note = Some("GITGO_API_KEY refers to the variable GITGO_API_KEY.".to_owned());
+        let empty = Map::new();
+
+        // Non-Env Ok -> includes note
+        let file_ok = FakeCloud {
+            auth: Some((
+                "https://gitgo.dev".to_owned(),
+                "ak_123…9999".to_owned(),
+                CredSource::File,
+            )),
+            requests: Mutex::default(),
+            replies: Mutex::new(VecDeque::from([
+                Ok(CloudReply {
+                    status: 200,
+                    body: r#"{"org_id":"o1","tier":"pro"}"#.to_owned(),
+                }),
+                Ok(CloudReply {
+                    status: 200,
+                    body: r#"{"tier":"pro"}"#.to_owned(),
+                }),
+            ])),
+        };
+        let ok_val =
+            account_tools::call_account_auth_with_placeholder_note(&empty, &file_ok, note.clone())
+                .unwrap();
+        assert_eq!(ok_val["connected"], true);
+        assert!(
+            ok_val["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Using the saved login instead.")),
+            "{ok_val}"
+        );
+
+        // Non-Env Err -> ALSO includes note
+        let file_err = FakeCloud {
+            auth: Some((
+                "https://gitgo.dev".to_owned(),
+                "ak_123…9999".to_owned(),
+                CredSource::Keychain,
+            )),
+            requests: Mutex::default(),
+            replies: Mutex::new(VecDeque::from([
+                Ok(CloudReply {
+                    status: 401,
+                    body: r#"{"error":"invalid_key"}"#.to_owned(),
+                }),
+                Ok(CloudReply {
+                    status: 401,
+                    body: r#"{"error":"invalid_key"}"#.to_owned(),
+                }),
+            ])),
+        };
+        let err_val =
+            account_tools::call_account_auth_with_placeholder_note(&empty, &file_err, note.clone())
+                .unwrap();
+        assert_eq!(err_val["connected"], false);
+        assert!(
+            err_val["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Using the saved login instead.")),
+            "{err_val}"
+        );
+
+        // Env source -> omits saved-login note even if raw note is passed
+        let env_ok = FakeCloud::connected(vec![
+            CloudReply {
+                status: 200,
+                body: r#"{"org_id":"o1","tier":"pro"}"#.to_owned(),
+            },
+            CloudReply {
+                status: 200,
+                body: r#"{"tier":"pro"}"#.to_owned(),
+            },
+        ]);
+        let env_val =
+            account_tools::call_account_auth_with_placeholder_note(&empty, &env_ok, note).unwrap();
+        assert!(env_val.get("note").is_none(), "{env_val}");
+
+        // local_git_remotes_command scrubs GIT_* env vars and pins safe git config.
+        let cmd = account_tools::local_git_remotes_command("/tmp/repo");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for pin in [
+            "--no-pager",
+            "core.fsmonitor=false",
+            "safe.bareRepository=explicit",
+            "core.hooksPath=/dev/null",
+            "core.pager=cat",
+            "protocol.allow=never",
+            "protocol.ext.allow=never",
+            "protocol.file.allow=never",
+            "protocol.http.allow=never",
+            "protocol.https.allow=never",
+            "protocol.ssh.allow=never",
+            "protocol.git.allow=never",
+            "core.sshCommand=false",
+        ] {
+            assert!(
+                args.iter().any(|a| a == pin),
+                "missing git pin {pin}: {args:?}"
+            );
+        }
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k.to_string_lossy().into_owned()))
+            .collect();
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            assert!(
+                removed.iter().any(|k| k == var),
+                "must scrub {var}: {removed:?}"
+            );
+        }
     }
 
     #[test]
@@ -927,6 +1564,34 @@ mod tests {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert!(t["annotations"].is_object());
         }
+        for open_world_tool in ["gitgo_merge_train", "gitgo_merge_ship"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == open_world_tool)
+                .unwrap_or_else(|| panic!("missing tool {open_world_tool}"));
+            assert_eq!(
+                tool["annotations"]["openWorldHint"], true,
+                "{open_world_tool} must advertise openWorldHint=true"
+            );
+            assert_eq!(
+                tool["annotations"]["destructiveHint"], true,
+                "{open_world_tool} must advertise destructiveHint=true"
+            );
+            assert!(
+                tool["description"].as_str().is_some_and(
+                    |d| d.contains("arbitrary shell command") && d.contains("untrusted")
+                ),
+                "{open_world_tool} description must warn about arbitrary shell execution from untrusted content"
+            );
+            assert!(
+                tool["inputSchema"]["properties"]["check"]["description"]
+                    .as_str()
+                    .is_some_and(
+                        |d| d.contains("arbitrary shell command") && d.contains("untrusted")
+                    ),
+                "{open_world_tool} check description must warn about arbitrary shell execution from untrusted content"
+            );
+        }
     }
 
     #[test]
@@ -935,26 +1600,56 @@ mod tests {
         reason = "covers CLI argument builders for every local merge tool"
     )]
     fn local_merge_train_ship_resolve_hold_and_doctor_build_safe_cli_args() {
-        // merge_train defaults dry_run=true
+        // merge_train defaults dry_run=true and refuses non-empty `check` until `dry_run: false`
+        let dry_check_runner = fake(0, r#"{"landed":["feat/a"]}"#, "");
+        for blocked_args in [
+            json!({"only": ["feat/a"], "check": "cargo test"}),
+            json!({"only": ["feat/a"], "check": "cargo test", "dry_run": true}),
+        ] {
+            let err_reply = call(&dry_check_runner, "gitgo_merge_train", &blocked_args);
+            assert_eq!(err_reply["result"]["isError"], true, "{err_reply}");
+            let msg = err_reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains("dry_run: false"), "{msg}");
+        }
+        assert!(
+            dry_check_runner.calls.lock().unwrap().is_empty(),
+            "dry_run merge_train with check must never invoke gitgo"
+        );
+
+        // Passing explicit `dry_run: false` allows `check`
         let train_runner = fake(0, r#"{"landed":["feat/a"]}"#, "");
         let reply = call(
             &train_runner,
             "gitgo_merge_train",
-            &json!({"only": ["feat/a"], "check": "cargo test"}),
+            &json!({"only": ["feat/a"], "check": "cargo test", "dry_run": false}),
         );
         assert_eq!(
-            train_runner.calls.borrow()[0],
+            train_runner.calls.lock().unwrap()[0],
+            [
+                "merge",
+                "--json",
+                "--repo=.",
+                "train",
+                "--only=feat/a",
+                "--check=cargo test"
+            ]
+        );
+        assert_eq!(reply["result"]["structuredContent"]["gate"], "pass");
+
+        let default_train_runner = fake(0, r#"{"landed":[]}"#, "");
+        let default_reply = call(&default_train_runner, "gitgo_merge_train", &json!({}));
+        assert_eq!(
+            default_train_runner.calls.lock().unwrap()[0],
             [
                 "merge",
                 "--json",
                 "--repo=.",
                 "train",
                 "--dry-run",
-                "--only=feat/a",
-                "--check=cargo test"
+                "--no-check",
             ]
         );
-        assert_eq!(reply["result"]["structuredContent"]["gate"], "pass");
+        assert_eq!(default_reply["result"]["structuredContent"]["gate"], "pass");
 
         // merge_ship defaults no_push=true and treats exit 3 (retryable) as structured fail, not crash
         let ship_runner = fake(
@@ -968,7 +1663,7 @@ mod tests {
             &json!({"only": ["a@deadbeef"], "check": "pnpm test"}),
         );
         assert_eq!(
-            ship_runner.calls.borrow()[0],
+            ship_runner.calls.lock().unwrap()[0],
             [
                 "merge",
                 "--json",
@@ -991,7 +1686,7 @@ mod tests {
             &json!({"action": "start", "branch": "feat/x", "force": true}),
         );
         assert_eq!(
-            res_runner.calls.borrow()[0],
+            res_runner.calls.lock().unwrap()[0],
             [
                 "merge",
                 "--json",
@@ -1010,7 +1705,7 @@ mod tests {
             &json!({"action": "finish", "branch": "feat/x", "picks": ["a.rs=ours"], "check_only": true}),
         );
         assert_eq!(
-            res_runner.calls.borrow()[1],
+            res_runner.calls.lock().unwrap()[1],
             [
                 "merge",
                 "--json",
@@ -1032,7 +1727,7 @@ mod tests {
             &json!({"action": "hold", "branch": "feat/x", "reason": "waiting on review", "target": "develop"}),
         );
         assert_eq!(
-            hold_runner.calls.borrow()[0],
+            hold_runner.calls.lock().unwrap()[0],
             [
                 "merge",
                 "--json",
@@ -1049,7 +1744,7 @@ mod tests {
         let doc_runner = fake(0, r#"{"git_ok":true,"agents":[]}"#, "");
         let doc_reply = call(&doc_runner, "gitgo_doctor", &json!({}));
         assert_eq!(
-            doc_runner.calls.borrow()[0],
+            doc_runner.calls.lock().unwrap()[0],
             ["doctor", "--format=json", "--repo=."]
         );
         assert_eq!(doc_reply["result"]["structuredContent"]["git_ok"], true);
@@ -1118,7 +1813,7 @@ mod tests {
             "gitgo_prs",
             &json!({"action": "gate", "repo_id": "r1", "pr_number": 9, "post_check": true}),
         );
-        let reqs = pr_cloud.requests.borrow();
+        let reqs = pr_cloud.requests.lock().unwrap();
         assert_eq!(reqs[0].1, "/v1/cloud/flow/prs/pr_42/evaluate");
         assert_eq!(reqs[0].2, Some(json!({"execute": false})));
         assert_eq!(reqs[1].2, Some(json!({"execute": true})));
@@ -1299,7 +1994,7 @@ mod tests {
             "gitgo_repo_intelligence",
             &json!({"repo_id": "r_1"}),
         );
-        let intel_reqs = intel_cloud.requests.borrow();
+        let intel_reqs = intel_cloud.requests.lock().unwrap();
         assert_eq!(intel_reqs[0].0, "GET");
         assert_eq!(
             intel_reqs[0].1,
@@ -1309,6 +2004,7 @@ mod tests {
             intel_reqs[1].1,
             "/v1/cloud/agents/audit/codebases/r_1/intelligence"
         );
+        drop(intel_reqs);
 
         let bad_repo = call_cloud(
             &intel_cloud,
@@ -1326,7 +2022,7 @@ mod tests {
         // M1: enforce max 50 paths and reject empty/whitespace/comma/traversal/hidden/oversized paths
         let too_many_paths: Vec<String> = (0..51).map(|i| format!("src/f{i}.rs")).collect();
         let long_path = format!("src/{}.rs", "a".repeat(520));
-        let before = intel_cloud.requests.borrow().len();
+        let before = intel_cloud.requests.lock().unwrap().len();
         for bad in [
             json!({"repo_id": "r_1", "paths": too_many_paths}),
             json!({"repo_id": "r_1", "paths": [""]}),
@@ -1342,7 +2038,7 @@ mod tests {
             let err = call_cloud(&intel_cloud, "gitgo_repo_intelligence", &bad);
             assert_eq!(err["result"]["isError"], true, "{bad}");
         }
-        assert_eq!(intel_cloud.requests.borrow().len(), before);
+        assert_eq!(intel_cloud.requests.lock().unwrap().len(), before);
     }
 
     #[test]
@@ -1419,7 +2115,7 @@ mod tests {
         assert_eq!(passed["result"]["structuredContent"]["blocked"], false);
         assert_eq!(passed["result"]["structuredContent"]["gate"], "pass");
 
-        let gate_reqs = gate_cloud.requests.borrow();
+        let gate_reqs = gate_cloud.requests.lock().unwrap();
         assert_eq!(gate_reqs[0].0, "POST");
         assert_eq!(gate_reqs[0].1, "/v1/cloud/agents/audit/changeset");
         assert_eq!(gate_reqs[0].2.as_ref().unwrap()["dry_run"], true);
@@ -1464,7 +2160,7 @@ mod tests {
             let err = call_cloud(&gate_cloud, "gitgo_changeset_gate", &invalid);
             assert_eq!(err["result"]["isError"], true, "{invalid}");
         }
-        assert!(gate_cloud.requests.borrow().is_empty());
+        assert!(gate_cloud.requests.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1592,7 +2288,7 @@ mod tests {
         );
         assert_eq!(snippet["result"]["isError"], false);
 
-        let reqs = cloud.requests.borrow();
+        let reqs = cloud.requests.lock().unwrap();
         assert_eq!(reqs[0].0, "GET");
         assert_eq!(reqs[0].1, "/v1/cloud/trackers/overview");
         assert_eq!(
@@ -1611,6 +2307,7 @@ mod tests {
         assert_eq!(reqs[4].2, Some(json!({"verdict": "breaking"})));
         assert_eq!(reqs[5].0, "POST");
         assert_eq!(reqs[5].1, "/v1/cloud/agents/audit/scan");
+        drop(reqs);
 
         // Reject invalid verdict & traversal paths before hitting HTTP.
         let bad_fb = call_cloud(
@@ -1625,7 +2322,7 @@ mod tests {
             &json!({"action": "scan_snippet", "path": "../etc/passwd", "content": "x"}),
         );
         assert_eq!(bad_snippet["result"]["isError"], true);
-        assert_eq!(cloud.requests.borrow().len(), 6);
+        assert_eq!(cloud.requests.lock().unwrap().len(), 6);
     }
 
     #[test]
@@ -1638,9 +2335,9 @@ mod tests {
             &json!({"hydrate_partial": false}),
         );
         assert!(
-            !runner.calls.borrow()[0].contains(&"--hydrate-partial".to_owned()),
+            !runner.calls.lock().unwrap()[0].contains(&"--hydrate-partial".to_owned()),
             "{:?}",
-            runner.calls.borrow()[0]
+            runner.calls.lock().unwrap()[0]
         );
         call(
             &runner,
@@ -1648,9 +2345,9 @@ mod tests {
             &json!({"hydrate_partial": true}),
         );
         assert!(
-            runner.calls.borrow()[1].contains(&"--hydrate-partial".to_owned()),
+            runner.calls.lock().unwrap()[1].contains(&"--hydrate-partial".to_owned()),
             "{:?}",
-            runner.calls.borrow()[1]
+            runner.calls.lock().unwrap()[1]
         );
 
         // gitgo_check with changeset_file routes to `gitgo check --format=json --offline --changeset=...`
@@ -1661,7 +2358,7 @@ mod tests {
             &json!({"changeset_file": "/tmp/cs.json"}),
         );
         assert_eq!(
-            cs_runner.calls.borrow()[0],
+            cs_runner.calls.lock().unwrap()[0],
             [
                 "check",
                 "--format=json",
@@ -1683,7 +2380,7 @@ mod tests {
             let err = call(&cs_runner, "gitgo_check", &bad);
             assert_eq!(err["result"]["isError"], true, "{bad}");
         }
-        assert_eq!(cs_runner.calls.borrow().len(), 1);
+        assert_eq!(cs_runner.calls.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1718,7 +2415,7 @@ mod tests {
             &json!({"path": "repo", "staged": true}),
         );
         assert_eq!(
-            runner.calls.borrow()[0],
+            runner.calls.lock().unwrap()[0],
             ["merge", "--json", "--repo=repo", "check", "--staged"]
         );
         assert_eq!(reply["result"]["structuredContent"]["gate"], "fail");
@@ -1737,7 +2434,7 @@ mod tests {
             &json!({"all_worktrees": true, "tracked_only": true}),
         );
         assert_eq!(
-            snap_runner.calls.borrow()[0],
+            snap_runner.calls.lock().unwrap()[0],
             [
                 "merge",
                 "--json",
@@ -1757,7 +2454,7 @@ mod tests {
         let snap_list_runner = fake(0, r#"[{"ref":"refs/gitgo/snapshots/heads/main"}]"#, "");
         call(&snap_list_runner, "gitgo_snapshot", &json!({"list": true}));
         assert_eq!(
-            snap_list_runner.calls.borrow()[0],
+            snap_list_runner.calls.lock().unwrap()[0],
             ["merge", "--json", "--repo=.", "snapshot", "--list"]
         );
 
@@ -1768,7 +2465,7 @@ mod tests {
             &json!({"base": "main", "head": "HEAD", "specs": "specs", "fail_on": "risky", "include_tests": true}),
         );
         assert_eq!(
-            bump_runner.calls.borrow()[0],
+            bump_runner.calls.lock().unwrap()[0],
             [
                 "bump",
                 "--format=json",
@@ -1808,7 +2505,7 @@ mod tests {
             &json!({"from": "old.yaml", "to": "new.yaml", "include_tests": true, "fail_on": "risky"}),
         );
         assert_eq!(
-            runner.calls.borrow()[0],
+            runner.calls.lock().unwrap()[0],
             [
                 "scan",
                 "--format=json",
@@ -1832,7 +2529,7 @@ mod tests {
         );
         let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(
-            runner.calls.borrow()[0],
+            runner.calls.lock().unwrap()[0],
             [
                 "scan",
                 "--format=json",
@@ -1867,7 +2564,7 @@ mod tests {
             "gitgo_diff",
             &json!({"old": "-o.json", "new": "-n.json"}),
         );
-        let calls = runner.calls.borrow();
+        let calls = runner.calls.lock().unwrap();
         assert_eq!(
             calls[0][3..],
             ["--from=-a.yaml", "--to=--b.yaml", "--", "-src"]
@@ -2120,7 +2817,7 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("outside the working directory"), "{text}");
-        assert!(runner.calls.borrow().is_empty());
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2148,7 +2845,7 @@ mod tests {
                 "{args}"
             );
         }
-        assert!(runner.calls.borrow().is_empty());
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2425,7 +3122,7 @@ mod tests {
         assert_eq!(reply["result"]["isError"], false);
         assert_eq!(reply["result"]["structuredContent"]["gate"], "pass");
         assert_eq!(
-            runner.calls.borrow()[0],
+            runner.calls.lock().unwrap()[0],
             [
                 "check",
                 "--format=json",
@@ -2458,5 +3155,212 @@ mod tests {
             &json!({"full": true, "allowlist": ["bad\nline"]}),
         );
         assert_eq!(bad_allow["result"]["isError"], true);
+    }
+
+    /// Cloud test fake that proves concurrent tool calls overlap in time via a
+    /// `Condvar` rendezvous + bounded sleep.
+    struct SlowParallelCloud {
+        target: usize,
+        sleep: Duration,
+        in_flight: Mutex<usize>,
+        max_in_flight: AtomicUsize,
+        all_entered: Condvar,
+    }
+
+    impl SlowParallelCloud {
+        fn new(target: usize, sleep: Duration) -> Self {
+            Self {
+                target,
+                sleep,
+                in_flight: Mutex::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                all_entered: Condvar::new(),
+            }
+        }
+    }
+
+    impl CloudClient for SlowParallelCloud {
+        fn auth_info(&self) -> Result<Option<(String, String, CredSource)>, String> {
+            Ok(Some((
+                "https://gitgo.dev".to_owned(),
+                "ak_123…9999".to_owned(),
+                CredSource::Env,
+            )))
+        }
+
+        fn request(
+            &self,
+            _method: &str,
+            path: &str,
+            body: Option<&Value>,
+            _accept_sse: bool,
+        ) -> Result<CloudReply, String> {
+            {
+                let mut active = self.in_flight.lock().unwrap();
+                *active += 1;
+                let cur = *active;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                if cur >= self.target {
+                    self.all_entered.notify_all();
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while *active < self.target {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        let (guard, timeout) = self.all_entered.wait_timeout(active, rem).unwrap();
+                        active = guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
+            }
+            thread::sleep(self.sleep);
+            {
+                let mut active = self.in_flight.lock().unwrap();
+                *active -= 1;
+            }
+            if let Some(repo) = body.and_then(|b| b.get("repo")).and_then(Value::as_str) {
+                if repo.contains("fail") {
+                    return Ok(CloudReply {
+                        status: 422,
+                        body: json!({"error": "invalid_repo", "detail": repo}).to_string(),
+                    });
+                }
+                return Ok(CloudReply {
+                    status: 200,
+                    body: json!({"connected_repo": repo}).to_string(),
+                });
+            }
+            Ok(CloudReply {
+                status: 200,
+                body: json!({"path": path}).to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn serve_with_dispatches_slow_tool_calls_in_parallel_and_waits_on_eof() {
+        let sleep = Duration::from_millis(200);
+        let cloud = SlowParallelCloud::new(2, sleep);
+        let runner = fake(0, "{}", "");
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"slow-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"gitgo_account_overview\",\"arguments\":{\"section\":\"overview\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"fast-ping\",\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"slow-2\",\"method\":\"tools/call\",\"params\":{\"name\":\"gitgo_account_overview\",\"arguments\":{\"section\":\"entitlements\"}}}\n",
+        );
+        let mut output = Vec::new();
+        let started = Instant::now();
+        serve_with(&mut input.as_bytes(), &mut output, &runner, &cloud).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            cloud.max_in_flight.load(Ordering::SeqCst),
+            2,
+            "both slow tools/call requests must overlap in flight"
+        );
+        assert!(
+            elapsed < Duration::from_millis(380),
+            "parallel tools/call should complete in ~1x sleep ({sleep:?}), took {elapsed:?}"
+        );
+
+        let replies: HashMap<String, Value> = output
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let v: Value = serde_json::from_slice(line).expect("valid JSON-RPC line");
+                let id = v["id"].as_str().expect("string id").to_owned();
+                (id, v)
+            })
+            .collect();
+        assert_eq!(
+            replies.len(),
+            3,
+            "EOF must wait for all in-flight workers: {replies:?}"
+        );
+        assert_eq!(replies["fast-ping"]["result"], json!({}));
+        assert_eq!(
+            replies["slow-1"]["result"]["structuredContent"]["path"],
+            "/v1/cloud/overview?days=7"
+        );
+        assert_eq!(
+            replies["slow-2"]["result"]["structuredContent"]["path"],
+            "/v1/cloud/entitlements"
+        );
+    }
+
+    #[test]
+    fn repos_connect_batch_runs_concurrently_and_preserves_order() {
+        let cloud = SlowParallelCloud::new(2, Duration::from_millis(60));
+        let runner = fake(0, "{}", "");
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {
+                "name": "gitgo_repos",
+                "arguments": {
+                    "action": "connect",
+                    "repos": ["acme/alpha", "acme/fail-one", "acme/beta", "acme/gamma"]
+                }
+            }
+        });
+        let reply = handle_message_with(&req.to_string(), &runner, &cloud).expect("reply");
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(
+            cloud.max_in_flight.load(Ordering::SeqCst) >= 2,
+            "multi-repo connect batch must overlap concurrently"
+        );
+        let sc = &reply["result"]["structuredContent"];
+        let connected: Vec<&str> = sc["connected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["connected_repo"].as_str().unwrap())
+            .collect();
+        assert_eq!(connected, vec!["acme/alpha", "acme/beta", "acme/gamma"]);
+        let failed = sc["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["repo"], "acme/fail-one");
+    }
+
+    #[test]
+    fn repos_detect_local_matches_connected_repos_in_parallel() {
+        let dir = temp_dir("detect-local");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        let add = Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/demo.git",
+            ])
+            .current_dir(&dir)
+            .status()
+            .expect("git remote add");
+        assert!(add.success());
+
+        let cloud = FakeCloud::connected(vec![CloudReply {
+            status: 200,
+            body: r#"{"repos":[{"id":"repo_99","full_name":"acme/demo"}]}"#.to_owned(),
+        }]);
+        let reply = call_cloud(
+            &cloud,
+            "gitgo_repos",
+            &json!({"action": "detect_local", "path": dir.to_string_lossy()}),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let gh = &reply["result"]["structuredContent"]["github_repos"][0];
+        assert_eq!(gh["full_name"], "acme/demo");
+        assert_eq!(gh["connected"], true);
+        assert_eq!(gh["repo_id"], "repo_99");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,6 +27,9 @@ cat > "$tmp/bin/gitgo" <<'EOF'
 #!/usr/bin/env bash
 for arg in "$@"; do
   if [ "$arg" = "--list-specs" ]; then
+    if [ -n "${FAKE_SPECS_LIST:-}" ]; then
+      printf '%s\n' "$FAKE_SPECS_LIST"
+    fi
     exit 0
   fi
 done
@@ -60,7 +63,7 @@ while [ "$#" -gt 0 ]; do
     -w) write_fmt="$2"; shift 2 ;;
     -K) cfg_file="$2"; shift 2 ;;
     --data-binary) data_arg="$2"; shift 2 ;;
-    -H | --max-time | --retry) shift 2 ;;
+    -H | --max-time | --retry | --proto | --proto-redir | --connect-timeout) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -85,8 +88,11 @@ fi
 if [ "$method" = "GET" ]; then
   code="${CURL_GET_STATUS:-200}"
   body="${CURL_GET_BODY:-[]}"
+elif [ "$method" = "PATCH" ]; then
+  code="${CURL_PATCH_STATUS:-${CURL_WRITE_STATUS:-200}}"
+  body='{"id":999}'
 else
-  code="${CURL_WRITE_STATUS:-201}"
+  code="${CURL_POST_STATUS:-${CURL_WRITE_STATUS:-201}}"
   body='{"id":999}'
 fi
 if [ -n "$out_file" ]; then
@@ -273,16 +279,28 @@ assert_contains comment-post "$tmp/comment-post.md" "<!-- gitgo-pr-summary -->"
 assert_contains comment-post "$tmp/comment-post.md" "&lt;script&gt;alert(1)&lt;/script&gt; &#64;admin \| &#96;x&#96;"
 assert_contains comment-post "$tmp/comment-post.md" "Checked by [GitGo](https://gitgo.dev) — 1 breaking API change blocked"
 
-# 9. pr-comment: existing sticky comment is updated in place via PATCH (idempotent)
+# 9. pr-comment: existing Bot sticky comment starting with marker is updated in place via PATCH;
+#    User comments or mid-body quotes of the marker are ignored so they cannot hijack the comment.
 run_action comment-patch '{"changes":[{"severity":"breaking","message":"broken","rule_id":"r1","location":{"surface":{"kind":"operation","method":"GET","path":"/a"}}}]}' 1 1 \
   INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
   GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
   GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
   GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token \
-  CURL_GET_BODY='[{"id":111,"body":"unrelated"},{"id":777,"body":"<!-- gitgo-pr-summary -->\nold body"}]' \
+  CURL_GET_BODY='[{"id":111,"user":{"type":"User"},"body":"<!-- gitgo-pr-summary -->\nhijack"},{"id":222,"user":{"type":"Bot"},"body":"quoted <!-- gitgo-pr-summary -->"},{"id":777,"user":{"type":"Bot"},"body":"<!-- gitgo-pr-summary -->\nold body"}]' \
   CURL_WRITE_STATUS=200
 assert_contains comment-patch "$tmp/curl.req" "PATCH https://api.example.test/repos/acme/app/issues/comments/777"
 assert_not_contains comment-patch "$tmp/curl.req" "POST https://api.example.test/repos/acme/app/issues/42/comments"
+
+# 9b. pr-comment: if only a User comment has the marker, create a fresh comment via POST (never PATCH user comment).
+run_action comment-user-spoof '{"changes":[{"severity":"breaking","message":"broken","rule_id":"r1","location":{"surface":{"kind":"operation","method":"GET","path":"/a"}}}]}' 1 1 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token \
+  CURL_GET_BODY='[{"id":111,"user":{"type":"User"},"body":"<!-- gitgo-pr-summary -->\nhijack"}]' \
+  CURL_WRITE_STATUS=201
+assert_contains comment-user-spoof "$tmp/curl.req" "POST https://api.example.test/repos/acme/app/issues/42/comments"
+assert_not_contains comment-user-spoof "$tmp/curl.req" "PATCH"
 
 # 10. pr-comment: always on clean PR with badge=false posts comment without badge line
 run_action comment-always-nobadge '{"changes":[]}' 0 0 \
@@ -345,6 +363,19 @@ jq -r '.body' "$tmp/curl.body" > "$tmp/comment-bump.md"
 assert_contains comment-bump "$tmp/comment-bump.md" "removed &lt;tag&gt;"
 assert_contains comment-bump "$tmp/comment-bump.md" "Checked by [GitGo](https://gitgo.dev) — 1 breaking API change blocked"
 
+# A version change GitGo could not check (neutral) must not read as a clean pass.
+run_action comment-bump-neutral '{"conclusion":"neutral","title":"API version change not checked","markdown":"No spec for 2020-08-27.","findings":[]}' 0 0 \
+  INPUT_BASE="$base_sha" INPUT_PR_COMMENT=always \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token
+jq -r '.body' "$tmp/curl.body" > "$tmp/comment-bump-neutral.md"
+assert_contains comment-bump-neutral "$tmp/comment-bump-neutral.md" "### GitGo: API version change not checked"
+assert_contains comment-bump-neutral "$tmp/comment-bump-neutral.md" "Not all of the API version change was checked. The job summary says why."
+assert_not_contains comment-bump-neutral "$tmp/comment-bump-neutral.md" "No breaking or risky API changes found."
+assert_contains comment-bump-neutral "$tmp/comment-bump-neutral.md" "Checked by [GitGo](https://gitgo.dev) — API version change not checked"
+assert_contains comment-bump-neutral "$tmp/output" "gate=pass"
+
 run_action comment-scan '{"runs":[{"results":[
   {"level":"error","message":{"text":"broken call"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.ts"},"region":{"startLine":4}}}]}
 ]}]}' 1 1 \
@@ -355,6 +386,108 @@ run_action comment-scan '{"runs":[{"results":[
 jq -r '.body' "$tmp/curl.body" > "$tmp/comment-scan.md"
 assert_contains comment-scan "$tmp/comment-scan.md" "<!-- gitgo-pr-summary -->"
 assert_contains comment-scan "$tmp/comment-scan.md" "Checked by [GitGo](https://gitgo.dev) — 1 breaking API change blocked"
+
+# 15. Scan PR comment with note-only SARIF results must NOT print an empty table header.
+run_action comment-scan-note-only '{"runs":[{"results":[
+  {"level":"note","message":{"text":"informational note"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.ts"},"region":{"startLine":4}}}]}
+]}]}' 0 0 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=true INPUT_PR_COMMENT=always \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token
+jq -r '.body' "$tmp/curl.body" > "$tmp/comment-scan-note-only.md"
+assert_contains comment-scan-note-only "$tmp/comment-scan-note-only.md" "### GitGo: pass (no breaking or risky changes)"
+assert_not_contains comment-scan-note-only "$tmp/comment-scan-note-only.md" "| Where | Severity | Change |"
+
+# 16. md_jq `code` helper escapes backslash before pipe and uses multi-backtick fences (never literal &#96;).
+# shellcheck disable=SC2016 # the backticks are literal input
+run_action comment-code-escaping '{"changes":[
+  {"severity":"breaking","message":"m1","rule_id":"r`1","location":{"surface":{"kind":"operation","method":"GET","path":"/a`b"}}},
+  {"severity":"breaking","message":"m2","rule_id":"a\\|b","location":{"surface":{"kind":"webhook","name":"hook``name"}}}
+]}' 1 1 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token
+jq -r '.body' "$tmp/curl.body" > "$tmp/comment-code-escaping.md"
+# shellcheck disable=SC2016
+assert_contains comment-code-escaping "$tmp/comment-code-escaping.md" '| `` GET /a`b `` | m1 | `` r`1 `` |'
+# shellcheck disable=SC2016
+assert_contains comment-code-escaping "$tmp/comment-code-escaping.md" '| webhook ``` hook``name ``` | m2 | `a\\\|b` |'
+assert_not_contains comment-code-escaping "$tmp/comment-code-escaping.md" '&#96;'
+
+# 17. Multi-byte UTF-8 PR comment truncation slices by character in jq (never splits multi-byte codepoints).
+long_utf8="$(jq -cn --arg msg "$(jq -rn '"a—→" * 20500')" '{changes:[{severity:"breaking",message:$msg,rule_id:"r1",location:{surface:{kind:"operation",method:"GET",path:"/a"}}}]}')"
+run_action comment-utf8-trunc "$long_utf8" 1 1 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token
+jq -r '.body' "$tmp/curl.body" > "$tmp/comment-utf8-trunc.md"
+assert_contains comment-utf8-trunc "$tmp/comment-utf8-trunc.md" "_(Truncated. See the workflow run summary for the full list.)_"
+assert_contains comment-utf8-trunc "$tmp/comment-utf8-trunc.md" "Checked by [GitGo](https://gitgo.dev) — 1 breaking API change blocked"
+if jq -e '.body | contains("\ufffd")' "$tmp/curl.body" >/dev/null; then
+  fail_case "comment-utf8-trunc: truncated body contains U+FFFD replacement character (split UTF-8 codepoint)"
+fi
+body_chars="$(jq '.body | length' "$tmp/curl.body")"
+if [ "$body_chars" -gt 60500 ] || [ "$body_chars" -lt 59800 ]; then
+  fail_case "comment-utf8-trunc: expected truncated length ~59900 chars, got $body_chars"
+fi
+
+# 18. Prefer github-actions[bot] over another Bot, and fall back to POST if PATCH gets 403 or 404.
+run_action comment-prefer-gha-bot '{"changes":[{"severity":"breaking","message":"broken","rule_id":"r1","location":{"surface":{"kind":"operation","method":"GET","path":"/a"}}}]}' 1 1 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token \
+  CURL_GET_BODY='[{"id":555,"user":{"type":"Bot","login":"other-bot[bot]"},"body":"<!-- gitgo-pr-summary -->\nother"},{"id":888,"user":{"type":"Bot","login":"github-actions[bot]"},"body":"<!-- gitgo-pr-summary -->\nmine"}]' \
+  CURL_PATCH_STATUS=200
+assert_contains comment-prefer-gha-bot "$tmp/curl.req" "PATCH https://api.example.test/repos/acme/app/issues/comments/888"
+assert_not_contains comment-prefer-gha-bot "$tmp/curl.req" "comments/555"
+
+run_action comment-patch-403-fallback '{"changes":[{"severity":"breaking","message":"broken","rule_id":"r1","location":{"surface":{"kind":"operation","method":"GET","path":"/a"}}}]}' 1 1 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token \
+  CURL_GET_BODY='[{"id":555,"user":{"type":"Bot","login":"other-bot[bot]"},"body":"<!-- gitgo-pr-summary -->\nother"}]' \
+  CURL_PATCH_STATUS=403 CURL_POST_STATUS=201
+assert_contains comment-patch-403-fallback "$tmp/curl.req" "PATCH https://api.example.test/repos/acme/app/issues/comments/555"
+assert_contains comment-patch-403-fallback "$tmp/curl.req" "POST https://api.example.test/repos/acme/app/issues/42/comments"
+assert_not_contains comment-patch-403-fallback "$tmp/comment-patch-403-fallback.log" "pr-comment could not be saved"
+
+run_action comment-patch-404-fallback '{"changes":[{"severity":"breaking","message":"broken","rule_id":"r1","location":{"surface":{"kind":"operation","method":"GET","path":"/a"}}}]}' 1 1 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token \
+  CURL_GET_BODY='[{"id":777,"user":{"type":"Bot","login":"github-actions[bot]"},"body":"<!-- gitgo-pr-summary -->\ndeleted"}]' \
+  CURL_PATCH_STATUS=404 CURL_POST_STATUS=201
+assert_contains comment-patch-404-fallback "$tmp/curl.req" "PATCH https://api.example.test/repos/acme/app/issues/comments/777"
+assert_contains comment-patch-404-fallback "$tmp/curl.req" "POST https://api.example.test/repos/acme/app/issues/42/comments"
+assert_not_contains comment-patch-404-fallback "$tmp/comment-patch-404-fallback.log" "pr-comment could not be saved"
+
+# 19. md_jq `code` preserves non-pipe backslashes and pads leading/trailing spaces per CommonMark.
+# shellcheck disable=SC2016 # backticks are literal input
+run_action comment-code-backslash-and-spaces '{"changes":[
+  {"severity":"breaking","message":"m1","rule_id":"a\\b","location":{"surface":{"kind":"webhook","name":" lead "}}},
+  {"severity":"breaking","message":"m2","rule_id":"a\\b|c","location":{"surface":{"kind":"webhook","name":"`edge`"}}}
+]}' 1 1 \
+  INPUT_FROM=old.json INPUT_TO=new.json INPUT_SCAN=false INPUT_PR_COMMENT=on-findings \
+  GITHUB_EVENT_NAME=pull_request PR_NUMBER=42 PR_HEAD_REPO=acme/app PR_BASE_REPO=acme/app \
+  GITHUB_REPOSITORY=acme/app GITHUB_API_URL=https://api.example.test \
+  GITHUB_TOKEN=ghs_secret_test_token SECRET_TOKEN=ghs_secret_test_token
+jq -r '.body' "$tmp/curl.body" > "$tmp/comment-code-bs.md"
+# shellcheck disable=SC2016
+assert_contains comment-code-backslash-and-spaces "$tmp/comment-code-bs.md" '| webhook `  lead  ` | m1 | `a\b` |'
+# shellcheck disable=SC2016
+assert_contains comment-code-backslash-and-spaces "$tmp/comment-code-bs.md" '| webhook `` `edge` `` | m2 | `a\b\|c` |'
+
+# 20. bump mode spec downloads enforce HTTPS-only curl (--proto =https --proto-redir =https).
+run_action bump-spec-https '{"conclusion":"success","title":"No breaking changes","markdown":"Clean.","findings":[]}' 0 0 \
+  INPUT_BASE="$base_sha" \
+  FAKE_SPECS_LIST='stripe 2024-01-01 https://specs.example.test/stripe.json stripe.json'
+assert_contains bump-spec-https "$tmp/curl.argv" "--proto =https --proto-redir =https"
 
 if [ "$failed" = 0 ]; then echo "pr-badge-and-comment: ok"; fi
 exit "$failed"

@@ -39,7 +39,6 @@ impl Vendors {
 static STRIPE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"tripe"));
 static SHOPIFY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"hopify"));
 static SUPABASE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"upabase"));
-static CREATE_CLIENT: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"createClient"));
 static CREATE_SERVER_CLIENT: LazyLock<Finder<'static>> =
     LazyLock::new(|| Finder::new(b"createServerClient"));
 static CREATE_BROWSER_CLIENT: LazyLock<Finder<'static>> =
@@ -100,7 +99,6 @@ fn mentions_fetch(bytes: &[u8]) -> bool {
 
 fn mentions_supabase(bytes: &[u8]) -> bool {
     mentions(bytes, &SUPABASE)
-        || mentions_word(bytes, &CREATE_CLIENT, b"createClient".len())
         || mentions_word(bytes, &CREATE_SERVER_CLIENT, b"createServerClient".len())
         || mentions_word(bytes, &CREATE_BROWSER_CLIENT, b"createBrowserClient".len())
         || mentions_word(
@@ -252,6 +250,10 @@ mod tests {
         assert!(prefilter(b"function query(db: SupabaseClient) {}").supabase);
         assert!(prefilter(b"const x = supabase.from('users')").supabase);
         assert!(!prefilter(b"const upabase = 1;").supabase);
+        assert!(
+            !prefilter(b"import { createClient } from 'redis'; const c = createClient();").supabase
+        );
+        assert!(!prefilter(b"import { createClient } from '@sanity/client';").supabase);
         assert!(prefilter(b"await fetch(`${BASE}/orders`)").http);
         assert!(prefilter(b"await fetch (`${BASE}/orders`)").http);
         assert!(prefilter(b"await fetch\n(`${BASE}/orders`)").http);

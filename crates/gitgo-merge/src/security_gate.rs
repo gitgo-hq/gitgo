@@ -5772,8 +5772,8 @@ mod tests {
                 .collect()
         };
         for line in [
-            r#"sqlx::query(&format!("SELECT pg_advisory_xact_lock({RESERVE_LOCK})"))"#,
-            r#"sqlx::query_as(&format!("SELECT * FROM ({REPO_SELECT}) r WHERE r.id = $4"))"#,
+            r#"sqlx::query(&format!("SELECT pg_advisory_xact_lock({HOLD_LOCK})"))"#,
+            r#"sqlx::query_as(&format!("SELECT * FROM ({ITEM_SELECT}) r WHERE r.id = $4"))"#,
             r#"sqlx::query(&format!(r"SELECT {COLS:>4} FROM t WHERE {{x}} = $1"))"#,
         ] {
             assert!(

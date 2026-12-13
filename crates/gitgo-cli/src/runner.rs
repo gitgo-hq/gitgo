@@ -146,7 +146,7 @@ enum RunnerCommand {
     /// Pair this machine using the code from the dashboard (Models and keys,
     /// Pair a runner). A code lasts 10 minutes and works once.
     Pair {
-        /// The code from the dashboard, such as ABCD-2345.
+        /// The code from the dashboard, such as ABCD-EFGH-JKMN-PQRS.
         code: String,
         /// The GitGo server.
         #[arg(long, env = "GITGO_SERVER", default_value = DEFAULT_SERVER)]
@@ -308,22 +308,38 @@ fn program_path(name: &str) -> OsString {
     OsString::from(name)
 }
 
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
 #[cfg(not(windows))]
 fn program_path(name: &str) -> OsString {
+    program_path_in(name, std::env::var_os("PATH").as_deref())
+}
+
+#[cfg(not(windows))]
+fn program_path_in(name: &str, path_env: Option<&std::ffi::OsStr>) -> OsString {
     if Path::new(name).is_absolute() {
         return OsString::from(name);
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+    if let Some(path) = path_env {
+        for dir in std::env::split_paths(path).filter(|d| d.is_absolute()) {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return candidate.into_os_string();
             }
         }
     }
     for dir in ["/usr/bin", "/bin"] {
         let candidate = Path::new(dir).join(name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return candidate.into_os_string();
         }
     }
@@ -606,13 +622,41 @@ fn load_credentials() -> Result<Creds, String> {
 }
 
 fn read_stored(path: &Path) -> Result<Stored, String> {
-    let meta = fs::metadata(path).map_err(|e| {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = crate::cli_common::open_nofollow_nonblock_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    let file = opts.open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             "this machine is not paired yet: run `gitgo runner pair <code>` with a code from the dashboard".to_owned()
         } else {
             format!("cannot read {}: {e}", path.display())
         }
     })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Some(uid) = crate::cli_common::current_uid()
+            && meta.uid() != uid
+        {
+            return Err(format!(
+                "{} is not owned by the current user; pair again",
+                path.display()
+            ));
+        }
+    }
     if group_or_other_readable(&meta) {
         return Err(format!(
             "{} can be read by other users; run `chmod 600 {}` or pair again",
@@ -620,7 +664,6 @@ fn read_stored(path: &Path) -> Result<Stored, String> {
             path.display()
         ));
     }
-    let file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let bytes = read_capped(file, 64 << 10);
     serde_json::from_slice(&bytes).map_err(|e| format!("{} is not valid: {e}", path.display()))
 }
@@ -842,8 +885,10 @@ fn is_token(s: &str) -> bool {
 fn server_url(raw: &str) -> Result<String, String> {
     let url = raw.trim().trim_end_matches('/');
     let refused = || {
+        let redacted = crate::cli_common::redact_invalid_url(url);
+        let safe = crate::render::clean(&redacted);
         format!(
-            "the server must be an https:// URL (or http://localhost for development), not {url:?}"
+            "the server must be an https:// URL (or http://localhost for development), not {safe:?}"
         )
     };
     if url.len() > 200
@@ -983,11 +1028,21 @@ const CURL_UNSET: [&str; 11] = [
     "SSLKEYLOGFILE",
 ];
 
-/// `curl -q --config -` (`-q` first: no `.curlrc`), without [`CURL_UNSET`].
+/// `curl -q --globoff --silent --show-error --max-redirs 0 --config -`
+/// (`-q` first: no `.curlrc`), without [`CURL_UNSET`].
 fn curl_command() -> Command {
     let mut command = Command::new("curl");
     command
-        .args(["-q", "--silent", "--show-error", "--config", "-"])
+        .args([
+            "-q",
+            "--globoff",
+            "--silent",
+            "--show-error",
+            "--max-redirs",
+            "0",
+            "--config",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -3901,6 +3956,21 @@ mod tests {
         assert!(server_url("https://").is_err());
         assert!(server_url("https://a.example/\"x").is_err());
         assert!(server_url("ftp://gitgo.dev").is_err());
+
+        // Invalid URL errors must redact secrets, paths, queries, and arbitrary schemes.
+        for secret_url in [
+            "https://user:SECRET@gitgo.dev/v1/SECRET",
+            "https://gitgo.dev?token=SECRET",
+            "https://gitgo.dev\\v1\\SECRET",
+            "https://user:SECRET",
+            "ak-live://SECRET",
+        ] {
+            let err = server_url(secret_url).unwrap_err();
+            assert!(
+                !err.contains("SECRET"),
+                "server_url error leaked secret for {secret_url}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -4525,6 +4595,20 @@ mod tests {
     #[test]
     fn curl_runs_without_proxy_or_ca_settings_from_the_environment() {
         let command = curl_command();
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        assert_eq!(args.first().copied(), Some(std::ffi::OsStr::new("-q")));
+        assert!(
+            args.contains(&std::ffi::OsStr::new("--globoff")),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w
+                == [
+                    std::ffi::OsStr::new("--max-redirs"),
+                    std::ffi::OsStr::new("0")
+                ]),
+            "curl_command must disable redirects with --max-redirs 0: {args:?}"
+        );
         let removed: Vec<String> = command
             .get_envs()
             .filter(|(_, value)| value.is_none())
@@ -5050,6 +5134,14 @@ mod tests {
         // Writing again makes it private again.
         write_stored(&path, &stored).unwrap();
         assert!(read_stored(&path).is_ok());
+
+        // A symlink at the stored-credentials path must be rejected via O_NOFOLLOW.
+        let link = dir.root().join("runner-link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            read_stored(&link).is_err(),
+            "read_stored must refuse a symlink"
+        );
     }
 
     #[test]
@@ -6042,5 +6134,39 @@ mod tests {
         kill_pgid(0);
         kill_pgid(1);
         kill_pgid(u32::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_path_skips_non_executable_file_shadowing_executable_in_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = JobDir::create().unwrap();
+        let first = dir.root().join("first");
+        let second = dir.root().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        let non_exec = first.join("gitgo-fake-env");
+        fs::write(&non_exec, b"# sourced env file, not executable\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec = second.join("gitgo-fake-env");
+        fs::write(&exec, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let joined = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            program_path_in("gitgo-fake-env", Some(joined.as_os_str())),
+            exec.as_os_str(),
+            "0644 file in earlier PATH dir must be skipped in favor of 0755 executable"
+        );
+
+        let only_first = std::env::join_paths([&first]).unwrap();
+        assert_eq!(
+            program_path_in("gitgo-fake-env", Some(only_first.as_os_str())),
+            std::ffi::OsStr::new("gitgo-fake-env"),
+            "non-executable file alone must not be returned"
+        );
     }
 }

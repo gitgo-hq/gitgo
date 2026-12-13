@@ -87,6 +87,11 @@ pub struct ImpactMatcher<'d> {
     options: MatchOptions,
     by_operation: HashMap<(HttpMethod, String), Vec<usize>>,
     by_webhook: HashMap<&'d str, Vec<usize>>,
+    /// Embedded/component response field changes keyed by OpenAPI schema name
+    /// (`"discount"`, `"line_item"`, …), paired with the exact property chain
+    /// relative to that schema. Used when a `TypedValue` names a schema with
+    /// no standalone retrieve endpoint.
+    by_schema: HashMap<&'d str, Vec<(usize, Vec<String>)>>,
     /// Operation changes that name a field, for heuristic matching.
     field_changes: Vec<usize>,
 }
@@ -95,6 +100,8 @@ impl<'d> ImpactMatcher<'d> {
     pub fn new(diff: &'d SpecDiff, options: MatchOptions) -> Self {
         let mut by_operation: HashMap<(HttpMethod, String), Vec<usize>> = HashMap::new();
         let mut by_webhook: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_schema: HashMap<&str, Vec<(usize, Vec<String>)>> = HashMap::new();
+        let mut seen_schema: HashSet<(&str, Vec<String>, String, Severity)> = HashSet::new();
         let mut field_changes = Vec::new();
         for (i, change) in diff.changes.iter().enumerate() {
             match &change.location.surface {
@@ -105,6 +112,21 @@ impl<'d> ImpactMatcher<'d> {
                         .push(i);
                     if !wanted_chain(change).is_empty() {
                         field_changes.push(i);
+                    }
+                    if matches!(change.location.part, ContractPart::Response { .. })
+                        && let Some(schema) = change.location.schema.as_deref()
+                        && let Some(rel) =
+                            relative_schema_chain(schema, &change.location.field_path)
+                    {
+                        let dedup_key = (
+                            schema,
+                            rel.clone(),
+                            format!("{:?}", change.kind),
+                            change.severity,
+                        );
+                        if seen_schema.insert(dedup_key) {
+                            by_schema.entry(schema).or_default().push((i, rel));
+                        }
                     }
                 }
                 Surface::Webhook { name, .. } => {
@@ -117,6 +139,7 @@ impl<'d> ImpactMatcher<'d> {
             options,
             by_operation,
             by_webhook,
+            by_schema,
             field_changes,
         }
     }
@@ -174,20 +197,37 @@ impl ImpactMatcher<'_> {
     /// object): only changes to the fields read count, not changes to the
     /// operation itself, which the code never calls.
     fn match_object_reads(&self, usage: &ApiUsage, out: &mut Impacts) {
-        let Some(op) = &usage.operation else {
-            return;
-        };
         if usage.response_fields.is_empty() {
             return;
         }
-        let key = (op.method, normalize_path(&op.path));
-        for &i in self.by_operation.get(&key).into_iter().flatten() {
-            let change = &self.diff.changes[i];
-            if matches!(change.location.part, ContractPart::Response { .. })
-                && !wanted_chain(change).is_empty()
-                && !match_change(change, usage, out)
-            {
-                return;
+        if let Some(op) = &usage.operation {
+            let key = (op.method, normalize_path(&op.path));
+            for &i in self.by_operation.get(&key).into_iter().flatten() {
+                let change = &self.diff.changes[i];
+                if matches!(change.location.part, ContractPart::Response { .. })
+                    && !wanted_chain(change).is_empty()
+                    && !match_change(change, usage, out)
+                {
+                    return;
+                }
+            }
+            return;
+        }
+        if usage.kind != UsageKind::TypedValue || usage.vendor != "stripe" {
+            return;
+        }
+        for schema in OperationIndex::stripe_schema_candidates(&usage.sdk_path) {
+            for (i, rel_chain) in self.by_schema.get(schema.as_str()).into_iter().flatten() {
+                let change = &self.diff.changes[*i];
+                let wanted: Vec<&str> = rel_chain.iter().map(String::as_str).collect();
+                let hits = covering(&usage.response_fields, &wanted);
+                for field in outermost(&hits) {
+                    if !out
+                        .add(|| impact(change, usage, Some(field.clone()), MatchConfidence::Exact))
+                    {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -614,6 +654,50 @@ fn wanted_chain(change: &SemanticChange) -> Vec<&str> {
             Vec::new()
         }
     }
+}
+
+/// Property chain of `field_path` relative to an embedded `schema`
+/// (e.g. `$.discounts[].<discount>.coupon` with schema `"discount"` → `["coupon"]`,
+/// `$.lines.data[].plan` with schema `"line_item"` → `["plan"]`).
+fn relative_schema_chain(schema: &str, path: &FieldPath) -> Option<Vec<String>> {
+    let segments = path.segments();
+    let tail_props = |start: usize| -> Option<Vec<String>> {
+        let props: Vec<String> = segments[start..]
+            .iter()
+            .filter_map(|s| match s {
+                FieldSegment::Property(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        (!props.is_empty()).then_some(props)
+    };
+    if let Some(idx) = segments
+        .iter()
+        .rposition(|s| matches!(s, FieldSegment::Variant(v) if v == schema))
+    {
+        return tail_props(idx + 1);
+    }
+    if let Some(idx) = segments
+        .iter()
+        .rposition(|s| matches!(s, FieldSegment::Property(p) if p == schema))
+    {
+        return tail_props(idx + 1);
+    }
+    if let Some(idx) = segments
+        .iter()
+        .rposition(|s| matches!(s, FieldSegment::Items | FieldSegment::Variant(_)))
+    {
+        return tail_props(idx + 1);
+    }
+    if segments.len() == 2
+        && matches!(
+            (&segments[0], &segments[1]),
+            (FieldSegment::Property(_), FieldSegment::Property(_))
+        )
+    {
+        return tail_props(1);
+    }
+    None
 }
 
 /// Changes that break a request when the code does not send the field.

@@ -108,6 +108,14 @@ pub(crate) struct ShipArgs {
     /// running branch checks (disabled by default).
     #[arg(long)]
     pub(crate) hydrate_partial: bool,
+    /// Ship a branch whose API impact the built-in check could not compare
+    /// (no API description for the version). The output says so.
+    #[arg(long)]
+    pub(crate) allow_unchecked_api: bool,
+    /// Ship branches that still have uncommitted changes in a linked worktree
+    /// (only their committed tips are merged, with a warning).
+    #[arg(long)]
+    pub(crate) allow_dirty_branches: bool,
     /// Do not append a GitGo `Co-authored-by` trailer to merge commits.
     #[arg(long)]
     pub(crate) no_co_author: bool,
@@ -132,6 +140,8 @@ struct ShipReport {
     pr_url: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cleaned_branches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_cleanup: Vec<LeftOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fast_forwarded_to: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -194,11 +204,17 @@ pub(crate) fn run(
     }
 }
 
+fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Result<ExitCode, Error> {
+    let report = run_ship(repo, base_policy, args)?;
+    emit_ship_report(&report, json)?;
+    Ok(ExitCode::from(report.exit_code))
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "linear safety protocol: validate, sync, pin, train, verify, push"
 )]
-fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Result<ExitCode, Error> {
+fn run_ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs) -> Result<ShipReport, Error> {
     if let Some(cmd) = args.check.as_deref()
         && cmd.trim().is_empty()
     {
@@ -243,6 +259,14 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
         Vec::new()
     };
 
+    // Snapshot local `.gitgo/config.toml` `merge.check_commands` BEFORE
+    // fast-forwarding from remote so newly pulled remote config changes are
+    // never auto-executed without an explicit `--check` flag or user review.
+    let pre_ff_check_commands = gitgo_inventory::RepoConfig::load(repo.dir())
+        .map_err(Error::Invalid)?
+        .map(|c| c.merge.check_commands)
+        .unwrap_or_default();
+
     let (base, fast_forwarded_to) = if use_remote {
         sync_target_with_remote(repo, target, &target_ref, &args.remote, &net_pins)?
     } else {
@@ -252,10 +276,11 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
         (local_tip, None)
     };
 
-    // Load `.gitgo/config.toml` AFTER `sync_target_with_remote` so a
-    // fast-forwarded target's updated check commands and git attribution
-    // settings are picked up.
     let post_ff_cfg = gitgo_inventory::RepoConfig::load(repo.dir()).map_err(Error::Invalid)?;
+    let (cfg_deps_enabled, cfg_vendors) = post_ff_cfg.as_ref().map_or_else(
+        || (true, Vec::new()),
+        |c| (c.deps.enabled, c.apis.vendors.clone()),
+    );
     let effective_check: String = if let Some(cmd) = args.check.as_deref() {
         cmd.to_owned()
     } else {
@@ -263,6 +288,26 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
             .as_ref()
             .map(|c| c.merge.check_commands.clone())
             .unwrap_or_default();
+        if fast_forwarded_to.is_some() && cfg_cmds != pre_ff_check_commands {
+            return Ok(ShipReport {
+                target: target.clone(),
+                remote: use_remote.then(|| args.remote.clone()),
+                base: base.as_str().to_owned(),
+                exit_code: 2,
+                pushed: false,
+                pr_branch: None,
+                pr_url: None,
+                cleaned_branches: Vec::new(),
+                skipped_cleanup: Vec::new(),
+                fast_forwarded_to,
+                left_out: Vec::new(),
+                unpinned: Vec::new(),
+                note: Some(
+                    "`.gitgo/config.toml` `merge.check_commands` changed while fast-forwarding from remote; inspect `.gitgo/config.toml` and rerun, or pass `--check` explicitly".into(),
+                ),
+                train: None,
+            });
+        }
         compose_check_commands(&cfg_cmds).ok_or_else(|| {
             Error::Invalid(
                 "--check is required (or configure `merge.check_commands` in `.gitgo/config.toml`): the train never ships untested".into(),
@@ -365,7 +410,7 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
     }
 
     if names.is_empty() {
-        let report = ShipReport {
+        return Ok(ShipReport {
             target: target.clone(),
             remote: use_remote.then(|| args.remote.clone()),
             base: base.as_str().to_owned(),
@@ -374,14 +419,13 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
             pr_branch: None,
             pr_url: None,
             cleaned_branches: Vec::new(),
+            skipped_cleanup: Vec::new(),
             fast_forwarded_to,
             left_out,
             unpinned: Vec::new(),
             note: Some("nothing to merge".into()),
             train: None,
-        };
-        emit_ship_report(&report, json)?;
-        return Ok(ExitCode::from(3));
+        });
     }
 
     let mut policy = base_policy.clone();
@@ -399,9 +443,80 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
     policy.allow_breaking |= args.allow_breaking;
     policy.allow_ci |= args.allow_ci;
 
+    // Refuse cleanly before running checks if any requested branch is checked
+    // out dirty (or in an uninspectable worktree), unless `--allow-dirty-branches`.
+    if !args.allow_dirty_branches {
+        let health = gitgo_merge::map::worktree_health(repo, &policy)?;
+        let mut dirty_refusals: Vec<LeftOut> = Vec::new();
+        for name in &names {
+            let check_name = gitgo_merge::resolve::resolution_of(name).unwrap_or(name.as_str());
+            for wt in health.worktrees.iter().filter(|w| {
+                w.branch.as_deref() == Some(name.as_str())
+                    || w.branch.as_deref() == Some(check_name)
+            }) {
+                if let Some(ref err) = wt.error {
+                    dirty_refusals.push(LeftOut {
+                        branch: name.clone(),
+                        reason: format!(
+                            "checked out in {} which could not be safely inspected: {}",
+                            gitgo_merge::one_line(&wt.path),
+                            gitgo_merge::one_line(err)
+                        ),
+                    });
+                    break;
+                }
+                if wt.total_dirty_files > 0 {
+                    dirty_refusals.push(LeftOut {
+                        branch: name.clone(),
+                        reason: format!(
+                            "has {} uncommitted file(s) in {} ({} staged, {} modified, {} untracked); commit or stash first, or pass --allow-dirty-branches",
+                            wt.total_dirty_files,
+                            gitgo_merge::one_line(&wt.path),
+                            wt.counts.staged,
+                            wt.counts.modified,
+                            wt.counts.untracked
+                        ),
+                    });
+                    break;
+                }
+            }
+        }
+        if !dirty_refusals.is_empty() {
+            left_out.extend(dirty_refusals);
+            return Ok(ShipReport {
+                target: target.clone(),
+                remote: use_remote.then(|| args.remote.clone()),
+                base: base.as_str().to_owned(),
+                exit_code: 1,
+                pushed: false,
+                pr_branch: None,
+                pr_url: None,
+                cleaned_branches: Vec::new(),
+                skipped_cleanup: Vec::new(),
+                fast_forwarded_to,
+                left_out,
+                unpinned: Vec::new(),
+                note: Some(
+                    "refused to ship branch(es) with uncommitted or uninspectable worktree changes; commit/stash first or pass --allow-dirty-branches".into(),
+                ),
+                train: None,
+            });
+        }
+    }
+
+    // The built-in API and dependency analysis runs as the train's analysis;
+    // the user's command above is the only build, and the only thing that verifies.
+    let (analysis, deps_check) =
+        crate::merge::ship_analysis(repo, &policy, &names, cfg_deps_enabled, &cfg_vendors)?;
     let train_opts = TrainOptions {
         dry_run: false,
         check: Some(effective_check),
+        check_is_build: true,
+        analysis,
+        allow_unchecked_api: args.allow_unchecked_api,
+        allow_dirty_branches: args.allow_dirty_branches,
+        defer: std::collections::BTreeMap::new(),
+        deps_check,
         check_timeout: Duration::from_secs(args.check_timeout),
         block_drops: true,
         drop_budget: Duration::from_secs(args.drop_budget.max(1)),
@@ -422,7 +537,7 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
             } else {
                 "another merge run is using this repository; run again later"
             };
-            let report = ShipReport {
+            return Ok(ShipReport {
                 target: target.clone(),
                 remote: use_remote.then(|| args.remote.clone()),
                 base: base.as_str().to_owned(),
@@ -431,14 +546,13 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
                 pr_branch: None,
                 pr_url: None,
                 cleaned_branches: Vec::new(),
+                skipped_cleanup: Vec::new(),
                 fast_forwarded_to,
                 left_out,
                 unpinned: Vec::new(),
                 note: Some(note.into()),
                 train: None,
-            };
-            emit_ship_report(&report, json)?;
-            return Ok(ExitCode::from(3));
+            });
         }
         Err(e) => return Err(e),
     };
@@ -453,6 +567,7 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
     let mut pr_branch: Option<String> = None;
     let mut pr_url: Option<String> = None;
     let mut cleaned_branches: Vec<String> = Vec::new();
+    let mut skipped_cleanup: Vec<LeftOut> = Vec::new();
     let mut note: Option<String> = None;
 
     if let Some(to) = moved_to {
@@ -663,7 +778,7 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
                     )
                 });
                 if args.cleanup {
-                    cleaned_branches =
+                    (cleaned_branches, skipped_cleanup) =
                         cleanup_landed_branches(repo, target, &current, &train_report)?;
                 }
             }
@@ -689,7 +804,7 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
         });
     }
 
-    let report = ShipReport {
+    Ok(ShipReport {
         target: target.clone(),
         remote: use_remote.then(|| args.remote.clone()),
         base: base.as_str().to_owned(),
@@ -698,14 +813,13 @@ fn ship(repo: &Repo, base_policy: &Policy, args: &ShipArgs, json: bool) -> Resul
         pr_branch,
         pr_url,
         cleaned_branches,
+        skipped_cleanup,
         fast_forwarded_to,
         left_out,
         unpinned,
         note,
         train: Some(train_report),
-    };
-    emit_ship_report(&report, json)?;
-    Ok(ExitCode::from(code))
+    })
 }
 
 /// Extracts an explicit `[HOST/]OWNER/REPO` spec for `gh --repo=...` from a
@@ -742,17 +856,91 @@ fn parse_gh_repo_spec(remote_url: &str) -> Option<String> {
     }
 }
 
+/// Wraps `text` in a Markdown inline code span using enough backticks that
+/// any backticks inside `text` cannot break out of the span.
+fn markdown_code_span(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if text.starts_with('`')
+        || text.ends_with('`')
+        || (text.starts_with(' ') && text.ends_with(' ') && text.bytes().any(|b| b != b' '))
+    {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
 fn build_pr_body(target: &str, landed: &[&str], include_badge: bool) -> String {
+    let target_span = markdown_code_span(target);
     let mut body = format!(
-        "Verified merge train batch into `{target}` via `gitgo merge ship --pr`.\n\n### Landed branches\n"
+        "Verified merge train batch into {target_span} via `gitgo merge ship --pr`.\n\n### Landed branches\n"
     );
     for branch in landed {
-        let _ = writeln!(body, "- `{branch}`");
+        let branch_span = markdown_code_span(branch);
+        let _ = writeln!(body, "- {branch_span}");
     }
     if include_badge {
         body.push_str(&crate::badge::ship_pr_footer(landed.len()));
     }
     body
+}
+
+const GH_GIT_PINS: [(&str, &str); 4] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("protocol.allow", "never"),
+    ("core.sshCommand", "false"),
+];
+
+fn build_gh_pr_command(
+    gh: &Path,
+    dir: &Path,
+    repo_spec: Option<&str>,
+    target: &str,
+    ship_branch: &str,
+    title: &str,
+    body: &str,
+) -> Command {
+    let mut cmd = Command::new(gh);
+    for (k, _) in std::env::vars_os() {
+        if let Some(s) = k.to_str()
+            && s.starts_with("GIT_")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    set_absolute_path(&mut cmd);
+    cmd.env("GIT_CONFIG_COUNT", GH_GIT_PINS.len().to_string());
+    for (idx, (key, val)) in GH_GIT_PINS.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{idx}"), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), val);
+    }
+    cmd.current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(["pr", "create"]);
+    if let Some(spec) = repo_spec {
+        cmd.arg(format!("--repo={spec}"));
+    }
+    cmd.args([
+        format!("--base={target}"),
+        format!("--head={ship_branch}"),
+        format!("--title={title}"),
+        format!("--body={body}"),
+    ]);
+    cmd
 }
 
 /// Opens a pull request via `gh` for `--pr` when the repository points at a
@@ -808,30 +996,15 @@ fn open_pull_request(
     let gh = find_program("gh")
         .ok_or_else(|| "`gh` CLI not found in an absolute directory of PATH".to_owned())?;
     refuse_inside(repo, &gh).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(&gh);
-    for (k, _) in std::env::vars_os() {
-        if let Some(s) = k.to_str()
-            && s.starts_with("GIT_")
-        {
-            cmd.env_remove(&k);
-        }
-    }
-    set_absolute_path(&mut cmd);
-    cmd.current_dir(dir)
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(["pr", "create"]);
-    if let Some(ref spec) = repo_spec {
-        cmd.arg(format!("--repo={spec}"));
-    }
-    cmd.args([
-        format!("--base={target}"),
-        format!("--head={ship_branch}"),
-        format!("--title={title}"),
-        format!("--body={body}"),
-    ]);
+    let mut cmd = build_gh_pr_command(
+        &gh,
+        dir,
+        repo_spec.as_deref(),
+        target,
+        ship_branch,
+        &title,
+        &body,
+    );
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("`gh` CLI unavailable ({e})"))?;
@@ -896,14 +1069,16 @@ fn open_pull_request(
 /// Deletes local branches that were merged by this train, only after proving
 /// each branch still sits at its verified tip, is an ancestor of `pushed_tip`,
 /// is not checked out in any worktree (even one whose folder is gone), and
-/// is not being rebased or bisected.
+/// is not being rebased or bisected. Returns `(cleaned, skipped)` so branches
+/// left in place because of a checked-out worktree are reported explicitly.
 fn cleanup_landed_branches(
     repo: &Repo,
     target: &str,
     pushed_tip: &Oid,
     train: &TrainReport,
-) -> Result<Vec<String>, Error> {
+) -> Result<(Vec<String>, Vec<LeftOut>), Error> {
     let mut cleaned = Vec::new();
+    let mut skipped = Vec::new();
     let worktrees = train::worktrees(repo)?;
     for b in &train.branches {
         if !matches!(b.outcome, Outcome::Merged { .. } | Outcome::AlreadyMerged) {
@@ -913,11 +1088,24 @@ fn cleanup_landed_branches(
             continue;
         }
         let branch_ref = format!("refs/heads/{}", b.branch);
-        if worktrees
+        if let Some(wt) = worktrees
             .iter()
-            .any(|w| w.branch.as_deref() == Some(branch_ref.as_str()))
-            || train::busy(repo, &b.branch).is_some()
+            .find(|w| w.branch.as_deref() == Some(branch_ref.as_str()))
         {
+            skipped.push(LeftOut {
+                branch: b.branch.clone(),
+                reason: format!(
+                    "checked out in worktree {}",
+                    gitgo_merge::one_line(&wt.path.to_string_lossy())
+                ),
+            });
+            continue;
+        }
+        if let Some(why) = train::busy(repo, &b.branch) {
+            skipped.push(LeftOut {
+                branch: b.branch.clone(),
+                reason: gitgo_merge::one_line(&why).into_owned(),
+            });
             continue;
         }
         let Some(now_tip) = repo.ref_target(&branch_ref)? else {
@@ -938,7 +1126,7 @@ fn cleanup_landed_branches(
             cleaned.push(b.branch.clone());
         }
     }
-    Ok(cleaned)
+    Ok((cleaned, skipped))
 }
 
 fn check_info_attributes(repo: &Repo) -> Result<(), Error> {
@@ -1047,33 +1235,64 @@ fn net_config(
             "config",
             "-z",
             "--show-scope",
+            "--show-origin",
             "--get-regexp",
             r"^(core\.sshcommand|credential\..*helper)$",
         ])
         .output()?;
+    if out.status.success() {
+        Ok(parse_net_config(&out.stdout, repo.dir()))
+    } else {
+        Ok(vec!["core.sshCommand=ssh".to_owned()])
+    }
+}
+
+fn parse_net_config(stdout: &[u8], repo_dir: &Path) -> Vec<String> {
+    let repo_canon = repo_dir
+        .canonicalize()
+        .unwrap_or_else(|_| repo_dir.to_path_buf());
     let mut pins = Vec::new();
     let mut ssh_cmd = "ssh".to_owned();
-    if out.status.success() {
-        let mut fields = out.stdout.split(|b| *b == 0);
-        while let (Some(scope_b), Some(kv_b)) = (fields.next(), fields.next()) {
-            let scope = String::from_utf8_lossy(scope_b);
-            if !matches!(scope.as_ref(), "global" | "system" | "command") {
+    let mut fields = stdout.split(|b| *b == 0);
+    while let (Some(scope_b), Some(origin_b), Some(kv_b)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        let scope = String::from_utf8_lossy(scope_b);
+        // Include `"unknown"` alongside `"global" | "system" | "command"` so
+        // macOS Xcode's distribution gitconfig (`credential.helper=osxkeychain`)
+        // is preserved, while still rejecting any file inside the repository.
+        if !matches!(scope.as_ref(), "global" | "system" | "command" | "unknown") {
+            continue;
+        }
+        if scope.as_ref() == "unknown" {
+            let origin = String::from_utf8_lossy(origin_b);
+            let Some(raw_path) = origin.strip_prefix("file:") else {
                 continue;
-            }
-            let kv = String::from_utf8_lossy(kv_b);
-            let (key, val) = kv.split_once('\n').unwrap_or((kv.as_ref(), ""));
-            if key.contains('=') {
-                continue;
-            }
-            if key.eq_ignore_ascii_case("core.sshcommand") {
-                val.clone_into(&mut ssh_cmd);
+            };
+            let p = Path::new(raw_path);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
             } else {
-                pins.push(format!("{key}={val}"));
+                repo_dir.join(p)
+            };
+            let resolved = abs.canonicalize().unwrap_or(abs);
+            if resolved.starts_with(&repo_canon) || resolved.starts_with(repo_dir) {
+                continue;
             }
+        }
+        let kv = String::from_utf8_lossy(kv_b);
+        let (key, val) = kv.split_once('\n').unwrap_or((kv.as_ref(), ""));
+        if key.contains('=') {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("core.sshcommand") {
+            val.clone_into(&mut ssh_cmd);
+        } else {
+            pins.push(format!("{key}={val}"));
         }
     }
     pins.push(format!("core.sshCommand={ssh_cmd}"));
-    Ok(pins)
+    pins
 }
 
 fn sync_target_with_remote(
@@ -1685,6 +1904,13 @@ fn emit_ship_report(report: &ShipReport, json: bool) -> Result<(), Error> {
         let _ = writeln!(text, "left out {}: {}", lo.branch, lo.reason);
     }
     if let Some(train) = &report.train {
+        if let Some(note) = &train.api_not_checked {
+            let _ = writeln!(
+                text,
+                "API impact not checked: {}",
+                gitgo_merge::one_line(note)
+            );
+        }
         for b in &train.branches {
             let label = match &b.outcome {
                 Outcome::Merged { .. } => "merged    ",
@@ -1722,6 +1948,14 @@ fn emit_ship_report(report: &ShipReport, json: bool) -> Result<(), Error> {
     }
     if !report.cleaned_branches.is_empty() {
         let _ = writeln!(text, "cleaned   : {}", report.cleaned_branches.join(", "));
+    }
+    for sk in &report.skipped_cleanup {
+        let _ = writeln!(
+            text,
+            "kept      : {} ({})",
+            gitgo_merge::one_line(&sk.branch),
+            gitgo_merge::one_line(&sk.reason)
+        );
     }
     if let Some(note) = &report.note {
         let safe_note = crate::render::clean(note);
@@ -1813,6 +2047,8 @@ mod tests {
             pr_title: None,
             cleanup: false,
             hydrate_partial: false,
+            allow_unchecked_api: false,
+            allow_dirty_branches: false,
             no_co_author: false,
         }
     }
@@ -2107,6 +2343,63 @@ mod tests {
             "Verified merge train batch into `main` via `gitgo merge ship --pr`.\n\n\
              ### Landed branches\n\
              - `feat/auth`\n"
+        );
+
+        // Backticks in branch or target names must be fenced so they cannot break out
+        // of inline code spans and inject raw Markdown.
+        let backticks = super::build_pr_body("main", &["feat/`injected`", "fix/a``b"], false);
+        assert!(
+            backticks.contains("- `` feat/`injected` ``\n"),
+            "trailing backtick must be fenced and space-padded: {backticks}"
+        );
+        assert!(
+            backticks.contains("- ```fix/a``b```\n"),
+            "double backtick must be fenced with triple backticks: {backticks}"
+        );
+
+        // `build_gh_pr_command` must pin git safety overrides via GIT_CONFIG_COUNT.
+        let cmd = super::build_gh_pr_command(
+            Path::new("/usr/bin/gh"),
+            Path::new("/tmp"),
+            Some("org/repo"),
+            "main",
+            "gitgo/ship-12345678",
+            "title",
+            "body",
+        );
+        let envs: std::collections::BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("GIT_CONFIG_COUNT").and_then(Option::as_deref),
+            Some("4")
+        );
+        let pairs: Vec<(&str, &str)> = (0..4)
+            .map(|i| {
+                (
+                    envs.get(&format!("GIT_CONFIG_KEY_{i}"))
+                        .and_then(Option::as_deref)
+                        .unwrap_or(""),
+                    envs.get(&format!("GIT_CONFIG_VALUE_{i}"))
+                        .and_then(Option::as_deref)
+                        .unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("core.hooksPath", "/dev/null"),
+                ("core.fsmonitor", "false"),
+                ("protocol.allow", "never"),
+                ("core.sshCommand", "false"),
+            ]
         );
     }
 
@@ -2518,7 +2811,7 @@ mod tests {
     }
 
     #[test]
-    fn ship_pins_gpg_openpgp_handles_deleted_at_branch_and_loads_post_ff_check_commands() {
+    fn ship_pins_gpg_openpgp_handles_deleted_at_branch_and_refuses_newly_pulled_check_commands() {
         assert!(super::SHIP_GIT_PINS.contains(&"gpg.openpgp.program=false"));
 
         let (root, origin, local) = setup_with_origin("deleted-at-and-post-ff");
@@ -2533,8 +2826,9 @@ mod tests {
         assert_eq!(code, ExitCode::from(3));
 
         // Remote advances `main` with a `.gitgo/config.toml` defining `merge.check_commands`.
-        // `ship` without `--check` must fast-forward first and then load the new check command.
+        // `ship` without explicit `--check` must REFUSE to auto-execute newly pulled commands!
         let peer = root.join("peer");
+        let marker = root.join("pulled-cmd-ran.txt");
         git(
             &root,
             &[
@@ -2547,7 +2841,10 @@ mod tests {
         std::fs::create_dir_all(peer.join(".gitgo")).unwrap();
         std::fs::write(
             peer.join(".gitgo/config.toml"),
-            "[merge]\ncheck_commands = [\"test -f shipped.txt\"]\n",
+            format!(
+                "[merge]\ncheck_commands = [\"touch '{}' && test -f shipped.txt\"]\n",
+                marker.display()
+            ),
         )
         .unwrap();
         git(&peer, &["add", ".gitgo/config.toml"]);
@@ -2557,9 +2854,41 @@ mod tests {
         let tip = feature(&local, "feat/post-ff", "shipped.txt");
         let mut args = base_args(vec![format!("feat/post-ff@{}", &tip[..8])], "unused");
         args.check = None;
+        let report = super::run_ship(&repo, &Policy::default(), &args).unwrap();
+        assert_eq!(report.exit_code, 2);
+        assert!(!report.pushed);
+        assert!(
+            report.fast_forwarded_to.is_some(),
+            "structured report must preserve fast_forwarded_to: {report:?}"
+        );
+        let note = report.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("merge.check_commands") && note.contains("--check"),
+            "expected actionable refusal note for newly pulled check_commands, got: {note}"
+        );
+        let json_val = serde_json::to_value(&report).unwrap();
+        assert_eq!(json_val["exit_code"], 2);
+        assert_eq!(json_val["pushed"], false);
+        assert_eq!(
+            json_val["fast_forwarded_to"].as_str(),
+            report.fast_forwarded_to.as_deref()
+        );
+        assert!(
+            json_val["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("merge.check_commands"))
+        );
+        assert!(
+            !marker.exists(),
+            "newly pulled remote check_commands must NEVER execute automatically"
+        );
+
+        // Passing an explicit `--check` still succeeds even when remote modified config.toml.
+        args.check = Some("test -f shipped.txt".into());
         let code2 = run(&repo, &Policy::default(), &args, true).unwrap();
         assert_eq!(code2, ExitCode::SUCCESS);
         assert!(local.join("shipped.txt").is_file());
+        assert!(!marker.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2611,6 +2940,98 @@ mod tests {
         assert!(
             !msg2.contains("Co-authored-by:"),
             "expected --no-co-author to omit trailer:\n{msg2}"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parse_net_config_preserves_unknown_scope_osxkeychain_and_rejects_repo_files_m7() {
+        let repo_dir = Path::new("/tmp/ship-m7-repo");
+        let stdout = concat!(
+            "unknown\0file:/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig\0credential.helper\nosxkeychain\0",
+            "unknown\0file:/tmp/ship-m7-repo/.git/config\0credential.helper\n!evil-repo-helper\0",
+            "local\0file:.git/config\0credential.helper\n!local-helper\0",
+            "global\0file:/var/lib/dev-home/.gitconfig\0credential.https://github.com.helper\n!gh-helper\0",
+            "system\0file:/etc/gitconfig\0core.sshCommand\n/usr/bin/ssh -F /etc/ssh\0",
+        );
+        let pins = super::parse_net_config(stdout.as_bytes(), repo_dir);
+        assert!(
+            pins.iter().any(|p| p == "credential.helper=osxkeychain"),
+            "macOS Xcode unknown-scope osxkeychain must be preserved: {pins:?}"
+        );
+        assert!(
+            pins.iter()
+                .any(|p| p == "credential.https://github.com.helper=!gh-helper"),
+            "{pins:?}"
+        );
+        assert_eq!(
+            pins.last().map(String::as_str),
+            Some("core.sshCommand=/usr/bin/ssh -F /etc/ssh"),
+            "{pins:?}"
+        );
+        assert!(
+            !pins
+                .iter()
+                .any(|p| p.contains("evil-repo-helper") || p.contains("local-helper")),
+            "repo-local and in-repo unknown-scope helpers must be rejected: {pins:?}"
+        );
+    }
+
+    #[test]
+    fn ship_refuses_dirty_linked_worktree_unless_allow_dirty_branches() {
+        let (root, _origin, local) = setup_with_origin("ship-dirty-wt");
+        let wt = root.join("wt-feat");
+        let wt_str = wt.to_string_lossy().into_owned();
+        git(
+            &local,
+            &["worktree", "add", "-q", "-b", "feat/dirty", &wt_str, "main"],
+        );
+        std::fs::write(wt.join("committed.txt"), "ok\n").unwrap();
+        git(&wt, &["add", "committed.txt"]);
+        git(&wt, &["commit", "-q", "-m", "add committed"]);
+        let tip = git(&wt, &["rev-parse", "HEAD"]);
+        // Leave uncommitted file in the linked worktree.
+        std::fs::write(wt.join("wip.txt"), "uncommitted\n").unwrap();
+
+        let repo = Repo::open(&local).unwrap();
+        let mut args = base_args(
+            vec![format!("feat/dirty@{}", &tip[..8])],
+            "test -f committed.txt",
+        );
+        args.no_fetch = true;
+        args.no_push = true;
+
+        // Default `ship` refuses dirty linked-worktree branches cleanly before checks run.
+        let report = super::run_ship(&repo, &Policy::default(), &args).unwrap();
+        assert_eq!(report.exit_code, 1, "{report:#?}");
+        assert!(
+            report.train.is_none(),
+            "must refuse before running train checks"
+        );
+        assert!(
+            report
+                .left_out
+                .iter()
+                .any(|lo| lo.branch == "feat/dirty" && lo.reason.contains("uncommitted")),
+            "{report:#?}"
+        );
+
+        // With `--allow-dirty-branches`, ship proceeds and warns on the merged branch.
+        args.allow_dirty_branches = true;
+        let report_allow = super::run_ship(&repo, &Policy::default(), &args).unwrap();
+        assert_eq!(report_allow.exit_code, 0, "{report_allow:#?}");
+        let train_report = report_allow.train.as_ref().expect("train ran");
+        let br = train_report
+            .branches
+            .iter()
+            .find(|b| b.branch == "feat/dirty")
+            .expect("feat/dirty result");
+        assert!(
+            br.problems
+                .iter()
+                .any(|p| p.code == "dirty_source_worktree"),
+            "{br:#?}"
         );
 
         std::fs::remove_dir_all(&root).unwrap();

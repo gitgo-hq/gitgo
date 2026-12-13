@@ -698,31 +698,76 @@ fn member_allows_null(m: &Value) -> bool {
             .is_some_and(|arr| arr.iter().any(Value::is_null))
 }
 
-fn all_of_allows_null(wrapper: &Value, members: &[&Value]) -> bool {
-    // OpenAPI 3.0/3.1 wrapper idiom: `{ "nullable": true, "allOf": [{ "$ref": "..." }] }`
-    // or `{ "nullable": true, "$ref": "..." }` (either directly or behind a `$ref` wrapper).
-    if wrapper.get("nullable").and_then(Value::as_bool) == Some(true)
-        || members.iter().any(|m| {
-            m.get("nullable").and_then(Value::as_bool) == Some(true)
-                && (m.get("allOf").is_some() || m.get("$ref").is_some())
-        })
-    {
-        return true;
+fn schema_allows_null_resolved(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    visited: &mut HashSet<*const Value>,
+) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH || !visited.insert(std::ptr::from_ref(schema)) {
+        return false;
     }
-    let mut saw_constraint = false;
-    for &m in members {
-        if member_constrains_value(m) {
+    let direct_nullable = schema_allows_null(schema);
+    if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
+        if all_of.is_empty() {
+            return member_allows_null(schema);
+        }
+        // Classic OpenAPI 3.0 nullable `$ref` wrapper idiom:
+        // `{ "nullable": true, "allOf": [{ "$ref": "..." }] }`.
+        if direct_nullable
+            && !member_constrains_value(schema)
+            && all_of.len() == 1
+            && all_of[0].get("$ref").is_some()
+            && all_of[0].as_object().is_some_and(|o| o.len() == 1)
+        {
+            return true;
+        }
+        let mut saw_constraint = false;
+        let mut any_allows = direct_nullable;
+        if member_constrains_value(schema) {
             saw_constraint = true;
-            if !member_allows_null(m) {
+            if !member_allows_null(schema) {
                 return false;
             }
         }
+        for sub in all_of {
+            let mut sub_visited = visited.clone();
+            let sub_allows = schema_allows_null_resolved(root, sub, depth + 1, &mut sub_visited);
+            if sub_allows {
+                any_allows = true;
+            }
+            let mut sub_members = Vec::new();
+            let mut m_vis = HashSet::new();
+            collect_all_of_members(root, sub, depth + 1, &mut m_vis, &mut sub_members);
+            if sub_members.iter().any(|m| member_constrains_value(m)) {
+                saw_constraint = true;
+                if !sub_allows {
+                    return false;
+                }
+            }
+        }
+        return if saw_constraint { true } else { any_allows };
     }
-    if saw_constraint {
-        true
-    } else {
-        members.iter().copied().any(schema_allows_null)
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        if direct_nullable {
+            return true;
+        }
+        if member_constrains_value(schema) && !member_allows_null(schema) {
+            return false;
+        }
+        if let Some(pointer) = reference.strip_prefix('#')
+            && let Some(target) = root.pointer(&percent_decode(pointer))
+        {
+            return schema_allows_null_resolved(root, target, depth + 1, visited);
+        }
+        return false;
     }
+    member_allows_null(schema)
+}
+
+fn all_of_allows_null(root: &Value, schema: &Value, depth: usize) -> bool {
+    let mut visited = HashSet::new();
+    schema_allows_null_resolved(root, schema, depth, &mut visited)
 }
 
 fn schema_types(schema: &Value) -> Vec<&str> {
@@ -868,7 +913,7 @@ fn check_value_schema(
     if members.is_empty() {
         return SchemaCheckOutcome::Checked;
     }
-    if actual.is_null() && all_of_allows_null(schema, &members) {
+    if actual.is_null() && all_of_allows_null(root, schema, depth) {
         return SchemaCheckOutcome::Checked;
     }
 
@@ -1651,6 +1696,85 @@ mod tests {
                 .iter()
                 .any(|(c, _)| c.contains("oneof-ambiguous")),
             "depth boundary must not emit false oneof-ambiguous: {boundary_errs:?}"
+        );
+    }
+
+    #[test]
+    fn all_of_requires_all_constraining_members_to_allow_null_l4() {
+        let spec = json!({
+            "openapi": "3.0.3",
+            "components": {
+                "schemas": {
+                    "Base": {
+                        "type": "object",
+                        "properties": { "id": { "type": "string" } }
+                    }
+                }
+            },
+            "paths": {
+                "/null-check": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "nullable_ref_plus_non_null": {
+                                                "allOf": [
+                                                    { "nullable": true, "$ref": "#/components/schemas/Base" },
+                                                    { "type": "object", "required": ["id"] }
+                                                ]
+                                            },
+                                            "nullable_wrapper_plus_non_null": {
+                                                "allOf": [
+                                                    { "nullable": true, "allOf": [{ "$ref": "#/components/schemas/Base" }] },
+                                                    { "type": "string" }
+                                                ]
+                                            },
+                                            "both_nullable": {
+                                                "allOf": [
+                                                    { "nullable": true, "$ref": "#/components/schemas/Base" },
+                                                    { "type": "object", "nullable": true }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let doc = Document::from_value(spec).unwrap();
+        let inter = Interaction {
+            id: Some("l4-null".into()),
+            method: "POST".into(),
+            path: "/null-check".into(),
+            request_body: Some(json!({
+                "nullable_ref_plus_non_null": null,
+                "nullable_wrapper_plus_non_null": null,
+                "both_nullable": null
+            })),
+            response_status: Some(200),
+            response_body: None,
+        };
+        let errs = validate_interaction(&doc, &inter);
+        assert!(
+            errs.iter()
+                .any(|(c, _)| c == "request-type-mismatch:nullable_ref_plus_non_null"),
+            "allOf with nullable $ref + non-nullable object must reject null: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|(c, _)| c == "request-type-mismatch:nullable_wrapper_plus_non_null"),
+            "allOf with nullable wrapper + non-nullable string must reject null: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|(c, _)| c.contains("both_nullable")),
+            "allOf where every constraining member allows null must accept null: {errs:?}"
         );
     }
 }

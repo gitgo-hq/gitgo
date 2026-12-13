@@ -5,18 +5,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use clap::{Args, ValueEnum};
 use gitgo_core::Severity as ApiSeverity;
-use gitgo_core::encoding::{decode_text_lossy, decode_text_strict, detect_utf16};
+use gitgo_core::encoding::{TextEncoding, decode_text_lossy, decode_text_strict, detect_utf16};
 use gitgo_graphql::{DiffOptions as GraphqlDiffOptions, Schema as GraphqlSchema, diff_schemas};
 use gitgo_inventory::{
-    Ecosystem, ManifestSummary, Package, RepoConfig, RepoInventory, ScanLimits, dedupe,
-    detect_vendors, lockfile_kind, parse_lockfile_distinct, parse_manifest, scan_directory,
+    Ecosystem, LockfileKind, ManifestSummary, Package, RepoConfig, RepoInventory, ScanLimits,
+    dedupe, detect_vendors, lockfile_kind, parse_lockfile_distinct, parse_manifest, scan_directory,
     unread_manifest,
 };
 use gitgo_merge::gate::{self, CheckScope, Severity as GateSeverity};
@@ -39,12 +40,14 @@ const OSV_VULN_URL_PREFIX: &str = "https://api.osv.dev/v1/vulns/";
 const OSV_BATCH_SIZE: usize = 500;
 const MAX_OSV_HYDRATE: usize = 500;
 const OSV_HYDRATE_WORKERS: usize = 12;
+const OSV_HYDRATE_RETRY_DELAY: Duration = Duration::from_millis(300);
 const OSV_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_OSV_PAGES: usize = 5;
 const MAX_OSV_RESPONSE_BYTES: &str = "16777216";
 const MAX_SCAN_FILE_BYTES: u64 = 512 * 1024;
 const MAX_LOCKFILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SECURITY_FILES: usize = 4000;
+const MAX_GENERATED_SECURITY_FILES: usize = 4000;
 const MAX_CHANGESET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHANGESET_BYTES_U64: u64 = 4 * 1024 * 1024;
 const MAX_CHANGESET_FILES: usize = 200;
@@ -68,14 +71,56 @@ Allowlisting false positives:
   3. Inline comments, for secret findings only, on the line (or the line before it):
        // gitgo:ignore            or  # gitgo:ignore
        // gitgo:ignore-next-line  or  # gitgo:ignore-next-line
-     (Private keys, BiDi trojans, and conflict markers are never suppressed.)";
+     (Private keys, BiDi trojans, and conflict markers are never suppressed.)
+
+  4. A reviewed secret, by file path and rule, with a reason printed on every run:
+       [[security.allow]]
+       path = \"fixtures/**/*.ts\"
+       rule = \"secret_content\"        # or sec:secret_content, sample_token
+       reason = \"test fixture, not a live key\"
+
+     Each entry needs a path, a rule and a reason; an unknown key is an error.
+     Private keys are never dropped. Entries apply to `gitgo check` and the
+     pre-commit hook. `gitgo merge` does not read them yet, so a merge train
+     still blocks what an entry allows.
+
+  5. Generated output is not content-scanned by --full or watch: *.tsbuildinfo,
+     *.js.map, *.css.map, any .next/ folder, and the root dist/ and build/ folders.
+     The report lists the files it skipped. To scan them, set
+       [security]
+       full_scan_ignore_paths = []
+     in .gitgo/config.toml (a non-empty list replaces the defaults).";
 
 /// Build a hardened `git` command that never lazy-fetches from a partial-clone
-/// promisor remote, never invokes hooks/SSH/transport helpers, and scrubs
-/// ambient `GIT_*` environment variables, except the index git named for
-/// this run ([`hook_index_file`]).
+/// promisor remote, never invokes hooks, SSH, transport, GPG, proxy, or
+/// `askPass` helpers, and scrubs ambient `GIT_*` environment variables. Only
+/// preserves `GIT_INDEX_FILE` from [`hook_index_file`] when `keep_hook_index`
+/// is true (i.e. `--staged` checks).
+fn safe_git_command_with_index(dir: &Path, keep_hook_index: bool) -> Command {
+    let mut cmd = hardened_git(dir, GitEnvPolicy::ScrubAllExceptHookIndex);
+    cmd.args([
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.git.allow=never",
+        "-c",
+        "diff.external=",
+        "-c",
+        "gpg.program=false",
+        "-c",
+        "core.gitProxy=",
+        "-c",
+        "core.askPass=",
+    ]);
+    if !keep_hook_index {
+        cmd.env_remove("GIT_INDEX_FILE");
+    }
+    cmd
+}
+
+/// Hardened `git` command without `GIT_INDEX_FILE` (for non-staged operations).
 fn safe_git_command(dir: &Path) -> Command {
-    hardened_git(dir, GitEnvPolicy::ScrubAllExceptHookIndex)
+    safe_git_command_with_index(dir, false)
 }
 
 /// Variables dropped from the advisory lookup's `curl`. Proxy and CA
@@ -84,13 +129,11 @@ const CURL_UNSET: [&str; 3] = ["CURL_HOME", "CURL_SSL_BACKEND", "SSLKEYLOGFILE"]
 
 /// Directories the tree walk never enters: dependencies, build output and
 /// version control data.
-const SKIPPED_DIRS: [&str; 9] = [
+const SKIPPED_DIRS: [&str; 7] = [
     ".git",
     ".jj",
     "target",
     "node_modules",
-    ".next",
-    "dist",
     ".venv",
     "venv",
     "__pycache__",
@@ -124,6 +167,10 @@ pub(crate) struct CheckArgs {
     /// Fingerprint external APIs and vendor SDK usage.
     #[arg(long)]
     pub(crate) api: bool,
+    /// Directory of vendor API spec files (`gitgo bump --list-specs` names
+    /// them) for calls the built-in catalog does not cover. With --api.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) specs: Option<PathBuf>,
     /// Check only staged git index changes (for pre-commit hooks).
     #[arg(long, conflicts_with = "base")]
     pub(crate) staged: bool,
@@ -181,14 +228,63 @@ struct DepAdvisory {
     dev: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     delta_status: Option<String>,
+    /// The OSV record for this advisory could not be read (failed or capped),
+    /// so `summary` is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detail_missing: bool,
+    /// 1-based line of the package's entry in its lockfile, when found. Not
+    /// serialized; findings fall back to line 1.
+    #[serde(skip)]
+    line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct DepsDelta {
+    /// Advisories on the new side that the old side did not have.
     introduced: usize,
-    fixed: usize,
+    /// Old-side advisories that no longer affect the new side. `None` when the
+    /// removed side was not looked up (offline, unreadable lockfile, or lookup failed).
+    fixed: Option<usize>,
+    /// The advisories `fixed` counts: they applied to a removed version and
+    /// apply to nothing in the new tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fixed_advisories: Vec<DepAdvisory>,
+    /// Advisories both sides share (still affected).
     preexisting: usize,
     changed_lockfiles: usize,
+    /// False when `--offline` skipped the advisory lookup.
+    advisories_checked: bool,
+}
+
+/// Splits advisories that applied to removed versions into those the new
+/// tree no longer carries (fixed) and those it still carries (count only).
+fn split_fixed_advisories(
+    removed: &[DepAdvisory],
+    new_keys: &HashSet<(String, String, String, String)>,
+) -> (Vec<DepAdvisory>, usize) {
+    let mut fixed = Vec::new();
+    let mut still_present = 0usize;
+    for adv in removed {
+        if advisory_alias_keys(adv)
+            .iter()
+            .any(|k| new_keys.contains(k))
+        {
+            still_present += 1;
+        } else {
+            fixed.push(adv.clone());
+        }
+    }
+    (fixed, still_present)
+}
+
+/// `(ecosystem, lowercased name, directory)` of a package, as the advisory
+/// alias keys use.
+fn name_key(p: &Package) -> (String, String, String) {
+    (
+        p.ecosystem.as_str().to_ascii_lowercase(),
+        p.name.to_ascii_lowercase(),
+        parent_of(p.path.as_str()).to_owned(),
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -246,6 +342,36 @@ pub(crate) struct CheckReport {
     pub(crate) notes: Vec<String>,
 }
 
+#[cfg(test)]
+impl CheckReport {
+    pub(crate) fn sample_for_tui_test(findings: Vec<Finding>) -> Self {
+        let blocking = findings
+            .iter()
+            .filter(|f| f.severity == SecSeverity::Block)
+            .count();
+        let warnings = warning_count(&findings);
+        Self {
+            path: "/tmp/sample-repo".to_owned(),
+            config_loaded: true,
+            security_checked: true,
+            deps_checked: false,
+            api_checked: false,
+            offline: true,
+            files_scanned: 12,
+            blocking,
+            warnings,
+            findings,
+            dependencies: None,
+            vendors: None,
+            vcs_kind: None,
+            changeset_id: None,
+            dropped_edits: Vec::new(),
+            api_changes: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct DepsSummary {
     manifests: usize,
@@ -287,6 +413,59 @@ pub(crate) fn run(args: &CheckArgs) -> Result<ExitCode, CliError> {
         CheckFailOn::Never => false,
     };
     Ok(exit_gate(failed))
+}
+
+/// Rule code of the notice for a changed call site whose API description is
+/// not loaded.
+pub(crate) const API_SPEC_NOT_CACHED_RULE: &str = "api:spec_not_cached";
+
+/// The findings that count as warnings for `--fail-on warn`, the badge and
+/// the summary. Notices that an API description is not loaded are shown, but
+/// are not warnings: they change no exit code.
+fn warning_count(findings: &[Finding]) -> usize {
+    findings
+        .iter()
+        .filter(|f| {
+            f.severity == SecSeverity::Warn
+                && f.rule_code != API_SPEC_NOT_CACHED_RULE
+                && f.rule_code != crate::bump::NOT_CHECKED_RULE
+        })
+        .count()
+}
+
+#[cfg(test)]
+mod warning_count_tests {
+    use super::*;
+
+    fn finding(rule_code: &str, severity: SecSeverity) -> Finding {
+        Finding {
+            rule_code: rule_code.to_owned(),
+            pattern_key: "api_conformance:stripe".to_owned(),
+            severity,
+            path: "app.ts".to_owned(),
+            line: 1,
+            title: "t".to_owned(),
+            detail: "d".to_owned(),
+        }
+    }
+
+    /// `--fail-on warn` fails on warnings; the description notice is not one,
+    /// so a check whose only new item is that notice keeps its exit code.
+    #[test]
+    fn spec_not_cached_notice_is_not_a_warning() {
+        let only_notice = [
+            finding(API_SPEC_NOT_CACHED_RULE, SecSeverity::Warn),
+            finding(crate::bump::NOT_CHECKED_RULE, SecSeverity::Warn),
+        ];
+        assert_eq!(warning_count(&only_notice), 0);
+        // A real warning, such as a stale lockfile, still counts.
+        let stale = [
+            finding(API_SPEC_NOT_CACHED_RULE, SecSeverity::Warn),
+            finding("api:stale_lockfile", SecSeverity::Warn),
+            finding("api:removed_operation", SecSeverity::Block),
+        ];
+        assert_eq!(warning_count(&stale), 1);
+    }
 }
 
 #[allow(
@@ -333,27 +512,76 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut files_scanned = 0usize;
 
+    // Scoped `--staged` / `--base` runs skip full-tree `scan_directory` so
+    // pre-commit hooks and branch deltas stay sub-100ms on large repos.
+    let scoped_delta = toplevel.is_some() && (args.staged || args.base.is_some());
+    let delta_deps_mode = deps_on && scoped_delta;
+    let need_full_inv = (deps_on && !delta_deps_mode) || (run_api && !scoped_delta);
+
+    let staged_only = if run_api
+        && args.staged
+        && let Some(top) = toplevel.as_deref()
+    {
+        let sub = scope_prefix(&root, top);
+        let staged_paths = git_staged_changed_paths(top)?;
+        let set: HashSet<String> = staged_paths
+            .into_iter()
+            .filter_map(|(full, status)| {
+                if status == 'D' {
+                    return None;
+                }
+                sub.as_deref()
+                    .map_or_else(|| Some(full.clone()), |prefix| within_scope(&full, prefix))
+            })
+            .collect();
+        Some(set)
+    } else {
+        None
+    };
+
+    // Run independent read-only scan phases concurrently:
     // 1. Security + secrets + SQL migrations + infra config
-    if security_on {
-        let (n, mut sec_findings, sec_notes) = run_security_checks(&root, args, &config)?;
+    // 2. Full repository inventory (when not in scoped delta mode)
+    // 3. Deterministic external API conformance checks
+    let (sec_res, inv, conformance_res) = std::thread::scope(|s| {
+        let inv_handle = need_full_inv.then(|| {
+            let root = &root;
+            s.spawn(move || {
+                scan_directory(
+                    root,
+                    ScanLimits {
+                        scan_source_files: run_api,
+                        ..ScanLimits::default()
+                    },
+                )
+            })
+        });
+        let conf_handle = run_api.then(|| {
+            let root = &root;
+            let base = args.base.as_deref();
+            let specs = args.specs.as_deref();
+            let staged_ref = staged_only.as_ref();
+            s.spawn(move || crate::bump::check_api_conformance(root, base, specs, staged_ref))
+        });
+        let sec_res = if security_on {
+            Some(run_security_checks(&root, args, &config))
+        } else {
+            None
+        };
+        let inv = inv_handle.and_then(|h| h.join().ok());
+        let conformance_res = conf_handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err(CliError::Model("API conformance worker panicked".into())))
+        });
+        (sec_res, inv, conformance_res)
+    });
+
+    if let Some(res) = sec_res {
+        let (n, mut sec_findings, sec_notes) = res?;
         files_scanned += n;
         findings.append(&mut sec_findings);
         notes.extend(sec_notes);
     }
-
-    // 2. Shared inventory scan (powers full --deps and --api vendor discovery)
-    let delta_deps_mode = deps_on && toplevel.is_some() && (args.staged || args.base.is_some());
-    let inv: Option<RepoInventory> = if (deps_on && !delta_deps_mode) || run_api {
-        Some(scan_directory(
-            &root,
-            ScanLimits {
-                scan_source_files: run_api,
-                ..ScanLimits::default()
-            },
-        ))
-    } else {
-        None
-    };
 
     // 3. Dependencies + optional OSV vulnerability check (with true --staged / --base delta)
     let dependencies = if deps_on {
@@ -370,6 +598,7 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
         } else {
             let inv = inv.as_ref().expect("inventory computed");
             Some(evaluate_deps_full(
+                &root,
                 inv,
                 args,
                 &config,
@@ -383,31 +612,10 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
 
     // 4. External API vendor fingerprint + deterministic API conformance checks
     let vendors = if run_api {
-        let staged_only = if args.staged
-            && let Some(top) = toplevel.as_deref()
-        {
-            let sub = scope_prefix(&root, top);
-            let staged_paths = git_staged_changed_paths(top)?;
-            let set: HashSet<String> = staged_paths
-                .into_iter()
-                .filter_map(|(full, status)| {
-                    if status == 'D' {
-                        return None;
-                    }
-                    sub.as_deref()
-                        .map_or_else(|| Some(full.clone()), |prefix| within_scope(&full, prefix))
-                })
-                .collect();
-            Some(set)
-        } else {
-            None
+        let conformance = match conformance_res {
+            Some(res) => res?,
+            None => Vec::new(),
         };
-        let conformance = crate::bump::check_api_conformance(
-            &root,
-            args.base.as_deref(),
-            None,
-            staged_only.as_ref(),
-        )?;
         let api_sub = toplevel.as_deref().and_then(|top| scope_prefix(&root, top));
         let mut api_ignore_paths = config.merge.ignore_paths.clone();
         for p in &config.security.ignore_paths {
@@ -418,6 +626,20 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
         for af in conformance {
             let af_rel = af.path.replace('\\', "/");
             let af_repo_rel = to_repo_rel(api_sub.as_deref(), &af_rel);
+            if af.rule_code == crate::bump::NOT_CHECKED_RULE {
+                // `api:not_checked` groups all unchecked calls for an API version
+                // onto `calls[0].path`, so only skip it when it represents a
+                // single call on an ignored path — never let an ignored first
+                // path drop unchecked calls in other files. Emit as a coverage
+                // note so `--fail-on warn` does not fail when `--specs` is omitted.
+                if af.not_checked.is_some_and(|meta| meta.calls == 1)
+                    && is_path_ignored(&af_rel, &af_repo_rel, &api_ignore_paths)
+                {
+                    continue;
+                }
+                notes.push(format!("{} — {}", af.title, af.detail));
+                continue;
+            }
             if is_path_ignored(&af_rel, &af_repo_rel, &api_ignore_paths) {
                 continue;
             }
@@ -440,16 +662,35 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
                 detail: af.detail,
             });
         }
-        inv.as_ref().map(|i| i.vendors.clone())
+        if let Some(ref i) = inv {
+            Some(i.vendors.clone())
+        } else {
+            Some(detect_scoped_vendors(
+                &root,
+                toplevel.as_deref(),
+                args,
+                staged_only.as_ref(),
+            ))
+        }
     } else {
         None
     };
+
+    for (entry, count) in apply_security_allow(&mut findings, &config.security.allow) {
+        notes.push(format!(
+            "{count} {} allowed by .gitgo/config.toml: {} ({}): {}",
+            if count == 1 { "secret" } else { "secrets" },
+            entry.path,
+            entry.rule,
+            entry.reason
+        ));
+    }
 
     let blocking = findings
         .iter()
         .filter(|f| f.severity == SecSeverity::Block)
         .count();
-    let warnings = findings.len().saturating_sub(blocking);
+    let warnings = warning_count(&findings);
 
     Ok(CheckReport {
         path: root.display().to_string(),
@@ -470,6 +711,100 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
         api_changes: Vec::new(),
         notes,
     })
+}
+
+/// Detect external API vendors only in changed/staged files for scoped
+/// `--staged` and `--base` checks, avoiding a full-repository directory walk.
+fn detect_scoped_vendors(
+    root: &Path,
+    toplevel: Option<&Path>,
+    args: &CheckArgs,
+    staged_only: Option<&HashSet<String>>,
+) -> Vec<gitgo_inventory::DetectedVendor> {
+    let mut rel_paths: Vec<String> = if let Some(staged) = staged_only {
+        staged.iter().cloned().collect()
+    } else if let (Some(base), Some(top)) = (args.base.as_deref(), toplevel) {
+        let sub = scope_prefix(root, top);
+        let mb = merge_base(top, base).unwrap_or_else(|| base.to_owned());
+        let range = format!("{mb}..HEAD");
+        git_range_changed_paths(top, &range)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(full, status)| {
+                if status == 'D' {
+                    return None;
+                }
+                sub.as_deref()
+                    .map_or_else(|| Some(full.clone()), |prefix| within_scope(&full, prefix))
+            })
+            .collect()
+    } else {
+        return Vec::new();
+    };
+    if rel_paths.is_empty() {
+        return Vec::new();
+    }
+    rel_paths.sort();
+    rel_paths.dedup();
+
+    let mut manifests = Vec::new();
+    let mut packages = Vec::new();
+    let mut source_samples: Vec<(String, String)> = Vec::new();
+
+    for rel in rel_paths.into_iter().take(400) {
+        let abs = root.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        if meta.len() <= 2 * 1024 * 1024
+            && let Some(kind) = lockfile_kind(&rel)
+            && let Ok(text) = std::fs::read_to_string(&abs)
+        {
+            if let Ok((pkgs, _)) = parse_lockfile_distinct(&rel, &text) {
+                packages.extend(pkgs);
+            }
+            if matches!(kind, LockfileKind::Requirements)
+                && let Some(m) = parse_manifest(&rel, &text)
+            {
+                manifests.push(m);
+            }
+            continue;
+        }
+        if meta.len() <= 2 * 1024 * 1024
+            && matches!(
+                gitgo_inventory::basename(&rel),
+                "Cargo.toml"
+                    | "package.json"
+                    | "pyproject.toml"
+                    | "go.mod"
+                    | "composer.json"
+                    | "Gemfile"
+            )
+            && let Ok(text) = std::fs::read_to_string(&abs)
+        {
+            if let Some(m) = parse_manifest(&rel, &text) {
+                manifests.push(m);
+            }
+            continue;
+        }
+        if meta.len() <= 64 * 1024
+            && let Ok(text) = std::fs::read_to_string(&abs)
+        {
+            source_samples.push((rel, text));
+        }
+    }
+    if manifests.is_empty() && packages.is_empty() && source_samples.is_empty() {
+        return Vec::new();
+    }
+    let (deduped_pkgs, _) = dedupe(packages);
+    let sample_refs: Vec<(&str, &str)> = source_samples
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    detect_vendors(&manifests, &deduped_pkgs, &sample_refs)
 }
 
 /// `.gitgo/config.toml` in PATH, else at the repository root.
@@ -961,17 +1296,14 @@ fn evaluate_changeset_bytes(
                     scan_head.lines().collect()
                 };
                 for hit in line_hits {
-                    if !is_non_suppressible_finding(&hit.rule_code, &hit.detail)
+                    if !is_non_suppressible(&hit.rule_code, &hit.detail)
                         && (path_suppressed
                             || (!cs_config.security.allow_patterns.is_empty()
-                                && (matches_allow_pattern(
-                                    &hit.detail,
+                                && allow_subject_matches_in_lines(
+                                    &head_lines,
+                                    hit.line,
                                     &cs_config.security.allow_patterns,
-                                ) || head_lines.get(hit.line.saturating_sub(1)).is_some_and(
-                                    |l| {
-                                        matches_allow_pattern(l, &cs_config.security.allow_patterns)
-                                    },
-                                ))))
+                                )))
                     {
                         continue;
                     }
@@ -1106,11 +1438,21 @@ fn evaluate_changeset_bytes(
         evaluate_changeset_spec_diff(spec, &mut seen, &mut findings, &mut api_changes)?;
     }
 
+    for (entry, count) in apply_security_allow(&mut findings, &cs_config.security.allow) {
+        notes.push(format!(
+            "{count} {} allowed by .gitgo/config.toml: {} ({}): {}",
+            if count == 1 { "secret" } else { "secrets" },
+            entry.path,
+            entry.rule,
+            entry.reason
+        ));
+    }
+
     let blocking = findings
         .iter()
         .filter(|f| f.severity == SecSeverity::Block)
         .count();
-    let warnings = findings.len().saturating_sub(blocking);
+    let warnings = warning_count(&findings);
 
     Ok(CheckReport {
         path: source_label.to_owned(),
@@ -1470,7 +1812,7 @@ fn push_security_gate_hits(
     findings: &mut Vec<Finding>,
 ) {
     for ch in hits {
-        if only_non_suppressible && !is_non_suppressible_rule(&ch.rule_code) {
+        if only_non_suppressible && !is_non_suppressible(&ch.rule_code, &ch.detail) {
             continue;
         }
         if let Some(file_lines) = lines
@@ -1799,6 +2141,7 @@ fn run_security_checks(
             sub_prefix.as_deref(),
             &mut seen,
             &mut findings,
+            &mut notes,
         )?;
         files_checked = files_checked.max(visited);
     } else if use_git_diff {
@@ -1907,18 +2250,21 @@ fn drop_allowed_gate_secrets(
                 return true;
             };
             let prev = n.checked_sub(2).and_then(|i| lines.get(i)).copied();
-            return !gate_secret_allowed(&f.detail, line, prev, config);
+            let block = block_comment_state_before(&lines, n.saturating_sub(1));
+            return !gate_secret_allowed_with_block(&f.detail, line, prev, block, config);
         }
         // Line-less finding (wrapped multi-line secret or per-file cap overflow):
         // drop only when NO non-allowed line or remaining text still triggers
         // that secret kind.
+        let mut block = BlockCommentState::None;
         let mut remaining = String::with_capacity(content.len());
         for (idx, &line) in lines.iter().enumerate() {
             let prev = idx.checked_sub(1).and_then(|i| lines.get(i)).copied();
-            if !gate_secret_allowed(&f.detail, line, prev, config) {
+            if !gate_secret_allowed_with_block(&f.detail, line, prev, block, config) {
                 remaining.push_str(line);
             }
             remaining.push('\n');
+            block = advance_block_comment_state(line, block);
         }
         gate::text_has_secret_kind(rel, &remaining, &f.detail)
     });
@@ -1926,8 +2272,19 @@ fn drop_allowed_gate_secrets(
 
 /// Whether the user allowed the gate secret described by `detail` on
 /// `line` (`prev` is the line before it).
+#[cfg(test)]
 fn gate_secret_allowed(detail: &str, line: &str, prev: Option<&str>, config: &RepoConfig) -> bool {
-    if detail.contains("private key") {
+    gate_secret_allowed_with_block(detail, line, prev, BlockCommentState::None, config)
+}
+
+fn gate_secret_allowed_with_block(
+    detail: &str,
+    line: &str,
+    prev: Option<&str>,
+    block: BlockCommentState,
+    config: &RepoConfig,
+) -> bool {
+    if detail.to_ascii_lowercase().contains("private key") {
         return false;
     }
     if gitgo_sec::secrets::has_inline_ignore_directive(line)
@@ -1936,7 +2293,7 @@ fn gate_secret_allowed(detail: &str, line: &str, prev: Option<&str>, config: &Re
         return true;
     }
     if !config.security.allow_patterns.is_empty()
-        && matches_allow_pattern(line, &config.security.allow_patterns)
+        && allow_subject_matches_with_block(line, block, &config.security.allow_patterns)
     {
         return true;
     }
@@ -1964,6 +2321,42 @@ fn only_demo_tokens(line: &str) -> bool {
         }
     }
     any
+}
+
+/// Drops the secret findings that a `[[security.allow]]` entry covers: the
+/// finding's path matches the entry's glob and the rule is the entry's.
+/// Private keys and non-suppressible findings are never dropped. Returns each
+/// entry that dropped any, with how many.
+fn apply_security_allow<'a>(
+    findings: &mut Vec<Finding>,
+    entries: &'a [gitgo_inventory::config::SecurityAllow],
+) -> Vec<(&'a gitgo_inventory::config::SecurityAllow, usize)> {
+    let mut counts = vec![0usize; entries.len()];
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    findings.retain(|f| {
+        let rule = f.rule_code.strip_prefix("sec:").unwrap_or(&f.rule_code);
+        let secret_rule = matches!(rule, "secret_content" | "sample_token");
+        if !secret_rule
+            || f.detail.to_ascii_lowercase().contains("private key")
+            || is_non_suppressible(&f.rule_code, &f.detail)
+        {
+            return true;
+        }
+        let hit = entries.iter().enumerate().find(|(_, e)| {
+            e.rule.strip_prefix("sec:").unwrap_or(&e.rule) == rule
+                && is_ignored_path(&f.path, std::slice::from_ref(&e.path))
+        });
+        match hit {
+            Some((i, _)) => {
+                counts[i] += 1;
+                false
+            }
+            None => true,
+        }
+    });
+    entries.iter().zip(counts).filter(|(_, c)| *c > 0).collect()
 }
 
 pub(crate) fn to_repo_rel(sub_prefix: Option<&str>, rel: &str) -> String {
@@ -2067,15 +2460,20 @@ fn run_git_gate(
         };
         let mut p_detail = p.detail;
         if is_path_ignored(&path, &repo_rel, &config.security.ignore_paths) {
-            if !is_non_suppressible_finding(&p.code, &p_detail) {
+            if !is_non_suppressible(&p.code, &p_detail) {
                 continue;
             }
             // Say why the user's ignore_paths did not hide it.
             p_detail.push_str(" (reported even under `ignore_paths`)");
         }
-        if !is_non_suppressible_finding(&p.code, &p_detail)
+        let parsed_line = parse_line_hint(&p_detail);
+        let line = parsed_line.unwrap_or(1);
+        if !is_non_suppressible(&p.code, &p_detail)
             && !config.security.allow_patterns.is_empty()
-            && matches_allow_pattern(&p_detail, &config.security.allow_patterns)
+            && let Some(line_no) = parsed_line
+            && let Some(text) =
+                read_gate_file_text(&mut const_eval_cache, root, git_top, &path, &repo_rel, args)
+            && allow_subject_matches_in_text(text, line_no, &config.security.allow_patterns)
         {
             continue;
         }
@@ -2083,7 +2481,6 @@ fn run_git_gate(
             GateSeverity::Block => SecSeverity::Block,
             GateSeverity::Warn => SecSeverity::Warn,
         };
-        let line = parse_line_hint(&p_detail).unwrap_or(1);
         if matches!(p.code.as_str(), "sec:shell_injection" | "sec:sql_injection")
             && let Some(text) =
                 read_gate_file_text(&mut const_eval_cache, root, git_top, &path, &repo_rel, args)
@@ -2459,6 +2856,19 @@ fn raw_bytes_to_rel_path(raw: &[u8]) -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TreeScanLimits {
+    max_files: usize,
+    max_generated_files: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeFileScan {
+    Skipped,
+    ScannedNormal,
+    ScannedGenerated,
+}
+
 /// Walks the files under `root`, and in a git repository also the tracked
 /// files `.gitignore` hides, for the secret, SQL migration and infra config
 /// checks (with `--full` or outside a git repository, the code rules plus
@@ -2466,8 +2876,8 @@ fn raw_bytes_to_rel_path(raw: &[u8]) -> Option<PathBuf> {
 /// are a true superset of working-tree checks). Returns how many files it read;
 /// files it could not read in full come back as a warning.
 #[allow(
-    clippy::too_many_lines,
-    reason = "single-pass walk + tracked-file backfill with full-mode symlink, path, and node_modules checks"
+    clippy::too_many_arguments,
+    reason = "delegates tree-walk parameters with default file caps"
 )]
 fn scan_tree(
     root: &Path,
@@ -2477,6 +2887,39 @@ fn scan_tree(
     sub_prefix: Option<&str>,
     seen: &mut HashSet<(String, String, usize, String)>,
     findings: &mut Vec<Finding>,
+    notes: &mut Vec<String>,
+) -> Result<usize, CliError> {
+    scan_tree_with_limits(
+        root,
+        args,
+        config,
+        git_root,
+        sub_prefix,
+        seen,
+        findings,
+        notes,
+        TreeScanLimits {
+            max_files: MAX_SECURITY_FILES,
+            max_generated_files: MAX_GENERATED_SECURITY_FILES,
+        },
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single-pass walk + tracked-file backfill with full-mode symlink, path, and node_modules checks"
+)]
+fn scan_tree_with_limits(
+    root: &Path,
+    args: &CheckArgs,
+    config: &RepoConfig,
+    git_root: Option<&Path>,
+    sub_prefix: Option<&str>,
+    seen: &mut HashSet<(String, String, usize, String)>,
+    findings: &mut Vec<Finding>,
+    notes: &mut Vec<String>,
+    limits: TreeScanLimits,
 ) -> Result<usize, CliError> {
     // Non-git directory scans have no git gate pass, so always enforce full
     // rules (PEM private keys, BiDi Trojan Source, conflict markers, symlinks,
@@ -2509,9 +2952,12 @@ fn scan_tree(
 
     let mut traversed: HashSet<String> = HashSet::new();
     let mut too_large: Vec<String> = Vec::new();
+    let mut generated: Vec<String> = Vec::new();
     let mut capped = false;
     let mut visited = 0usize;
+    let mut generated_visited = 0usize;
     let mut nm_count = 0usize;
+    let mut walk_files: Vec<(String, PathBuf, bool)> = Vec::new();
     for entry in walker.flatten() {
         let Some(ft) = entry.file_type() else {
             continue;
@@ -2525,7 +2971,11 @@ fn scan_tree(
                     || is_path_ignored(&rel, &repo_rel, &config.security.full_scan_ignore_paths);
                 check_full_path_rules(&rel, &repo_rel, suppressed, seen, findings);
                 check_full_symlink(&rel, &repo_rel, entry.path(), suppressed, seen, findings);
-                if visited < MAX_SECURITY_FILES {
+                if suppressed {
+                    if generated_visited < limits.max_generated_files {
+                        generated_visited += 1;
+                    }
+                } else if visited < limits.max_files {
                     visited += 1;
                 }
             }
@@ -2539,23 +2989,26 @@ fn scan_tree(
         };
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         traversed.insert(rel.clone());
-        if visited >= MAX_SECURITY_FILES {
-            capped = true;
-            break;
-        }
-        if scan_tree_file(
-            &rel,
-            entry.path(),
-            sub_prefix,
-            full_rules,
-            config,
-            seen,
-            findings,
-            &mut too_large,
-        ) {
-            visited += 1;
-        }
+        let repo_rel = to_repo_rel(sub_prefix, &rel);
+        let suppressed = is_path_ignored(&rel, &repo_rel, &config.security.ignore_paths)
+            || is_path_ignored(&rel, &repo_rel, &config.security.full_scan_ignore_paths);
+        walk_files.push((rel, entry.path().to_path_buf(), suppressed));
     }
+
+    scan_tree_candidates_parallel(
+        &walk_files,
+        sub_prefix,
+        full_rules,
+        config,
+        limits,
+        &mut visited,
+        &mut generated_visited,
+        &mut capped,
+        seen,
+        findings,
+        &mut too_large,
+        &mut generated,
+    );
 
     // Tracked files the walk skipped: `.gitignore` hides a file added with
     // `git add -f`, and a branch can add both.
@@ -2600,7 +3053,11 @@ fn scan_tree(
                 if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
                     check_full_path_rules(&rel, &repo_rel, suppressed, seen, findings);
                     check_full_symlink(&rel, &repo_rel, &abs, suppressed, seen, findings);
-                    if visited < MAX_SECURITY_FILES {
+                    if suppressed {
+                        if generated_visited < limits.max_generated_files {
+                            generated_visited += 1;
+                        }
+                    } else if visited < limits.max_files {
                         visited += 1;
                     }
                     continue;
@@ -2626,21 +3083,25 @@ fn scan_tree(
                     }
                     continue;
                 }
-                if visited >= MAX_SECURITY_FILES {
+                if !suppressed && visited >= limits.max_files {
                     capped = true;
                     break;
                 }
-                if scan_tree_file(
+                match scan_tree_file(
                     &rel,
                     &abs,
                     sub_prefix,
                     full_rules,
+                    generated_visited < limits.max_generated_files,
                     config,
                     seen,
                     findings,
                     &mut too_large,
+                    &mut generated,
                 ) {
-                    visited += 1;
+                    TreeFileScan::Skipped => {}
+                    TreeFileScan::ScannedNormal => visited += 1,
+                    TreeFileScan::ScannedGenerated => generated_visited += 1,
                 }
                 continue;
             }
@@ -2687,21 +3148,27 @@ fn scan_tree(
                 }
                 continue;
             }
-            if visited >= MAX_SECURITY_FILES {
+            let suppressed = is_path_ignored(&rel, &repo_rel, &config.security.ignore_paths)
+                || is_path_ignored(&rel, &repo_rel, &config.security.full_scan_ignore_paths);
+            if !suppressed && visited >= limits.max_files {
                 capped = true;
                 break;
             }
-            if scan_tree_file(
+            match scan_tree_file(
                 &rel,
                 &abs,
                 sub_prefix,
                 full_rules,
+                generated_visited < limits.max_generated_files,
                 config,
                 seen,
                 findings,
                 &mut too_large,
+                &mut generated,
             ) {
-                visited += 1;
+                TreeFileScan::Skipped => {}
+                TreeFileScan::ScannedNormal => visited += 1,
+                TreeFileScan::ScannedGenerated => generated_visited += 1,
             }
         }
     }
@@ -2744,7 +3211,8 @@ fn scan_tree(
     }
 
     push_coverage_findings(capped, &too_large, seen, findings);
-    Ok(visited)
+    push_generated_notes(&generated, config, notes);
+    Ok(visited + generated_visited)
 }
 
 fn is_skipped_dir(name: &str) -> bool {
@@ -2850,8 +3318,12 @@ fn is_source_or_config_path(rel: &str) -> bool {
 fn decode_scannable_bytes(rel: &str, bytes: &[u8]) -> ScannedContent {
     let has_utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
     if let Some(decoded) = decode_text_strict(bytes) {
-        let raw_utf8_fallback = has_utf16_bom.then(|| {
-            let tail = &bytes[2..];
+        let raw_utf8_fallback = matches!(
+            decoded.encoding,
+            TextEncoding::Utf16Le | TextEncoding::Utf16Be
+        )
+        .then(|| {
+            let tail = if has_utf16_bom { &bytes[2..] } else { bytes };
             String::from_utf8_lossy(tail).into_owned()
         });
         return ScannedContent::Text {
@@ -2882,9 +3354,15 @@ fn decode_scannable_bytes(rel: &str, bytes: &[u8]) -> ScannedContent {
     if !bytes.contains(&0) {
         // Text in another encoding (one CP1252 byte is enough to fail
         // UTF-8): read it with the odd bytes replaced, never skip it.
+        let decoded = decode_text_lossy(bytes);
+        let raw_utf8_fallback = matches!(
+            decoded.encoding,
+            TextEncoding::Utf16Le | TextEncoding::Utf16Be
+        )
+        .then(|| String::from_utf8_lossy(bytes).into_owned());
         return ScannedContent::Text {
-            text: decode_text_lossy(bytes).text,
-            raw_utf8_fallback: None,
+            text: decoded.text,
+            raw_utf8_fallback,
         };
     }
     ScannedContent::Binary
@@ -2913,8 +3391,213 @@ fn push_nul_content_finding(
     );
 }
 
-/// Checks one file of the tree walk; `false` when it was not read (ignored,
-/// empty, binary, or too large, which is added to `too_large`).
+struct TreeFileResult {
+    outcome: TreeFileScan,
+    findings: Vec<Finding>,
+    too_large: Vec<String>,
+    generated: Vec<String>,
+}
+
+/// Scans collected tree-walk files in bounded parallel batches, merging
+/// results in exact walk order so file caps, generated-file caps, and finding
+/// ordering stay 100% deterministic.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "bounded parallel fan-out preserving deterministic file-cap and generated-cap accounting"
+)]
+fn scan_tree_candidates_parallel(
+    candidates: &[(String, PathBuf, bool)],
+    sub_prefix: Option<&str>,
+    full_rules: bool,
+    config: &RepoConfig,
+    limits: TreeScanLimits,
+    visited: &mut usize,
+    generated_visited: &mut usize,
+    capped: &mut bool,
+    seen: &mut HashSet<(String, String, usize, String)>,
+    findings: &mut Vec<Finding>,
+    too_large: &mut Vec<String>,
+    generated: &mut Vec<String>,
+) {
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let mut cursor = 0usize;
+    while cursor < candidates.len() {
+        let rem_normal = limits.max_files.saturating_sub(*visited);
+        if rem_normal == 0 {
+            if candidates[cursor..]
+                .iter()
+                .any(|(_, _, suppressed)| !*suppressed)
+            {
+                *capped = true;
+            }
+            // Still drain leading suppressed entries before the first normal entry if any.
+            let mut end = cursor;
+            while end < candidates.len() && candidates[end].2 {
+                end += 1;
+            }
+            if end == cursor {
+                break;
+            }
+            for (rel, abs, _) in &candidates[cursor..end] {
+                match scan_tree_file(
+                    rel,
+                    abs,
+                    sub_prefix,
+                    full_rules,
+                    *generated_visited < limits.max_generated_files,
+                    config,
+                    seen,
+                    findings,
+                    too_large,
+                    generated,
+                ) {
+                    TreeFileScan::Skipped => {}
+                    TreeFileScan::ScannedNormal => *visited += 1,
+                    TreeFileScan::ScannedGenerated => *generated_visited += 1,
+                }
+            }
+            cursor = end;
+            if cursor < candidates.len() {
+                *capped = true;
+                break;
+            }
+            continue;
+        }
+
+        // Build a chunk whose normal count <= rem_normal and whose suppressed
+        // count (when still under max_generated_files) <= rem_gen so every
+        // file's `scan_generated_content` decision matches serial execution.
+        let rem_gen = limits
+            .max_generated_files
+            .saturating_sub(*generated_visited);
+        let allow_gen = rem_gen > 0;
+        let mut normal_in_chunk = 0usize;
+        let mut gen_in_chunk = 0usize;
+        let mut end = cursor;
+        while end < candidates.len() && end - cursor < 256 {
+            let suppressed = candidates[end].2;
+            if suppressed {
+                if allow_gen && gen_in_chunk >= rem_gen {
+                    break;
+                }
+                gen_in_chunk += 1;
+            } else {
+                if normal_in_chunk >= rem_normal {
+                    break;
+                }
+                normal_in_chunk += 1;
+            }
+            end += 1;
+        }
+        let chunk = &candidates[cursor..end];
+        cursor = end;
+
+        let chunk_workers = workers.min(chunk.len());
+        let results: Vec<TreeFileResult> = if chunk_workers <= 1 {
+            chunk
+                .iter()
+                .map(|(rel, abs, _)| {
+                    let mut local_seen = HashSet::new();
+                    let mut local_findings = Vec::new();
+                    let mut local_too_large = Vec::new();
+                    let mut local_generated = Vec::new();
+                    let outcome = scan_tree_file(
+                        rel,
+                        abs,
+                        sub_prefix,
+                        full_rules,
+                        allow_gen,
+                        config,
+                        &mut local_seen,
+                        &mut local_findings,
+                        &mut local_too_large,
+                        &mut local_generated,
+                    );
+                    TreeFileResult {
+                        outcome,
+                        findings: local_findings,
+                        too_large: local_too_large,
+                        generated: local_generated,
+                    }
+                })
+                .collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let mut indexed: Vec<(usize, TreeFileResult)> = Vec::with_capacity(chunk.len());
+            std::thread::scope(|s| {
+                let next = &next;
+                let handles: Vec<_> = (0..chunk_workers)
+                    .map(|_| {
+                        s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= chunk.len() {
+                                    break;
+                                }
+                                let (ref rel, ref abs, _) = chunk[idx];
+                                let mut local_seen = HashSet::new();
+                                let mut local_findings = Vec::new();
+                                let mut local_too_large = Vec::new();
+                                let mut local_generated = Vec::new();
+                                let outcome = scan_tree_file(
+                                    rel,
+                                    abs,
+                                    sub_prefix,
+                                    full_rules,
+                                    allow_gen,
+                                    config,
+                                    &mut local_seen,
+                                    &mut local_findings,
+                                    &mut local_too_large,
+                                    &mut local_generated,
+                                );
+                                local.push((
+                                    idx,
+                                    TreeFileResult {
+                                        outcome,
+                                        findings: local_findings,
+                                        too_large: local_too_large,
+                                        generated: local_generated,
+                                    },
+                                ));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        indexed.extend(part);
+                    }
+                }
+            });
+            indexed.sort_by_key(|(idx, _)| *idx);
+            indexed.into_iter().map(|(_, r)| r).collect()
+        };
+
+        for res in results {
+            for f in res.findings {
+                push_unique_finding(seen, findings, f);
+            }
+            too_large.extend(res.too_large);
+            generated.extend(res.generated);
+            match res.outcome {
+                TreeFileScan::Skipped => {}
+                TreeFileScan::ScannedNormal => *visited += 1,
+                TreeFileScan::ScannedGenerated => *generated_visited += 1,
+            }
+        }
+    }
+}
+
+/// Checks one file of the tree walk, distinguishing normal source files from
+/// suppressed generated/ignored files so generated output uses its own bounded
+/// cap and cannot starve normal source scanning.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -2925,26 +3608,32 @@ fn scan_tree_file(
     abs: &Path,
     sub_prefix: Option<&str>,
     full_rules: bool,
+    scan_generated_content: bool,
     config: &RepoConfig,
     seen: &mut HashSet<(String, String, usize, String)>,
     findings: &mut Vec<Finding>,
     too_large: &mut Vec<String>,
-) -> bool {
+    generated: &mut Vec<String>,
+) -> TreeFileScan {
     let repo_rel = to_repo_rel(sub_prefix, rel);
     let is_gitmodules = !repo_rel.contains(['/', '\\']) && pathname::is_dot_gitmodules(&repo_rel);
-    let suppressed = is_path_ignored(rel, &repo_rel, &config.security.ignore_paths)
-        || is_path_ignored(rel, &repo_rel, &config.security.full_scan_ignore_paths);
+    let ignored = is_path_ignored(rel, &repo_rel, &config.security.ignore_paths);
+    let suppressed =
+        ignored || is_path_ignored(rel, &repo_rel, &config.security.full_scan_ignore_paths);
     if full_rules {
         check_full_path_rules(rel, &repo_rel, suppressed, seen, findings);
     }
-    if suppressed && !full_rules {
-        return false;
+    if suppressed && !scan_generated_content && !is_gitmodules {
+        if !ignored {
+            generated.push(rel.to_owned());
+        }
+        return TreeFileScan::Skipped;
     }
     let Ok(meta) = std::fs::symlink_metadata(abs) else {
-        return false;
+        return TreeFileScan::Skipped;
     };
     if !meta.is_file() || meta.len() == 0 {
-        return false;
+        return TreeFileScan::Skipped;
     }
     if meta.len() > MAX_SCAN_FILE_BYTES {
         if full_rules && is_gitmodules {
@@ -2971,11 +3660,13 @@ fn scan_tree_file(
         }
         if !suppressed && file_starts_as_text(abs) {
             too_large.push(rel.to_owned());
+        } else if suppressed && !ignored && file_starts_as_text(abs) {
+            generated.push(rel.to_owned());
         }
-        return false;
+        return TreeFileScan::Skipped;
     }
     let Ok(bytes) = std::fs::read(abs) else {
-        return false;
+        return TreeFileScan::Skipped;
     };
     if full_rules && is_gitmodules {
         check_full_gitmodules_bytes(rel, &repo_rel, &bytes, suppressed, seen, findings);
@@ -2991,22 +3682,27 @@ fn scan_tree_file(
             }
             (stripped, None)
         }
-        ScannedContent::Binary => return false,
+        ScannedContent::Binary => return TreeFileScan::Skipped,
     };
+    if suppressed && !ignored {
+        // Only the generated-output defaults (or a repo list) hid this non-empty,
+        // non-binary file: say so.
+        generated.push(rel.to_owned());
+    }
 
-    if !suppressed {
-        collect_extra_findings(rel, &content, config, seen, findings);
-        if let Some(ref raw) = raw_fallback {
-            collect_extra_findings(rel, raw, config, seen, findings);
-        }
-    } else if full_rules {
+    if suppressed {
         collect_non_suppressible_extra_findings(rel, &content, true, seen, findings);
         if let Some(ref raw) = raw_fallback {
             collect_non_suppressible_extra_findings(rel, raw, true, seen, findings);
         }
+    } else {
+        collect_extra_findings(rel, &content, config, seen, findings);
+        if let Some(ref raw) = raw_fallback {
+            collect_extra_findings(rel, raw, config, seen, findings);
+        }
     }
 
-    if full_rules {
+    if full_rules || suppressed {
         check_full_conflict_markers(rel, &content, suppressed, seen, findings);
         if let Some(ref raw) = raw_fallback {
             check_full_conflict_markers(rel, raw, suppressed, seen, findings);
@@ -3017,7 +3713,11 @@ fn scan_tree_file(
             scan_full_security_text(rel, raw, is_test_or_ignored, config, seen, findings);
         }
     }
-    true
+    if suppressed {
+        TreeFileScan::ScannedGenerated
+    } else {
+        TreeFileScan::ScannedNormal
+    }
 }
 
 fn scan_full_security_text(
@@ -3049,19 +3749,50 @@ fn scan_full_security_text(
         seen,
         findings,
     );
-    // Always enforce non-suppressible rules (such as BiDi Trojan Source) inside
-    // stripped Rust `#[cfg(test)]` blocks as well.
+    // Always enforce non-suppressible rules (BiDi Trojan Source, embedded NUL,
+    // PEM private keys, conflict markers) inside stripped Rust `#[cfg(test)]`
+    // blocks without re-running every regex over already-scanned production lines.
     if matches!(scan_text, std::borrow::Cow::Owned(_)) {
         let raw_lines: Vec<&str> = text.lines().collect();
-        let raw_hits = security_gate::scan_lines_with_policy(
-            rel,
-            raw_lines.iter().enumerate().map(|(i, l)| (i + 1, *l, true)),
-            &[],
-            true,
-            false,
-        );
-        push_full_security_hits(raw_hits, &raw_lines, true, config, seen, findings);
+        let candidate_lines: Vec<(usize, &str, bool)> = raw_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, raw)| {
+                let stripped = lines.get(i).copied().unwrap_or("");
+                (stripped != *raw && may_trigger_non_suppressible_line(raw)).then_some((
+                    i + 1,
+                    *raw,
+                    true,
+                ))
+            })
+            .collect();
+        if !candidate_lines.is_empty() {
+            let raw_hits =
+                security_gate::scan_lines_with_policy(rel, candidate_lines, &[], true, false);
+            push_full_security_hits(raw_hits, &raw_lines, true, config, seen, findings);
+        }
     }
+}
+
+/// Fast byte-level pre-filter for stripped `#[cfg(test)]` lines: returns true
+/// if `line` could match any line-content rule in [`is_non_suppressible`]
+/// (`sec:bidi_trojan`, `sec:nul_content`, `conflict_markers`, or PEM private keys).
+fn may_trigger_non_suppressible_line(line: &str) -> bool {
+    !line.is_ascii()
+        || line.contains('\0')
+        || line.contains("<<<<<<<")
+        || line.contains("=======")
+        || line.contains(">>>>>>>")
+        || contains_ascii_case_insensitive(line.as_bytes(), b"private key")
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 fn push_full_security_hits(
@@ -3073,7 +3804,7 @@ fn push_full_security_hits(
     findings: &mut Vec<Finding>,
 ) {
     for ch in code_hits {
-        if only_non_suppressible && !is_non_suppressible_rule(&ch.rule_code) {
+        if only_non_suppressible && !is_non_suppressible(&ch.rule_code, &ch.detail) {
             continue;
         }
         if matches!(
@@ -3088,12 +3819,9 @@ fn push_full_security_hits(
         ) {
             continue;
         }
-        if !is_non_suppressible_rule(&ch.rule_code)
+        if !is_non_suppressible(&ch.rule_code, &ch.detail)
             && !config.security.allow_patterns.is_empty()
-            && (matches_allow_pattern(&ch.detail, &config.security.allow_patterns)
-                || lines
-                    .get(ch.line.saturating_sub(1))
-                    .is_some_and(|l| matches_allow_pattern(l, &config.security.allow_patterns)))
+            && allow_subject_matches_in_lines(lines, ch.line, &config.security.allow_patterns)
         {
             continue;
         }
@@ -3184,9 +3912,17 @@ fn git_dirty_working_tree_paths(repo: &Repo) -> Result<Vec<(Vec<u8>, String)>, C
 
 /// Runs `gitgo-sec` extra checks (line-accurate secrets, SQL migration safety,
 /// infra config) on only the dirty/untracked working-tree files in scope.
+struct WtFileOutcome {
+    rel: String,
+    scanned: bool,
+    too_large: bool,
+    content_for_gate_filter: Option<String>,
+    findings: Vec<Finding>,
+}
+
 #[allow(
     clippy::too_many_lines,
-    reason = "handles scoped dirty files, non-UTF-8 Unix paths, and 512 KiB..4 MiB gate allowlist filtering"
+    reason = "handles scoped dirty files, non-UTF-8 Unix paths, parallel content scan, and 512 KiB..4 MiB gate allowlist filtering"
 )]
 fn scan_working_tree_extra(
     repo: &Repo,
@@ -3197,9 +3933,7 @@ fn scan_working_tree_extra(
     findings: &mut Vec<Finding>,
 ) -> Result<usize, CliError> {
     let dirty_paths = git_dirty_working_tree_paths(repo)?;
-    let mut scanned = 0usize;
-    let mut capped = false;
-    let mut too_large = Vec::new();
+    let mut eligible: Vec<(String, PathBuf, u64)> = Vec::new();
     for (raw_full, full) in dirty_paths {
         let is_utf8 = std::str::from_utf8(&raw_full).is_ok();
         let Some(rel) =
@@ -3253,46 +3987,153 @@ fn scan_working_tree_extra(
         if !meta.is_file() || meta.len() == 0 {
             continue;
         }
-        if scanned >= MAX_SECURITY_FILES {
+        eligible.push((rel, abs, meta.len()));
+    }
+
+    // Track files that already have a gate secret so workers only retain
+    // content for `drop_allowed_gate_secrets` when needed.
+    let gate_secret_paths: HashSet<String> = findings
+        .iter()
+        .filter(|f| is_gate_secret(f))
+        .map(|f| f.path.clone())
+        .collect();
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let mut scanned = 0usize;
+    let mut capped = false;
+    let mut too_large = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < eligible.len() {
+        let rem = MAX_SECURITY_FILES.saturating_sub(scanned);
+        if rem == 0 {
             capped = true;
             break;
         }
-        if meta.len() > MAX_SCAN_FILE_BYTES {
-            if file_starts_as_text(&abs) {
-                too_large.push(rel.clone());
+        let chunk_len = rem.min(256).min(eligible.len() - cursor);
+        let chunk = &eligible[cursor..cursor + chunk_len];
+        cursor += chunk_len;
+
+        let scan_one = |rel: &str, abs: &Path, len: u64| -> WtFileOutcome {
+            let needs_gate_filter = gate_secret_paths.contains(&sanitize_output_text(rel));
+            if len > MAX_SCAN_FILE_BYTES {
+                let is_text = file_starts_as_text(abs);
+                let content_for_gate_filter = if len <= gate::MAX_TEXT
+                    && needs_gate_filter
+                    && let Ok(bytes) = read_file_bounded(abs, gate::MAX_TEXT)
+                    && let ScannedContent::Text { text, .. }
+                    | ScannedContent::EmbeddedNul { stripped: text, .. } =
+                        decode_scannable_bytes(rel, &bytes)
+                {
+                    Some(text)
+                } else {
+                    None
+                };
+                return WtFileOutcome {
+                    rel: rel.to_owned(),
+                    scanned: false,
+                    too_large: is_text,
+                    content_for_gate_filter,
+                    findings: Vec::new(),
+                };
             }
-            // If the merge gate already emitted a secret finding on a 512 KiB..4 MiB file,
-            // still read up to `gate::MAX_TEXT` so `gitgo:ignore` / `allow_patterns` apply.
-            if meta.len() <= gate::MAX_TEXT
-                && has_gate_secret_for(&rel, findings)
-                && let Ok(bytes) = read_file_bounded(&abs, gate::MAX_TEXT)
-                && let ScannedContent::Text { text, .. }
-                | ScannedContent::EmbeddedNul { stripped: text, .. } =
-                    decode_scannable_bytes(&rel, &bytes)
-            {
-                drop_allowed_gate_secrets(&rel, &text, config, findings);
+            let Ok(bytes) = std::fs::read(abs) else {
+                return WtFileOutcome {
+                    rel: rel.to_owned(),
+                    scanned: false,
+                    too_large: false,
+                    content_for_gate_filter: None,
+                    findings: Vec::new(),
+                };
+            };
+            let mut local_seen = HashSet::new();
+            let mut local_findings = Vec::new();
+            let (content, raw_fallback) = match decode_scannable_bytes(rel, &bytes) {
+                ScannedContent::Text {
+                    text,
+                    raw_utf8_fallback,
+                } => (text, raw_utf8_fallback),
+                ScannedContent::EmbeddedNul { nul_line, stripped } => {
+                    push_nul_content_finding(rel, nul_line, &mut local_seen, &mut local_findings);
+                    (stripped, None)
+                }
+                ScannedContent::Binary => {
+                    return WtFileOutcome {
+                        rel: rel.to_owned(),
+                        scanned: false,
+                        too_large: false,
+                        content_for_gate_filter: None,
+                        findings: Vec::new(),
+                    };
+                }
+            };
+            collect_extra_findings(rel, &content, config, &mut local_seen, &mut local_findings);
+            if let Some(ref raw) = raw_fallback {
+                collect_extra_findings(rel, raw, config, &mut local_seen, &mut local_findings);
             }
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&abs) else {
-            continue;
+            WtFileOutcome {
+                rel: rel.to_owned(),
+                scanned: true,
+                too_large: false,
+                content_for_gate_filter: needs_gate_filter.then_some(content),
+                findings: local_findings,
+            }
         };
-        let (content, raw_fallback) = match decode_scannable_bytes(&rel, &bytes) {
-            ScannedContent::Text {
-                text,
-                raw_utf8_fallback,
-            } => (text, raw_utf8_fallback),
-            ScannedContent::EmbeddedNul { nul_line, stripped } => {
-                push_nul_content_finding(&rel, nul_line, seen, findings);
-                (stripped, None)
-            }
-            ScannedContent::Binary => continue,
+
+        let chunk_workers = workers.min(chunk.len());
+        let outcomes: Vec<WtFileOutcome> = if chunk_workers <= 1 {
+            chunk
+                .iter()
+                .map(|(rel, abs, len)| scan_one(rel, abs, *len))
+                .collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let mut indexed: Vec<(usize, WtFileOutcome)> = Vec::with_capacity(chunk.len());
+            std::thread::scope(|s| {
+                let next = &next;
+                let scan_one = &scan_one;
+                let handles: Vec<_> = (0..chunk_workers)
+                    .map(|_| {
+                        s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= chunk.len() {
+                                    break;
+                                }
+                                let (ref rel, ref abs, len) = chunk[idx];
+                                local.push((idx, scan_one(rel, abs, len)));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        indexed.extend(part);
+                    }
+                }
+            });
+            indexed.sort_by_key(|(idx, _)| *idx);
+            indexed.into_iter().map(|(_, o)| o).collect()
         };
-        scanned += 1;
-        drop_allowed_gate_secrets(&rel, &content, config, findings);
-        collect_extra_findings(&rel, &content, config, seen, findings);
-        if let Some(ref raw) = raw_fallback {
-            collect_extra_findings(&rel, raw, config, seen, findings);
+
+        for out in outcomes {
+            if out.too_large {
+                too_large.push(out.rel.clone());
+            }
+            if let Some(ref text) = out.content_for_gate_filter {
+                drop_allowed_gate_secrets(&out.rel, text, config, findings);
+            }
+            for f in out.findings {
+                push_unique_finding(seen, findings, f);
+            }
+            if out.scanned {
+                scanned += 1;
+            }
         }
     }
     push_coverage_findings(capped, &too_large, seen, findings);
@@ -3397,6 +4238,45 @@ fn push_coverage_findings(
     }
 }
 
+/// Coverage note for files hidden only by the generated-output defaults (or a
+/// repo's `full_scan_ignore_paths`): emitted in `report.notes` rather than as
+/// a warning finding so `--fail-on warn` does not fail on generated output.
+fn push_generated_notes(generated: &[String], config: &RepoConfig, notes: &mut Vec<String>) {
+    if generated.is_empty() {
+        return;
+    }
+    let mut sorted: Vec<&str> = generated.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let shown: Vec<&str> = sorted.iter().copied().take(MAX_DROPPED_SAMPLES).collect();
+    let using_defaults = config
+        .security
+        .full_scan_ignore_paths
+        .iter()
+        .map(String::as_str)
+        .eq(gitgo_inventory::config::DEFAULT_FULL_SCAN_IGNORE_PATHS
+            .iter()
+            .copied());
+    let source = if using_defaults {
+        "generated-output defaults"
+    } else {
+        "full_scan_ignore_paths in .gitgo/config.toml"
+    };
+    let mut detail = format!(
+        "{} not content-scanned ({source}): {}",
+        plural(sorted.len(), "file was", "files were"),
+        shown.join(", ")
+    );
+    let more = sorted.len().saturating_sub(shown.len());
+    if more > 0 {
+        let _ = write!(detail, ", and {more} more");
+    }
+    if using_defaults {
+        detail.push_str("; set full_scan_ignore_paths = [] in .gitgo/config.toml to scan them");
+    }
+    notes.push(detail);
+}
+
 fn collect_extra_findings(
     rel: &str,
     content: &str,
@@ -3409,7 +4289,13 @@ fn collect_extra_findings(
     } else {
         content.lines().collect()
     };
-    for hit in gitgo_sec::scan_extra(rel, content) {
+    let scan_opts = gitgo_sec::ScanOptions {
+        infra: gitgo_sec::InfraScanOptions {
+            migration_dirs: config.security.migration_dirs.clone(),
+            rls_helpers: config.security.rls_helpers.clone(),
+        },
+    };
+    for hit in gitgo_sec::scan_extra_with_options(rel, content, &scan_opts) {
         let enabled = match hit.pattern_key.as_str() {
             "secret_content" => config.security.secrets,
             "sql_migration_safety" => config.security.sql_migrations,
@@ -3419,12 +4305,9 @@ fn collect_extra_findings(
         if !enabled {
             continue;
         }
-        if !is_non_suppressible_finding(&hit.rule_code, &hit.detail)
+        if !is_non_suppressible(&hit.rule_code, &hit.detail)
             && !config.security.allow_patterns.is_empty()
-            && (matches_allow_pattern(&hit.detail, &config.security.allow_patterns)
-                || lines
-                    .get(hit.line.saturating_sub(1))
-                    .is_some_and(|l| matches_allow_pattern(l, &config.security.allow_patterns)))
+            && allow_subject_matches_in_lines(&lines, hit.line, &config.security.allow_patterns)
         {
             continue;
         }
@@ -3505,10 +4388,11 @@ pub(crate) fn git_toplevel(dir: &Path) -> Option<PathBuf> {
     p.canonicalize().ok().or(Some(p))
 }
 
-fn is_non_suppressible_rule(code: &str) -> bool {
+fn is_non_suppressible(code: &str, detail: &str) -> bool {
     matches!(
         code,
         "sec:bidi_trojan"
+            | "sec:nul_content"
             | "conflict_markers"
             | "secret_path"
             | "git_path"
@@ -3518,13 +4402,12 @@ fn is_non_suppressible_rule(code: &str) -> bool {
             | "short_name"
             | "submodule_config"
             | "merge_attribute"
-    )
-}
-
-fn is_non_suppressible_finding(code: &str, detail: &str) -> bool {
-    is_non_suppressible_rule(code)
-        || (matches!(code, "sec:secret_content" | "secret_content")
-            && detail.to_ascii_lowercase().contains("private key"))
+            | "ci_change"
+            | "secret_in_history"
+            | "secret_in_message"
+            | "not_scanned"
+    ) || (matches!(code, "sec:secret_content" | "secret_content")
+        && detail.to_ascii_lowercase().contains("private key"))
 }
 
 #[allow(
@@ -3809,7 +4692,8 @@ fn git_changed_regular_files(
     root: &Path,
     args: &[&str],
 ) -> Result<Vec<(String, Option<Oid>, bool)>, CliError> {
-    let out = safe_git_command(root)
+    let keep_hook_index = args.contains(&"--cached");
+    let out = safe_git_command_with_index(root, keep_hook_index)
         .args(args)
         .output()
         .map_err(|e| CliError::Git(format!("could not run git diff: {e}")))?;
@@ -3865,15 +4749,16 @@ fn git_read_blob_bounded(root: &Path, spec: &str) -> Result<Blob, CliError> {
 }
 
 fn git_read_blob_limit(root: &Path, spec: &str, max_bytes: u64) -> Result<Blob, CliError> {
+    let keep_hook_index = spec.starts_with(':');
     // Check type and byte size first so large binaries or symlinks are skipped without reading them.
-    let meta = safe_git_command(root)
+    let meta = safe_git_command_with_index(root, keep_hook_index)
         .args(["cat-file", "-t", spec])
         .output()
         .map_err(|e| CliError::Git(format!("could not inspect git object: {e}")))?;
     if !meta.status.success() || String::from_utf8_lossy(&meta.stdout).trim() != "blob" {
         return Ok(Blob::Missing);
     }
-    let sz = safe_git_command(root)
+    let sz = safe_git_command_with_index(root, keep_hook_index)
         .args(["cat-file", "-s", spec])
         .output()
         .map_err(|e| CliError::Git(format!("could not size git object: {e}")))?;
@@ -3890,7 +4775,7 @@ fn git_read_blob_limit(root: &Path, spec: &str, max_bytes: u64) -> Result<Blob, 
     if size > max_bytes {
         return Ok(Blob::TooLarge);
     }
-    let out = safe_git_command(root)
+    let out = safe_git_command_with_index(root, keep_hook_index)
         .args(["cat-file", "blob", spec])
         .output()
         .map_err(|e| CliError::Git(format!("could not read git blob: {e}")))?;
@@ -3902,7 +4787,8 @@ fn git_read_blob_limit(root: &Path, spec: &str, max_bytes: u64) -> Result<Blob, 
 
 /// Whether a blob's first bytes look like UTF-8 or UTF-16 text, read without the rest.
 fn git_blob_starts_as_text(root: &Path, spec: &str) -> bool {
-    let Ok(mut child) = safe_git_command(root)
+    let keep_hook_index = spec.starts_with(':');
+    let Ok(mut child) = safe_git_command_with_index(root, keep_hook_index)
         .args(["cat-file", "blob", spec])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3943,7 +4829,12 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     for i in 1..=m {
         if p[i - 1] == '*' {
             dp[i][0] = dp[i - 1][0];
-        } else if p[i - 1] == '/' && i >= 3 && p[i - 2] == '*' && p[i - 3] == '*' {
+        } else if p[i - 1] == '/'
+            && i >= 3
+            && p[i - 2] == '*'
+            && p[i - 3] == '*'
+            && (i == 3 || p[i - 4] == '/')
+        {
             dp[i][0] = dp[i - 3][0];
         }
     }
@@ -3956,7 +4847,12 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 dp[i][j] = dp[i - 1][j] || (t[j - 1] != '/' && dp[i][j - 1]);
             } else if p[i - 1] == '?' {
                 dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
-            } else if p[i - 1] == '/' && i >= 3 && p[i - 2] == '*' && p[i - 3] == '*' {
+            } else if p[i - 1] == '/'
+                && i >= 3
+                && p[i - 2] == '*'
+                && p[i - 3] == '*'
+                && (i == 3 || p[i - 4] == '/')
+            {
                 dp[i][j] = dp[i - 3][j] || (t[j - 1] == '/' && dp[i - 1][j - 1]);
             } else {
                 dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
@@ -3983,16 +4879,879 @@ pub(crate) fn is_ignored_path(rel: &str, patterns: &[String]) -> bool {
     })
 }
 
+const KNOWN_URL_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "ws",
+    "wss",
+    "ftp",
+    "ftps",
+    "file",
+    "ssh",
+    "sftp",
+    "git",
+    "git+http",
+    "git+https",
+    "git+ssh",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "sqlite",
+    "mssql",
+    "sqlserver",
+    "oracle",
+    "cockroachdb",
+    "clickhouse",
+    "jdbc",
+    "redis",
+    "rediss",
+    "mongodb",
+    "mongodb+srv",
+    "amqp",
+    "amqps",
+    "nats",
+    "kafka",
+    "neo4j",
+    "neo4j+s",
+    "bolt",
+    "bolt+s",
+    "s3",
+    "gs",
+    "az",
+    "abfs",
+    "abfss",
+    "hdfs",
+    "ldap",
+    "ldaps",
+    "mailto",
+    "urn",
+    "data",
+    "grpc",
+    "grpcs",
+    "docker",
+    "oci",
+    "tcp",
+    "udp",
+    "unix",
+    "tls",
+    "ssl",
+    "smtp",
+    "smtps",
+    "imap",
+    "imaps",
+    "pop3",
+    "pop3s",
+    "smb",
+    "nfs",
+    "dav",
+    "davs",
+    "svn",
+    "hg",
+    "vault",
+    "consul",
+    "etcd",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeMode {
+    /// Raw delimiters for backticks, single quotes, `r"..."`, and triple quotes
+    /// (Go, Rust, TOML, Kotlin, Shell).
+    Raw,
+    /// Backslash-escaped delimiters and JS `${...}` template interpolation
+    /// (JS/TS, Python, C, Java).
+    Escaped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockCommentState {
+    None,
+    CStyle,
+    Html,
+}
+
+enum CommentTokenStep {
+    None,
+    Continue(usize),
+    Stop(BlockCommentState),
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn next_char_len(s: &str, idx: usize) -> usize {
+    s[idx..].chars().next().map_or(0, char::len_utf8)
+}
+
+/// True if `line[start + 1..]` has an unescaped closing single quote `'`.
+/// Prevents Rust lifetimes (`'static`) or lone apostrophes from entering
+/// single-quoted string mode and hiding a trailing comment.
+fn has_closing_single_quote(line: &str, start: usize, mode: EscapeMode) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if mode == EscapeMode::Escaped && i + 1 < bytes.len() => {
+                i += 1 + next_char_len(line, i + 1);
+            }
+            b'\'' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Match a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) at
+/// `start`, returning the byte index immediately after its closing delimiter.
+fn match_rust_raw_string(line: &str, start: usize, mode: EscapeMode) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if start > 0 && is_ident_byte(bytes[start - 1]) {
+        return None;
+    }
+    let prefix_len = match bytes[start] {
+        b'r' => 1,
+        b'b' | b'c' if bytes.get(start + 1) == Some(&b'r') => 2,
+        _ => return None,
+    };
+    let mut hashes = 0usize;
+    while bytes.get(start + prefix_len + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    let open_quote = start + prefix_len + hashes;
+    if bytes.get(open_quote) != Some(&b'"') {
+        return None;
+    }
+    // Leave Python `r"""..."""` to the triple-quote scanner.
+    if hashes == 0 && (mode == EscapeMode::Escaped || bytes[open_quote..].starts_with(b"\"\"\"")) {
+        return None;
+    }
+    let mut j = open_quote + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"'
+            && j + 1 + hashes <= bytes.len()
+            && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+        {
+            return Some(j + 1 + hashes);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Match a Python/TOML/Kotlin triple-quoted string (`"""..."""` or `'''...'''`)
+/// starting at `start`, returning the byte index after the closing triple quote.
+fn find_triple_quote_end(line: &str, start: usize, q: u8, mode: EscapeMode) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut j = start + 3;
+    while j < bytes.len() {
+        if mode == EscapeMode::Escaped && bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 1 + next_char_len(line, j + 1);
+            continue;
+        }
+        if bytes[j] == q && bytes.get(j + 1) == Some(&q) && bytes.get(j + 2) == Some(&q) {
+            return Some(j + 3);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Consume a non-backtick string literal starting at `start`, returning
+/// `(end_index, was_closed)`.
+fn skip_non_backtick_string(line: &str, start: usize, mode: EscapeMode) -> Option<(usize, bool)> {
+    if let Some(end) = match_rust_raw_string(line, start, mode) {
+        return Some((end, true));
+    }
+    let bytes = line.as_bytes();
+    let b = bytes[start];
+    if (b == b'"' || b == b'\'')
+        && bytes[start..].starts_with(&[b, b, b])
+        && let Some(end) = find_triple_quote_end(line, start, b, mode)
+    {
+        return Some((end, true));
+    }
+    let allow_escape = match b {
+        b'"' => true,
+        b'\'' if has_closing_single_quote(line, start, mode) => mode == EscapeMode::Escaped,
+        _ => return None,
+    };
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if allow_escape && bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 1 + next_char_len(line, j + 1);
+            continue;
+        }
+        if bytes[j] == b {
+            return Some((j + 1, true));
+        }
+        j += 1;
+    }
+    Some((bytes.len(), false))
+}
+
+/// If `colon_idx` points to `://` preceded by a known URL scheme at a token
+/// boundary and followed by non-whitespace URL content, return the end of the
+/// unquoted URL run.
+fn url_run_end(line: &str, colon_idx: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if !bytes[colon_idx..].starts_with(b"://") {
+        return None;
+    }
+    let mut scheme_start = colon_idx;
+    while scheme_start > 0 {
+        let prev = bytes[scheme_start - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+            scheme_start -= 1;
+        } else {
+            break;
+        }
+    }
+    if scheme_start > 0
+        && (is_ident_byte(bytes[scheme_start - 1]) || bytes[scheme_start - 1] == b'.')
+    {
+        return None;
+    }
+    let scheme = &line[scheme_start..colon_idx];
+    if !KNOWN_URL_SCHEMES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(scheme))
+    {
+        return None;
+    }
+    let mut j = colon_idx + 3;
+    while bytes.get(j) == Some(&b'/') {
+        j += 1;
+    }
+    let first = *bytes.get(j)?;
+    if first.is_ascii_whitespace()
+        || matches!(
+            first,
+            b'"' | b'\'' | b'`' | b';' | b',' | b')' | b']' | b'}' | b'<' | b'>'
+        )
+    {
+        return None;
+    }
+    while j < bytes.len() {
+        let c = bytes[j];
+        if c.is_ascii_whitespace()
+            || matches!(
+                c,
+                b'"' | b'\'' | b'`' | b';' | b',' | b')' | b']' | b'}' | b'<' | b'>'
+            )
+            || bytes[j..].starts_with(b"/*")
+            || bytes[j..].starts_with(b"*/")
+            || bytes[j..].starts_with(b"<!--")
+            || bytes[j..].starts_with(b"-->")
+        {
+            break;
+        }
+        j += 1;
+    }
+    Some(j)
+}
+
+/// True if `/` after `out` + `seg` can begin a JS regex literal rather than division.
+fn can_start_regex(out: &str, seg: &str) -> bool {
+    let prefix = if seg.trim_end().is_empty() {
+        out.trim_end()
+    } else {
+        seg.trim_end()
+    };
+    let Some(&last) = prefix.as_bytes().last() else {
+        return true;
+    };
+    if matches!(
+        last,
+        b'=' | b'('
+            | b','
+            | b':'
+            | b';'
+            | b'!'
+            | b'?'
+            | b'['
+            | b'{'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'<'
+            | b'>'
+            | b'/'
+    ) {
+        return true;
+    }
+    if last.is_ascii_alphabetic() {
+        let bytes = prefix.as_bytes();
+        let mut start = bytes.len();
+        while start > 0 && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start > 0 && bytes[start - 1] == b'.' {
+            return false;
+        }
+        return matches!(
+            &prefix[start..],
+            "return"
+                | "case"
+                | "throw"
+                | "in"
+                | "of"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "yield"
+                | "await"
+                | "new"
+                | "else"
+                | "do"
+        );
+    }
+    false
+}
+
+/// Scan a JS regex literal `/.../` starting at `start` (respecting `\/` and `[...]`).
+/// Rejects slash-bounded spans containing an unbracketed comment marker when no
+/// quote appears inside, so `.env` paths like `/val # comment /` stay strippable.
+fn find_regex_literal_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if bytes.get(start) != Some(&b'/') {
+        return None;
+    }
+    if matches!(bytes.get(start + 1), None | Some(b'/' | b'*')) {
+        return None;
+    }
+    let mut j = start + 1;
+    let mut in_class = false;
+    let mut has_quote = false;
+    let mut has_comment_marker = false;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < bytes.len() {
+            j += 1 + next_char_len(line, j + 1);
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            has_quote = true;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            j += 1;
+            continue;
+        }
+        if b == b'/' {
+            if !has_quote && has_comment_marker {
+                return None;
+            }
+            return Some(j + 1);
+        }
+        if b == b'#'
+            || bytes[j..].starts_with(b"--")
+            || bytes[j..].starts_with(b"<!--")
+            || bytes[j..].starts_with(b"/*")
+        {
+            has_comment_marker = true;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// True only for standalone language names `C#` or `F#` not followed by
+/// identifier or comment prose.
+fn is_standalone_lang_sharp(bytes: &[u8], hash_idx: usize) -> bool {
+    if hash_idx == 0 || !matches!(bytes[hash_idx - 1], b'C' | b'F') {
+        return false;
+    }
+    if hash_idx >= 2 && is_ident_byte(bytes[hash_idx - 2]) {
+        return false;
+    }
+    bytes
+        .get(hash_idx + 1)
+        .is_none_or(|&next| matches!(next, b',' | b';' | b')' | b']' | b'}'))
+}
+
+/// Earliest `*/` (before any `/*`) or `-->` (before any `<!--`) in `line`.
+fn find_leading_block_closer(line: &str) -> Option<usize> {
+    let c_closer = line
+        .find("*/")
+        .filter(|&pos| !line[..pos].contains("/*"))
+        .map(|pos| pos + 2);
+    let html_closer = line
+        .find("-->")
+        .filter(|&pos| !line[..pos].contains("<!--"))
+        .map(|pos| pos + 3);
+    match (c_closer, html_closer) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn step_comment_token(
+    line: &str,
+    i: usize,
+    seg_start: &mut usize,
+    out: &mut String,
+) -> CommentTokenStep {
+    let bytes = line.as_bytes();
+    let b = bytes[i];
+    if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+        out.clear();
+        out.push(' ');
+        *seg_start = i + 2;
+        return CommentTokenStep::Continue(i + 2);
+    }
+    if b == b'-' && bytes[i..].starts_with(b"-->") {
+        out.clear();
+        out.push(' ');
+        *seg_start = i + 3;
+        return CommentTokenStep::Continue(i + 3);
+    }
+    if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        out.push_str(&line[*seg_start..i]);
+        return CommentTokenStep::Stop(BlockCommentState::None);
+    }
+    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        out.push_str(&line[*seg_start..i]);
+        if let Some(rel_end) = line[i + 2..].find("*/") {
+            out.push(' ');
+            let next = i + 2 + rel_end + 2;
+            *seg_start = next;
+            return CommentTokenStep::Continue(next);
+        }
+        return CommentTokenStep::Stop(BlockCommentState::CStyle);
+    }
+    if b == b'<' && bytes[i..].starts_with(b"<!--") {
+        out.push_str(&line[*seg_start..i]);
+        if let Some(rel_end) = line[i + 4..].find("-->") {
+            out.push(' ');
+            let next = i + 4 + rel_end + 3;
+            *seg_start = next;
+            return CommentTokenStep::Continue(next);
+        }
+        return CommentTokenStep::Stop(BlockCommentState::Html);
+    }
+    if b == b'#' && !is_standalone_lang_sharp(bytes, i) {
+        out.push_str(&line[*seg_start..i]);
+        return CommentTokenStep::Stop(BlockCommentState::None);
+    }
+    if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+        out.push_str(&line[*seg_start..i]);
+        return CommentTokenStep::Stop(BlockCommentState::None);
+    }
+    CommentTokenStep::None
+}
+
+/// Strip comments encountered outside string and regex literals, returning the
+/// non-comment code and the outgoing multiline block-comment state.
+fn strip_code_comments_with_options(
+    line: &str,
+    initial_block: BlockCommentState,
+    mode: EscapeMode,
+) -> (String, BlockCommentState) {
+    let remainder = match initial_block {
+        BlockCommentState::None => line,
+        BlockCommentState::CStyle => {
+            let Some(end) = line.find("*/") else {
+                return (String::new(), BlockCommentState::CStyle);
+            };
+            &line[end + 2..]
+        }
+        BlockCommentState::Html => {
+            let Some(end) = line.find("-->") else {
+                return (String::new(), BlockCommentState::Html);
+            };
+            &line[end + 3..]
+        }
+    };
+    strip_code_comments_slice(remainder, mode)
+}
+
+fn strip_code_comments_slice(line: &str, mode: EscapeMode) -> (String, BlockCommentState) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    let mut in_backtick = false;
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut unclosed_quote = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_backtick {
+            if mode == EscapeMode::Escaped && b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + next_char_len(line, i + 1);
+            } else if mode == EscapeMode::Escaped && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                in_backtick = false;
+                template_braces.push(0);
+                i += 2;
+            } else {
+                if b == b'`' {
+                    in_backtick = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if !template_braces.is_empty() && matches!(b, b'{' | b'}') {
+            if b == b'{' {
+                if let Some(depth) = template_braces.last_mut() {
+                    *depth += 1;
+                }
+            } else if template_braces.last().copied() == Some(0) {
+                template_braces.pop();
+                in_backtick = true;
+            } else if let Some(depth) = template_braces.last_mut() {
+                *depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if let Some((end, closed)) = skip_non_backtick_string(line, i, mode) {
+            unclosed_quote |= !closed;
+            i = end;
+            continue;
+        }
+        if b == b':'
+            && let Some(end) = url_run_end(line, i)
+        {
+            i = end;
+            continue;
+        }
+        match step_comment_token(line, i, &mut seg_start, &mut out) {
+            CommentTokenStep::Continue(next) => {
+                i = next;
+                continue;
+            }
+            CommentTokenStep::Stop(state) => return (out, state),
+            CommentTokenStep::None => {}
+        }
+        if b == b'/'
+            && can_start_regex(&out, &line[seg_start..i])
+            && let Some(end) = find_regex_literal_end(line, i)
+        {
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if (unclosed_quote || in_backtick)
+        && let Some(after_closer) = find_leading_block_closer(line)
+    {
+        return strip_code_comments_slice(&line[after_closer..], mode);
+    }
+    out.push_str(&line[seg_start..]);
+    (out, BlockCommentState::None)
+}
+
+fn advance_block_comment_state(line: &str, state: BlockCommentState) -> BlockCommentState {
+    match state {
+        BlockCommentState::None if !line.contains("/*") && !line.contains("<!--") => {
+            BlockCommentState::None
+        }
+        BlockCommentState::CStyle if !line.contains("*/") => BlockCommentState::CStyle,
+        BlockCommentState::Html if !line.contains("-->") => BlockCommentState::Html,
+        _ => strip_code_comments_with_options(line, state, EscapeMode::Raw).1,
+    }
+}
+
+fn block_comment_state_before(lines: &[&str], target_idx: usize) -> BlockCommentState {
+    let mut state = BlockCommentState::None;
+    for &line in lines.iter().take(target_idx) {
+        state = advance_block_comment_state(line, state);
+    }
+    state
+}
+
+/// True if `<` at `start` begins a generic type argument list like `Result<A, B>`.
+fn starts_generic_angles(code: &str, start: usize) -> bool {
+    let bytes = code.as_bytes();
+    if start == 0
+        || !matches!(bytes[start - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':')
+    {
+        return false;
+    }
+    code[start + 1..].contains('>')
+}
+
+/// Split comment-stripped `code` into distinct statements / assignment entries
+/// on unquoted `;` and top-level `,` (outside `(...)`, `[...]`, generic `<...>`,
+/// and template `${...}`).
+fn split_code_units(code: &str, mode: EscapeMode) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut units = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut in_backtick = false;
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_backtick {
+            if mode == EscapeMode::Escaped && b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + next_char_len(code, i + 1);
+            } else if mode == EscapeMode::Escaped && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                in_backtick = false;
+                template_braces.push(0);
+                i += 2;
+            } else {
+                if b == b'`' {
+                    in_backtick = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if !template_braces.is_empty() && matches!(b, b'{' | b'}') {
+            if b == b'{' {
+                if let Some(depth) = template_braces.last_mut() {
+                    *depth += 1;
+                }
+            } else if template_braces.last().copied() == Some(0) {
+                template_braces.pop();
+                in_backtick = true;
+            } else if let Some(depth) = template_braces.last_mut() {
+                *depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if let Some((end, _)) = skip_non_backtick_string(code, i, mode) {
+            i = end;
+            continue;
+        }
+        if b == b':'
+            && let Some(end) = url_run_end(code, i)
+        {
+            i = end;
+            continue;
+        }
+        if b == b'/'
+            && can_start_regex("", &code[..i])
+            && let Some(end) = find_regex_literal_end(code, i)
+        {
+            i = end;
+            continue;
+        }
+        if template_braces.is_empty() {
+            match b {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'<' if starts_generic_angles(code, i) => angle_depth += 1,
+                b'>' if angle_depth > 0 => angle_depth -= 1,
+                b';' => {
+                    units.push(&code[seg_start..i]);
+                    seg_start = i + 1;
+                }
+                b',' if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
+                    units.push(&code[seg_start..i]);
+                    seg_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    units.push(&code[seg_start..]);
+    units
+}
+
+fn is_trivial_closer_segment(seg: &str) -> bool {
+    seg.chars()
+        .all(|c| c.is_ascii_whitespace() || matches!(c, '}' | ']' | ')' | ';' | ','))
+}
+
+/// First `=` or `:` (excluding known URL `://` runs) outside string and regex
+/// literals in `code`.
+fn find_unquoted_assign_sep(code: &str, mode: EscapeMode) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    let mut in_backtick = false;
+    let mut template_braces: Vec<usize> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_backtick {
+            if mode == EscapeMode::Escaped && b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + next_char_len(code, i + 1);
+            } else if mode == EscapeMode::Escaped && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                in_backtick = false;
+                template_braces.push(0);
+                i += 2;
+            } else {
+                if b == b'`' {
+                    in_backtick = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if !template_braces.is_empty() && matches!(b, b'{' | b'}') {
+            if b == b'{' {
+                if let Some(depth) = template_braces.last_mut() {
+                    *depth += 1;
+                }
+            } else if template_braces.last().copied() == Some(0) {
+                template_braces.pop();
+                in_backtick = true;
+            } else if let Some(depth) = template_braces.last_mut() {
+                *depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if let Some((end, _)) = skip_non_backtick_string(code, i, mode) {
+            i = end;
+            continue;
+        }
+        if b == b':'
+            && let Some(end) = url_run_end(code, i)
+        {
+            i = end;
+            continue;
+        }
+        if b == b'/'
+            && can_start_regex("", &code[..i])
+            && let Some(end) = find_regex_literal_end(code, i)
+        {
+            i = end;
+            continue;
+        }
+        if template_braces.is_empty() && matches!(b, b'=' | b':') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn single_unit_matches(unit: &str, mode: EscapeMode, patterns: &[String]) -> bool {
+    let trimmed = unit.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(sep) = find_unquoted_assign_sep(trimmed, mode) {
+        let (key, value) = (&trimmed[..sep], &trimmed[sep + 1..]);
+        matches_allow_pattern(key, patterns) || matches_allow_pattern(value, patterns)
+    } else {
+        matches_allow_pattern(trimmed, patterns)
+    }
+}
+
+fn allow_subject_matches_mode(
+    line: &str,
+    initial_block: BlockCommentState,
+    mode: EscapeMode,
+    patterns: &[String],
+) -> bool {
+    let (code, _) = strip_code_comments_with_options(line, initial_block, mode);
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let units: Vec<&str> = split_code_units(trimmed, mode)
+        .into_iter()
+        .map(str::trim)
+        .filter(|seg| !is_trivial_closer_segment(seg))
+        .collect();
+    !units.is_empty()
+        && units
+            .iter()
+            .all(|unit| single_unit_matches(unit, mode, patterns))
+}
+
+fn needs_escaped_mode_check(line: &str) -> bool {
+    line.contains("\\'") || line.contains("\\\"") || line.contains("\\`") || line.contains("${")
+}
+
+/// Whether an `allow_patterns` entry matches the non-comment code on `line`:
+/// every non-empty statement/assignment unit on the line must match in its key
+/// (before the first unquoted `=` or `:`) or value (after it), or in the unit
+/// when it has no assignment separator. Text inside comments (`//`, `/* ... */`,
+/// `<!-- ... -->`, `#`, `--`) never allows a secret.
+#[cfg(test)]
+fn allow_subject_matches(line: &str, patterns: &[String]) -> bool {
+    allow_subject_matches_with_block(line, BlockCommentState::None, patterns)
+}
+
+fn allow_subject_matches_with_block(
+    line: &str,
+    initial_block: BlockCommentState,
+    patterns: &[String],
+) -> bool {
+    if !allow_subject_matches_mode(line, initial_block, EscapeMode::Raw, patterns) {
+        return false;
+    }
+    if needs_escaped_mode_check(line) {
+        return allow_subject_matches_mode(line, initial_block, EscapeMode::Escaped, patterns);
+    }
+    true
+}
+
+fn allow_subject_matches_in_lines(lines: &[&str], line_no: usize, patterns: &[String]) -> bool {
+    let Some(idx) = line_no.checked_sub(1) else {
+        return false;
+    };
+    let Some(&line) = lines.get(idx) else {
+        return false;
+    };
+    let block = block_comment_state_before(lines, idx);
+    allow_subject_matches_with_block(line, block, patterns)
+}
+
+fn allow_subject_matches_in_text(text: &str, line_no: usize, patterns: &[String]) -> bool {
+    let Some(target_idx) = line_no.checked_sub(1) else {
+        return false;
+    };
+    let mut block = BlockCommentState::None;
+    for (idx, line) in text.lines().enumerate() {
+        if idx == target_idx {
+            return allow_subject_matches_with_block(line, block, patterns);
+        }
+        block = advance_block_comment_state(line, block);
+    }
+    false
+}
+
 /// Match a known non-secret allowlist pattern (literal substring or simple
 /// `.*` / `*` wildcard pattern, e.g. `env\\(.*\\)` or `demo_token`).
+/// Rejects wildcard-only patterns (`*`, `**`, `.*`) and patterns without any
+/// literal segment of at least 2 characters.
 fn matches_allow_pattern(haystack: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|raw| {
         let pat = raw.trim();
         if pat.is_empty() {
             return false;
-        }
-        if haystack.contains(pat) {
-            return true;
         }
         // Normalize simple regex escapes (`\(`, `\)`, `\.`) and split on `.*` or `*`.
         let normalized = pat
@@ -4002,11 +5761,15 @@ fn matches_allow_pattern(haystack: &str, patterns: &[String]) -> bool {
             .replace("\\[", "[")
             .replace("\\]", "]")
             .replace(".*", "*");
+        let segments: Vec<&str> = normalized.split('*').filter(|s| !s.is_empty()).collect();
+        if !segments.iter().any(|s| s.chars().count() >= 2) {
+            return false;
+        }
         if !normalized.contains('*') {
-            return haystack.contains(&normalized);
+            return haystack.contains(&normalized) || haystack.contains(pat);
         }
         let mut cursor = haystack;
-        for part in normalized.split('*').filter(|s| !s.is_empty()) {
+        for part in segments {
             let Some(pos) = cursor.find(part) else {
                 return false;
             };
@@ -4060,11 +5823,16 @@ fn advisory_gate_rank(adv: &DepAdvisory) -> u8 {
     }
 }
 
+/// `(ecosystem, package, Vec<(introduced, fixed)>)` extracted from OSV `affected[].ranges[]`.
+type AffectedFixEntry = (String, String, Vec<(String, String)>);
+
 struct HydratedVuln {
     summary: Option<String>,
     aliases: Vec<String>,
     severity: Option<String>,
-    affected_fixes: Vec<(String, String, Vec<String>)>,
+    affected_fixes: Vec<AffectedFixEntry>,
+    /// OSV `withdrawn`: the record was retracted and must not gate.
+    withdrawn: bool,
 }
 
 struct OsvQueryResult {
@@ -4090,8 +5858,8 @@ fn extract_osv_summary(v: &Value) -> Option<String> {
         }
     }
     if let Some(raw) = v.get("details").and_then(Value::as_str) {
-        let cleaned = sanitize_output_text(raw);
-        let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prose = sanitize_output_text(&osv_details_prose(raw));
+        let collapsed: String = prose.split_whitespace().collect::<Vec<_>>().join(" ");
         let trimmed = collapsed.trim();
         if !trimmed.is_empty() {
             let first_sentence = trimmed.find(". ").map_or(trimmed, |idx| &trimmed[..=idx]);
@@ -4101,7 +5869,36 @@ fn extract_osv_summary(v: &Value) -> Option<String> {
     None
 }
 
-fn extract_osv_affected_fixes(v: &Value) -> Vec<(String, String, Vec<String>)> {
+/// The prose lines of an OSV `details` markdown body: headings and fenced code
+/// blocks are dropped, and emphasis and code markers are removed.
+fn osv_details_prose(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let plain = t
+            .trim_start_matches(['*', '_', '-', '>', ' '])
+            .replace("**", "")
+            .replace('`', "");
+        if plain.trim().is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(plain.trim());
+    }
+    out
+}
+
+fn extract_osv_affected_fixes(v: &Value) -> Vec<AffectedFixEntry> {
     let mut out = Vec::new();
     let Some(affected) = v.get("affected").and_then(Value::as_array) else {
         return out;
@@ -4119,129 +5916,419 @@ fn extract_osv_affected_fixes(v: &Value) -> Vec<(String, String, Vec<String>)> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        let mut fixes = Vec::new();
+        let mut pairs: Vec<(String, String)> = Vec::new();
         if let Some(ranges) = entry.get("ranges").and_then(Value::as_array) {
             for range in ranges {
+                if range
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("GIT"))
+                {
+                    continue;
+                }
+                let mut current_introduced: Option<String> = None;
                 if let Some(events) = range.get("events").and_then(Value::as_array) {
                     for ev in events {
+                        if let Some(intro) = ev.get("introduced").and_then(Value::as_str) {
+                            let clean = sanitize_output_text(intro).trim().to_owned();
+                            if !clean.is_empty() {
+                                current_introduced = Some(clean);
+                            }
+                        }
                         if let Some(fixed) = ev.get("fixed").and_then(Value::as_str) {
                             let clean = sanitize_output_text(fixed).trim().to_owned();
-                            if !clean.is_empty() && !fixes.contains(&clean) {
-                                fixes.push(clean);
+                            if !clean.is_empty() {
+                                let pair = (
+                                    current_introduced.clone().unwrap_or_else(|| "0".to_owned()),
+                                    clean,
+                                );
+                                if !pairs.contains(&pair) {
+                                    pairs.push(pair);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        if !fixes.is_empty() {
-            out.push((eco, pkg, fixes));
+        if !pairs.is_empty() {
+            out.push((eco, pkg, pairs));
         }
     }
     out
 }
 
-fn parse_version_tuple(v: &str) -> Vec<u64> {
-    let core = v
-        .trim()
-        .trim_start_matches('v')
-        .split(['-', '+'])
-        .next()
-        .unwrap_or("");
-    core.split('.')
-        .filter_map(|part| part.parse::<u64>().ok())
-        .collect()
-}
-
+/// The lowest fixed version above `installed` among the OSV ranges that
+/// cover `installed` (`introduced <= installed < fixed`). A release beats a
+/// pre-release. Within the installed major, the lowest such fix wins;
+/// otherwise the lowest fix in a later major.
 fn pick_fixed_version(
-    affected_fixes: &[(String, String, Vec<String>)],
+    affected_fixes: &[AffectedFixEntry],
     ecosystem: &str,
     package: &str,
     installed: &str,
 ) -> Option<String> {
+    use gitgo_inventory::version;
+    use std::cmp::Ordering;
+    let _ = version::major(installed)?;
     let eco_l = ecosystem.to_ascii_lowercase();
     let pkg_l = package.to_ascii_lowercase();
-    let mut candidates: Vec<&str> = Vec::new();
-    for (eco, pkg, fixes) in affected_fixes {
+    let mut same_major: Vec<&str> = Vec::new();
+    let mut any_major: Vec<&str> = Vec::new();
+    for (eco, pkg, pairs) in affected_fixes {
         let pkg_matches = pkg.is_empty() || *pkg == pkg_l;
         let eco_matches = eco.is_empty() || *eco == eco_l;
-        if pkg_matches && eco_matches {
-            for f in fixes {
-                candidates.push(f.as_str());
+        if !(pkg_matches && eco_matches) {
+            continue;
+        }
+        for (intro_str, fixed_str) in pairs {
+            // Strictly above `installed`: never a downgrade or the same version.
+            if version::compare(fixed_str, installed) != Some(Ordering::Greater) {
+                continue;
+            }
+            // Only ranges that cover `installed` (`introduced <= installed`).
+            let intro_covers = intro_str == "0"
+                || matches!(
+                    version::compare(intro_str, installed),
+                    Some(Ordering::Less | Ordering::Equal)
+                );
+            if !intro_covers {
+                continue;
+            }
+            // Epoch-aware `(epoch, major)` match so `1!1.0.1` is not treated as
+            // same-major for `1.0.0` (epoch 0).
+            if version::fix_advice(installed, &[Some(fixed_str)])
+                .same_major
+                .is_some()
+            {
+                same_major.push(fixed_str.as_str());
+            }
+            any_major.push(fixed_str.as_str());
+        }
+    }
+    let lowest = |candidates: &[&str]| -> Option<String> {
+        candidates
+            .iter()
+            .min_by(|a, b| {
+                version::is_prerelease(a)
+                    .cmp(&version::is_prerelease(b))
+                    .then(version::compare(a, b).unwrap_or(Ordering::Equal))
+            })
+            .map(|v| (*v).to_owned())
+    };
+    lowest(&same_major).or_else(|| lowest(&any_major))
+}
+
+const MAX_OSV_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+static OSV_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn osv_open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        0x0004 | 0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    {
+        0x0800 | 0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080 | 0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000 | 0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
+    {
+        0x0800 | 0x20000
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        0x0080 | 0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    {
+        0
+    }
+}
+
+/// Effective UID of the current process without `unsafe` FFI: uses `/proc/self`
+/// on Linux and a cached one-time `0o600` ephemeral probe file on other Unix
+/// targets (where POSIX `open(2)` sets `st_uid = geteuid()`).
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _};
+    static UID: OnceLock<Option<u32>> = OnceLock::new();
+    *UID.get_or_init(|| {
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..8u32 {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let probe = tmp_dir.join(format!(".gitgo-uid-{pid}-{nanos}-{attempt}.tmp"));
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&probe)
+            {
+                let uid = f.metadata().ok().as_ref().map(MetadataExt::uid);
+                drop(f);
+                let _ = std::fs::remove_file(&probe);
+                if uid.is_some() {
+                    return uid;
+                }
+            }
+        }
+        None
+    })
+}
+
+fn verify_cache_dir_for_read(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Some(uid) = current_uid() else {
+            return false;
+        };
+        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_private_cache_dir(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent()
+                && std::fs::create_dir_all(parent).is_err()
+            {
+                return false;
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            if let Err(create_err) = builder.create(dir)
+                && create_err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let Some(uid) = current_uid() else {
+            return false;
+        };
+        if meta.uid() != uid {
+            return false;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+                return false;
+            }
+            let Ok(recheck) = std::fs::symlink_metadata(dir) else {
+                return false;
+            };
+            if recheck.file_type().is_symlink()
+                || !recheck.is_dir()
+                || recheck.uid() != uid
+                || (recheck.mode() & 0o077) != 0
+            {
+                return false;
             }
         }
     }
-    if candidates.is_empty() {
-        return None;
-    }
-    let inst_key = parse_version_tuple(installed);
-    let inst_major = inst_key.first().copied();
-    // Prefer the lowest fixed version >= installed within the same major version,
-    // then the lowest fixed version >= installed overall, else highest fixed version.
-    let mut above_same_major: Vec<(Vec<u64>, &str)> = Vec::new();
-    let mut above_any: Vec<(Vec<u64>, &str)> = Vec::new();
-    let mut all_parsed: Vec<(Vec<u64>, &str)> = Vec::new();
-    for &c in &candidates {
-        let key = parse_version_tuple(c);
-        if !inst_key.is_empty() && !key.is_empty() && key >= inst_key {
-            if inst_major.is_some() && key.first().copied() == inst_major {
-                above_same_major.push((key.clone(), c));
-            }
-            above_any.push((key.clone(), c));
-        }
-        all_parsed.push((key, c));
-    }
-    if let Some((_, best)) = above_same_major.iter().min_by(|a, b| a.0.cmp(&b.0)) {
-        return Some((*best).to_owned());
-    }
-    if let Some((_, best)) = above_any.iter().min_by(|a, b| a.0.cmp(&b.0)) {
-        return Some((*best).to_owned());
-    }
-    all_parsed
-        .iter()
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, best)| (*best).to_owned())
+    true
 }
 
 fn osv_cache_dir() -> Option<PathBuf> {
     gitgo_cache_dir("osv")
 }
 
-fn load_cached_osv_json(id: &str) -> Option<Value> {
-    if !is_safe_osv_id(id) {
+fn load_cached_osv_json_in(dir: &Path, id: &str) -> Option<Value> {
+    if !is_safe_osv_id(id) || !verify_cache_dir_for_read(dir) {
         return None;
     }
-    let path = osv_cache_dir()?.join(format!("{id}.json"));
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+    let path = dir.join(format!("{id}.json"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = osv_open_nofollow_nonblock_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    let f = opts.open(&path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_OSV_CACHE_BYTES {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = current_uid()?;
+        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+            return None;
+        }
     }
     let modified = meta.modified().ok()?;
     let age = SystemTime::now().duration_since(modified).ok()?;
     if age > OSV_CACHE_TTL {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let mut bytes = Vec::new();
+    f.take(MAX_OSV_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_OSV_CACHE_BYTES {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    if val.get("id").and_then(Value::as_str) != Some(id) {
+        return None;
+    }
+    Some(val)
+}
+
+fn store_cached_osv_json_in(dir: &Path, id: &str, val: &Value) -> bool {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    if !is_safe_osv_id(id) || val.get("id").and_then(Value::as_str) != Some(id) {
+        return false;
+    }
+    if !ensure_private_cache_dir(dir) {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec(val) else {
+        return false;
+    };
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_OSV_CACHE_BYTES {
+        return false;
+    }
+    let dst = dir.join(format!("{id}.json"));
+    for _ in 0..8 {
+        let seq = OSV_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(seq);
+        hasher.write_u32(std::process::id());
+        let nonce = hasher.finish();
+        let tmp = dir.join(format!(".{id}.{nonce:016x}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        };
+        if file.write_all(&bytes).is_err() || file.flush().is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        drop(file);
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn load_cached_osv_json(id: &str) -> Option<Value> {
+    let dir = osv_cache_dir()?;
+    load_cached_osv_json_in(&dir, id)
 }
 
 fn store_cached_osv_json(id: &str, val: &Value) {
-    if !is_safe_osv_id(id) {
-        return;
-    }
-    let Some(dir) = osv_cache_dir() else {
-        return;
-    };
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec(val) else {
-        return;
-    };
-    let tmp = dir.join(format!(".{id}.{}.tmp", std::process::id()));
-    let dst = dir.join(format!("{id}.json"));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &dst);
+    if let Some(dir) = osv_cache_dir() {
+        let _ = store_cached_osv_json_in(&dir, id, val);
     }
 }
 
@@ -4259,11 +6346,16 @@ fn parse_hydrated_vuln(val: &Value) -> HydratedVuln {
         .unwrap_or_default();
     let severity = extract_osv_severity(val);
     let affected_fixes = extract_osv_affected_fixes(val);
+    let withdrawn = val
+        .get("withdrawn")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     HydratedVuln {
         summary,
         aliases,
         severity,
         affected_fixes,
+        withdrawn,
     }
 }
 
@@ -4417,6 +6509,10 @@ fn merge_alias_advisories(advisories: &mut Vec<DepAdvisory>) {
                     k.fixed_in.clone_from(&adv.fixed_in);
                 }
                 k.direct |= adv.direct;
+                k.detail_missing &= adv.detail_missing;
+                if k.line.is_none() {
+                    k.line = adv.line;
+                }
                 if k.direct && !adv.dev {
                     k.dev = false;
                 }
@@ -4438,9 +6534,23 @@ fn hydrate_osv_vuln(id: &str) -> Option<HydratedVuln> {
         return Some(parse_hydrated_vuln(&cached));
     }
     let url = format!("{OSV_VULN_URL_PREFIX}{id}");
-    let val = get_json_curl(&url).ok()?;
+    let val = fetch_osv_record(&url, get_json_curl).ok()?;
     store_cached_osv_json(id, &val);
     Some(parse_hydrated_vuln(&val))
+}
+
+/// One record read, retried once after a short pause on any error. A record
+/// that still fails is not cached by the caller.
+fn fetch_osv_record<F>(url: &str, fetch: F) -> Result<Value, String>
+where
+    F: Fn(&str) -> Result<Value, String>,
+{
+    if let Ok(val) = fetch(url) {
+        Ok(val)
+    } else {
+        std::thread::sleep(OSV_HYDRATE_RETRY_DELAY);
+        fetch(url)
+    }
 }
 
 fn push_osv_vulns(
@@ -4486,6 +6596,8 @@ fn push_osv_vulns(
             direct: false,
             dev: false,
             delta_status: None,
+            detail_missing: false,
+            line: None,
         });
     }
 }
@@ -4624,7 +6736,16 @@ fn query_osv(packages: &[Package], ignore_ids: &[String]) -> Result<OsvQueryResu
             unhydrated += 1;
         }
     }
+    let withdrawn_ids: HashSet<String> = hydrated
+        .iter()
+        .filter_map(|(id, info)| {
+            info.as_ref()
+                .filter(|i| i.withdrawn)
+                .map(|_| id.to_ascii_uppercase())
+        })
+        .collect();
     for adv in &mut advisories {
+        adv.detail_missing = !matches!(hydrated.get(&adv.id), Some(Some(_)));
         if let Some(Some(info)) = hydrated.get(&adv.id) {
             if adv.summary.is_none() {
                 adv.summary.clone_from(&info.summary);
@@ -4645,6 +6766,7 @@ fn query_osv(packages: &[Package], ignore_ids: &[String]) -> Result<OsvQueryResu
     }
     advisories.retain(|adv| {
         !ignored.contains(&adv.id.to_ascii_uppercase())
+            && !withdrawn_ids.contains(&adv.id.to_ascii_uppercase())
             && !adv
                 .aliases
                 .iter()
@@ -4659,15 +6781,20 @@ fn query_osv(packages: &[Package], ignore_ids: &[String]) -> Result<OsvQueryResu
     })
 }
 
-fn build_direct_dep_map(manifests: &[ManifestSummary]) -> HashMap<(String, String), bool> {
-    let mut map: HashMap<(String, String), bool> = HashMap::new();
+/// Direct dependencies keyed by (ecosystem, name, directory of the manifest).
+/// A lockfile's entries are direct when a manifest in the lockfile's own
+/// directory declares them. Workspace children whose lockfile sits in a parent
+/// directory are not matched (a known false negative).
+fn build_direct_dep_map(manifests: &[ManifestSummary]) -> HashMap<(String, String, String), bool> {
+    let mut map: HashMap<(String, String, String), bool> = HashMap::new();
     for m in manifests.iter().filter(|m| !m.lockfile) {
         let eco = m.ecosystem.as_str().to_ascii_lowercase();
+        let dir = parent_of(&m.path).to_owned();
         for dep in &m.dependencies {
             if !dep.direct {
                 continue;
             }
-            let key = (eco.clone(), dep.name.to_ascii_lowercase());
+            let key = (eco.clone(), dep.name.to_ascii_lowercase(), dir.clone());
             map.entry(key)
                 .and_modify(|is_dev| {
                     if !dep.dev {
@@ -4682,12 +6809,13 @@ fn build_direct_dep_map(manifests: &[ManifestSummary]) -> HashMap<(String, Strin
 
 fn annotate_direct_deps(
     advisories: &mut [DepAdvisory],
-    direct_map: &HashMap<(String, String), bool>,
+    direct_map: &HashMap<(String, String, String), bool>,
 ) {
     for adv in advisories {
         let key = (
             adv.ecosystem.to_ascii_lowercase(),
             adv.package.to_ascii_lowercase(),
+            parent_of(&adv.path).to_owned(),
         );
         if let Some(&is_dev) = direct_map.get(&key) {
             adv.direct = true;
@@ -4707,12 +6835,13 @@ fn push_advisory_findings(
         } else {
             SecSeverity::Warn
         };
-        let mut detail = adv.summary.clone().unwrap_or_else(|| {
-            format!(
-                "Advisory {} affects {}@{}",
-                adv.id, adv.package, adv.version
-            )
-        });
+        let mut detail = adv
+            .summary
+            .clone()
+            .unwrap_or_else(|| "no summary provided".to_owned());
+        if adv.summary.is_none() && adv.detail_missing {
+            detail.push_str(" (summary not read)");
+        }
         if let Some(ref fixed) = adv.fixed_in {
             let _ = write!(detail, " (fixed in {fixed})");
         }
@@ -4726,7 +6855,7 @@ fn push_advisory_findings(
             pattern_key: format!("vuln:{}", adv.package),
             severity: sev,
             path: adv.path.clone(),
-            line: 1,
+            line: adv.line.unwrap_or(1),
             title: format!("Vulnerable dependency {}@{}", adv.package, adv.version),
             detail,
         });
@@ -4769,6 +6898,7 @@ fn note_osv_hydration_gaps(res: &OsvQueryResult, notes: &mut Vec<String>) {
 }
 
 fn evaluate_deps_full(
+    root: &Path,
     inv: &RepoInventory,
     args: &CheckArgs,
     config: &RepoConfig,
@@ -4789,6 +6919,8 @@ fn evaluate_deps_full(
     }
     let direct_map = build_direct_dep_map(&inv.manifests);
     annotate_direct_deps(&mut advisories, &direct_map);
+    let lock_texts = read_worktree_lockfiles(root, &advisories);
+    apply_lockfile_lines(&mut advisories, &lock_texts);
     let fail_threshold = dep_fail_threshold(&config.deps.fail_on_severity);
     push_advisory_findings(&advisories, fail_threshold, findings);
 
@@ -4820,8 +6952,12 @@ fn evaluate_deps_full(
     })
 }
 
-fn git_raw_changed_paths(top: &Path, args: &[&str]) -> Result<Vec<(String, char)>, CliError> {
-    let out = safe_git_command(top)
+fn git_raw_changed_paths(
+    top: &Path,
+    args: &[&str],
+    keep_hook_index: bool,
+) -> Result<Vec<(String, char)>, CliError> {
+    let out = safe_git_command_with_index(top, keep_hook_index)
         .args(args)
         .output()
         .map_err(|e| CliError::Git(format!("could not run git diff: {e}")))?;
@@ -4868,6 +7004,7 @@ fn git_staged_changed_paths(top: &Path) -> Result<Vec<(String, char)>, CliError>
             "--no-textconv",
             "-z",
         ],
+        true,
     )
 }
 
@@ -4884,6 +7021,7 @@ fn git_range_changed_paths(top: &Path, range: &str) -> Result<Vec<(String, char)
             "-z",
             range,
         ],
+        false,
     )
 }
 
@@ -4901,46 +7039,385 @@ fn path_matches_expected_manifest(path: &str, expected: &[&str]) -> bool {
 fn advisory_alias_keys(adv: &DepAdvisory) -> Vec<(String, String, String, String)> {
     let eco = adv.ecosystem.to_ascii_lowercase();
     let pkg = adv.package.to_ascii_lowercase();
+    let dir = parent_of(&adv.path).to_owned();
     let mut keys = vec![(
         eco.clone(),
         pkg.clone(),
-        adv.path.clone(),
+        dir.clone(),
         adv.id.to_ascii_uppercase(),
     )];
     for alias in &adv.aliases {
         keys.push((
             eco.clone(),
             pkg.clone(),
-            adv.path.clone(),
+            dir.clone(),
             alias.to_ascii_uppercase(),
         ));
     }
     keys
 }
 
-fn parse_git_lockfile(
-    top: &Path,
-    spec: &str,
-    rel: &str,
-    errors: &mut Vec<String>,
-) -> Result<(Vec<Package>, bool), CliError> {
+/// One lockfile read from git (`rev:path`).
+struct LockRead {
+    pkgs: Vec<Package>,
+    /// Over the 16 MiB lockfile cap; not parsed.
+    truncated: bool,
+    /// Why the file could not be read or parsed.
+    failure: Option<String>,
+    /// The blob is absent, empty, or not readable through git.
+    missing: bool,
+    /// The file text, when it was read.
+    text: Option<String>,
+}
+
+fn read_git_lockfile(top: &Path, spec: &str, rel: &str) -> Result<LockRead, CliError> {
     let bytes = match git_read_blob_limit(top, spec, MAX_LOCKFILE_BYTES)? {
-        Blob::Missing | Blob::Empty => return Ok((Vec::new(), false)),
+        Blob::Missing | Blob::Empty => {
+            return Ok(LockRead {
+                pkgs: Vec::new(),
+                truncated: false,
+                failure: None,
+                missing: true,
+                text: None,
+            });
+        }
         Blob::TooLarge => {
-            errors.push(format!("{rel}: exceeds 16 MiB lockfile limit"));
-            return Ok((Vec::new(), true));
+            return Ok(LockRead {
+                pkgs: Vec::new(),
+                truncated: true,
+                failure: Some("exceeds 16 MiB lockfile limit".to_owned()),
+                missing: false,
+                text: None,
+            });
         }
         Blob::Bytes(b) => b,
     };
     let text = decode_text_strict(&bytes)
         .unwrap_or_else(|| decode_text_lossy(&bytes))
         .text;
-    match parse_lockfile_distinct(rel, &text) {
-        Ok(res) => Ok(res),
-        Err(err) => {
-            errors.push(format!("{rel}: {err}"));
-            Ok((Vec::new(), false))
+    Ok(match parse_lockfile_distinct(rel, &text) {
+        Ok((pkgs, _)) => LockRead {
+            pkgs,
+            truncated: false,
+            failure: None,
+            missing: false,
+            text: Some(text),
+        },
+        Err(err) => LockRead {
+            pkgs: Vec::new(),
+            truncated: false,
+            failure: Some(err),
+            missing: false,
+            text: None,
+        },
+    })
+}
+
+/// Safely read one relative worktree lockfile under `root`, rejecting absolute
+/// paths, `..` traversal, NUL bytes, symlinks on ANY ancestor component or the
+/// leaf file, non-regular files, and files exceeding `MAX_LOCKFILE_BYTES`.
+fn read_safe_worktree_lockfile(root: &Path, rel: &str) -> Option<String> {
+    if rel.is_empty() || rel.starts_with(['/', '\\']) || rel.contains('\0') {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => segments.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
+    }
+    let (leaf, ancestors) = segments.split_last()?;
+
+    let mut cur = root.to_path_buf();
+    for dir in ancestors {
+        cur.push(dir);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+    cur.push(leaf);
+    let leaf_meta = std::fs::symlink_metadata(&cur).ok()?;
+    if leaf_meta.file_type().is_symlink()
+        || !leaf_meta.file_type().is_file()
+        || leaf_meta.len() > MAX_LOCKFILE_BYTES
+    {
+        return None;
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = osv_open_nofollow_nonblock_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    let file = opts.open(&cur).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.len() > MAX_LOCKFILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCKFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_LOCKFILE_BYTES {
+        return None;
+    }
+    Some(
+        decode_text_strict(&bytes)
+            .unwrap_or_else(|| decode_text_lossy(&bytes))
+            .text,
+    )
+}
+
+/// Lockfile text read from the working tree, for line numbers in full mode.
+/// Unsafe paths, symlinks, files over the cap, or unreadable files are skipped,
+/// so their lines fall back to 1.
+fn read_worktree_lockfiles(root: &Path, advisories: &[DepAdvisory]) -> HashMap<String, String> {
+    let mut texts: HashMap<String, String> = HashMap::new();
+    for adv in advisories {
+        if texts.contains_key(&adv.path) {
+            continue;
+        }
+        if let Some(text) = read_safe_worktree_lockfile(root, &adv.path) {
+            texts.insert(adv.path.clone(), text);
+        }
+    }
+    texts
+}
+
+/// Sets each advisory's lockfile line from the text of its lockfile.
+fn apply_lockfile_lines(advisories: &mut [DepAdvisory], texts: &HashMap<String, String>) {
+    for adv in advisories {
+        if let Some(text) = texts.get(&adv.path) {
+            adv.line = lockfile_line(&adv.path, text, &adv.package, &adv.version);
+        }
+    }
+}
+
+/// Name comparison that ignores case and `_`/`.` versus `-` (`PyPI` style).
+fn norm_pkg_name(name: &str) -> String {
+    name.to_ascii_lowercase().replace(['_', '.'], "-")
+}
+
+/// The 1-based line of the `name@version` entry in a lockfile's text, or `None`
+/// when the format is not recognised or no entry matches. Never guesses.
+fn lockfile_line(path: &str, text: &str, name: &str, version: &str) -> Option<usize> {
+    let kind = lockfile_kind(path)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let idx = match kind {
+        LockfileKind::Pnpm => pnpm_entry_index(&lines, name, version),
+        LockfileKind::PackageLock => npm_entry_index(&lines, name, version),
+        LockfileKind::Yarn => yarn_entry_index(&lines, name, version),
+        LockfileKind::Cargo | LockfileKind::Poetry | LockfileKind::Uv => {
+            name_version_index(&lines, name, version)
+        }
+        LockfileKind::Requirements => requirement_index(&lines, name, version),
+        LockfileKind::GoSum => go_sum_index(&lines, name, version),
+        LockfileKind::Bun => {
+            let quoted = format!("\"{name}@{version}\"");
+            lines.iter().position(|l| l.contains(&quoted))
+        }
+        _ => None,
+    };
+    idx.map(|i| i + 1)
+}
+
+fn pnpm_entry_index(lines: &[&str], name: &str, version: &str) -> Option<usize> {
+    let want = format!("{name}@{version}");
+    let mut in_packages = false;
+    for (i, line) in lines.iter().enumerate() {
+        if !line.is_empty() && !line.starts_with(' ') {
+            in_packages = line.trim_end() == "packages:";
+            continue;
+        }
+        // Entry keys sit two spaces in, under `packages:` only (never `snapshots:`).
+        if !in_packages || !line.starts_with("  ") || line.starts_with("   ") {
+            continue;
+        }
+        let key = line.trim().trim_end_matches(':').trim_matches(['\'', '"']);
+        let key = key.strip_prefix('/').unwrap_or(key);
+        let base = key.split('(').next().unwrap_or(key);
+        if base == want {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn npm_entry_index(lines: &[&str], name: &str, version: &str) -> Option<usize> {
+    let key_suffix = format!("/node_modules/{name}");
+    let key_exact = format!("node_modules/{name}");
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix('"') else {
+            continue;
+        };
+        let Some((key, tail)) = rest.split_once('"') else {
+            continue;
+        };
+        if !(key == key_exact || key.ends_with(&key_suffix)) || !tail.trim_start().starts_with(':')
+        {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        for later in &lines[i + 1..] {
+            let lt = later.trim();
+            let later_indent = later.len() - later.trim_start().len();
+            if later_indent <= indent && lt.starts_with('}') {
+                break;
+            }
+            if later_indent == indent + 2
+                && lt
+                    .strip_prefix("\"version\":")
+                    .map(|v| v.trim().trim_end_matches(',').trim_matches('"'))
+                    == Some(version)
+            {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn yarn_entry_index(lines: &[&str], name: &str, version: &str) -> Option<usize> {
+    let prefix = format!("{name}@");
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() || line.starts_with([' ', '#']) {
+            continue;
+        }
+        let Some(header) = line.trim_end().strip_suffix(':') else {
+            continue;
+        };
+        let names_it = header
+            .split(',')
+            .map(|e| e.trim().trim_matches('"'))
+            .any(|e| e.starts_with(&prefix));
+        if !names_it {
+            continue;
+        }
+        for later in &lines[i + 1..] {
+            if !later.is_empty() && !later.starts_with(' ') {
+                break;
+            }
+            let t = later.trim();
+            let found = t
+                .strip_prefix("version ")
+                .or_else(|| t.strip_prefix("version:"))
+                .map(|v| v.trim().trim_matches('"'));
+            if found == Some(version) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// `key = "value"` on one TOML line.
+fn toml_string_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.trim().strip_prefix(key)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim();
+    rest.strip_prefix('"')?.strip_suffix('"')
+}
+
+fn name_version_index(lines: &[&str], name: &str, version: &str) -> Option<usize> {
+    let want = norm_pkg_name(name);
+    for (i, line) in lines.iter().enumerate() {
+        let Some(value) = toml_string_value(line, "name") else {
+            continue;
+        };
+        if norm_pkg_name(value) != want {
+            continue;
+        }
+        for later in lines.iter().skip(i + 1).take(2) {
+            if let Some(v) = toml_string_value(later, "version") {
+                if v == version {
+                    return Some(i);
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn requirement_index(lines: &[&str], name: &str, version: &str) -> Option<usize> {
+    let want = norm_pkg_name(name);
+    lines.iter().position(|line| {
+        let t = line.split('#').next().unwrap_or("").trim();
+        let Some((n, rest)) = t.split_once("==") else {
+            return false;
+        };
+        let pinned = rest.split([' ', ';', '\\']).find(|s| !s.is_empty());
+        norm_pkg_name(n.trim()) == want && pinned == Some(version)
+    })
+}
+
+fn go_sum_index(lines: &[&str], name: &str, version: &str) -> Option<usize> {
+    lines.iter().position(|line| {
+        let mut it = line.split_whitespace();
+        it.next() == Some(name) && it.next() == Some(version)
+    })
+}
+
+/// Packages whose version moved within one lockfile (same ecosystem, name and
+/// path), when exactly one version was removed and one added.
+fn version_jump_pairs(removed: &[Package], added: &[Package]) -> Vec<(Package, Package)> {
+    type Key = (String, String, String);
+    let key = |p: &Package| {
+        (
+            p.ecosystem.as_str().to_ascii_lowercase(),
+            p.name.to_ascii_lowercase(),
+            p.path.as_str().to_owned(),
+        )
+    };
+    let mut rem: BTreeMap<Key, Vec<&Package>> = BTreeMap::new();
+    for p in removed {
+        rem.entry(key(p)).or_default().push(p);
+    }
+    let mut add: BTreeMap<Key, Vec<&Package>> = BTreeMap::new();
+    for p in added {
+        add.entry(key(p)).or_default().push(p);
+    }
+    let mut pairs = Vec::new();
+    for (k, olds) in &rem {
+        if let (Some(news), [old]) = (add.get(k), olds.as_slice())
+            && let [new] = news.as_slice()
+        {
+            pairs.push(((*old).clone(), (*new).clone()));
+        }
+    }
+    pairs
+}
+
+fn parse_version_tuple(v: &str) -> Vec<u64> {
+    let core = v
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    core.split('.')
+        .map_while(|seg| seg.parse::<u64>().ok())
+        .collect()
+}
+
+/// A move that changes the major or minor version (a patch move is not one).
+fn is_minor_or_major_move(old: &str, new: &str) -> bool {
+    let a = parse_version_tuple(old);
+    let b = parse_version_tuple(new);
+    match (a.first(), b.first()) {
+        (Some(a0), Some(b0)) => {
+            a0 != b0 || a.get(1).copied().unwrap_or(0) != b.get(1).copied().unwrap_or(0)
+        }
+        _ => false,
     }
 }
 
@@ -4972,7 +7449,7 @@ fn evaluate_deps_delta(
             git_range_changed_paths(top, &range)?,
             mb,
             "HEAD".to_owned(),
-            format!("since {base}"),
+            format!("changes since {base}"),
         )
     } else {
         return Err(CliError::Git(
@@ -4982,18 +7459,29 @@ fn evaluate_deps_delta(
 
     let all_changed_paths: Vec<&str> = changed_all.iter().map(|(p, _)| p.as_str()).collect();
     let mut changed_lockfiles: Vec<(String, String)> = Vec::new();
+    let mut deleted_lockfiles: Vec<(String, String)> = Vec::new();
     let mut changed_pyprojects: Vec<(String, String)> = Vec::new();
+    let mut deleted_pyprojects: Vec<(String, String)> = Vec::new();
     let mut unread_manifests: Vec<String> = Vec::new();
     for (full, status) in &changed_all {
-        if *status == 'D' {
-            continue;
-        }
         let Some(rel) = sub
             .as_deref()
             .map_or_else(|| Some(full.clone()), |prefix| within_scope(full, prefix))
         else {
             continue;
         };
+        if *status == 'D' {
+            // Parse deleted lockfiles into `removed_pkgs` (skipping
+            // `lockfile_without_manifest` and `new_pkgs`) so lockfile
+            // migrations (`yarn.lock` -> `pnpm-lock.yaml`) do not treat
+            // migrated packages as newly introduced.
+            if lockfile_kind(&rel).is_some() {
+                deleted_lockfiles.push((rel, full.clone()));
+            } else if gitgo_inventory::basename(&rel) == "pyproject.toml" {
+                deleted_pyprojects.push((rel, full.clone()));
+            }
+            continue;
+        }
         // What the inventory reads: lockfiles and pinned lists
         // (`requirements*.txt`, `pom.xml`), and `==` pins in `pyproject.toml`.
         if lockfile_kind(&rel).is_some() {
@@ -5034,7 +7522,11 @@ fn evaluate_deps_delta(
         })
     });
 
-    if changed_lockfiles.is_empty() && changed_pyprojects.is_empty() {
+    if changed_lockfiles.is_empty()
+        && changed_pyprojects.is_empty()
+        && deleted_lockfiles.is_empty()
+        && deleted_pyprojects.is_empty()
+    {
         notes.push(format!(
             "No dependency file changes in {scope_label}; skipped OSV lookup"
         ));
@@ -5048,9 +7540,11 @@ fn evaluate_deps_delta(
             advisories: Vec::new(),
             delta: Some(DepsDelta {
                 introduced: 0,
-                fixed: 0,
+                fixed: Some(0),
+                fixed_advisories: Vec::new(),
                 preexisting: 0,
                 changed_lockfiles: 0,
+                advisories_checked: !args.offline,
             }),
         });
     }
@@ -5060,29 +7554,58 @@ fn evaluate_deps_delta(
     let mut manifest_summaries: Vec<ManifestCount> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut truncated = false;
+    // Changed lockfiles whose new side cannot be read: blocking, fail closed.
+    let mut new_unreadable: Vec<(String, String)> = Vec::new();
+    let mut new_texts: HashMap<String, String> = HashMap::new();
 
     for (rel, full) in &changed_lockfiles {
-        let old_spec = format!("{old_prefix}:{full}");
-        let new_spec = format!("{new_prefix}:{full}");
-        let (o_pkgs, o_trunc) = parse_git_lockfile(top, &old_spec, rel, &mut errors)?;
-        let (n_pkgs, n_trunc) = parse_git_lockfile(top, &new_spec, rel, &mut errors)?;
-        truncated |= o_trunc || n_trunc;
+        let old = read_git_lockfile(top, &format!("{old_prefix}:{full}"), rel)?;
+        let new = read_git_lockfile(top, &format!("{new_prefix}:{full}"), rel)?;
+        truncated |= old.truncated || new.truncated;
+        if let Some(reason) = &old.failure {
+            errors.push(format!("{rel}: {reason}"));
+        }
+        let new_reason = new.failure.clone().or_else(|| {
+            new.missing
+                .then(|| "empty or unreadable in the new tree".to_owned())
+        });
+        if let Some(reason) = new_reason {
+            errors.push(format!("{rel}: {reason}"));
+            new_unreadable.push((rel.clone(), reason));
+        }
+        if let Some(text) = new.text {
+            new_texts.insert(rel.clone(), text);
+        }
         if let Some(kind) = lockfile_kind(rel) {
             manifest_summaries.push(ManifestCount {
                 path: rel.clone(),
                 ecosystem: kind.ecosystem().as_str().to_owned(),
                 lockfile: true,
-                dependencies: n_pkgs.len(),
+                dependencies: new.pkgs.len(),
             });
         }
-        old_pkgs.extend(o_pkgs);
-        new_pkgs.extend(n_pkgs);
+        old_pkgs.extend(old.pkgs);
+        new_pkgs.extend(new.pkgs);
+    }
+    for (rel, full) in &deleted_lockfiles {
+        let old = read_git_lockfile(top, &format!("{old_prefix}:{full}"), rel)?;
+        truncated |= old.truncated;
+        if let Some(reason) = &old.failure {
+            errors.push(format!("{rel}: {reason}"));
+        }
+        old_pkgs.extend(old.pkgs);
     }
     for (rel, full) in &changed_pyprojects {
         let old_spec = format!("{old_prefix}:{full}");
         let new_spec = format!("{new_prefix}:{full}");
         let o_pkgs = git_pyproject_pins(top, &old_spec, rel, &mut errors)?;
+        let err_before = errors.len();
         let n_pkgs = git_pyproject_pins(top, &new_spec, rel, &mut errors)?;
+        if errors.len() > err_before {
+            for err in &errors[err_before..] {
+                new_unreadable.push((rel.clone(), err.clone()));
+            }
+        }
         manifest_summaries.push(ManifestCount {
             path: rel.clone(),
             ecosystem: Ecosystem::PyPi.as_str().to_owned(),
@@ -5092,15 +7615,22 @@ fn evaluate_deps_delta(
         old_pkgs.extend(o_pkgs);
         new_pkgs.extend(n_pkgs);
     }
+    for (rel, full) in &deleted_pyprojects {
+        let old_spec = format!("{old_prefix}:{full}");
+        let o_pkgs = git_pyproject_pins(top, &old_spec, rel, &mut errors)?;
+        old_pkgs.extend(o_pkgs);
+    }
 
     let old_filtered = filter_packages_by_ecosystem(&old_pkgs, &config.deps.ecosystems);
     let new_filtered = filter_packages_by_ecosystem(&new_pkgs, &config.deps.ecosystems);
+    // Key by parent directory (not lockfile basename) so same-directory lockfile
+    // migrations (`yarn.lock` -> `pnpm-lock.yaml`) cancel unchanged packages.
     let pkg_key = |p: &Package| {
         (
             p.ecosystem.as_str().to_ascii_lowercase(),
             p.name.clone(),
             p.version.clone(),
-            p.path.as_str().to_owned(),
+            parent_of(p.path.as_str()).to_owned(),
         )
     };
     let old_set: HashSet<_> = old_filtered.iter().map(pkg_key).collect();
@@ -5116,71 +7646,6 @@ fn evaluate_deps_delta(
         .cloned()
         .collect();
 
-    let mut introduced_advisories = Vec::new();
-    let mut fixed_count = 0usize;
-    let mut preexisting_count = 0usize;
-    if !args.offline && (!added_pkgs.is_empty() || !removed_pkgs.is_empty()) {
-        let added_res = if added_pkgs.is_empty() {
-            OsvQueryResult {
-                advisories: Vec::new(),
-                unhydrated: 0,
-                hydration_truncated: 0,
-            }
-        } else {
-            query_osv(&added_pkgs, &config.deps.ignore_advisories).map_err(|e| {
-                CliError::Git(format!(
-                    "the dependency advisory lookup at api.osv.dev failed, so dependencies were not checked: {e}. Run with --offline to check without it"
-                ))
-            })?
-        };
-        note_osv_hydration_gaps(&added_res, notes);
-        let removed_res = if removed_pkgs.is_empty() {
-            OsvQueryResult {
-                advisories: Vec::new(),
-                unhydrated: 0,
-                hydration_truncated: 0,
-            }
-        } else {
-            query_osv(&removed_pkgs, &config.deps.ignore_advisories).map_err(|e| {
-                CliError::Git(format!(
-                    "the dependency advisory lookup at api.osv.dev failed, so dependencies were not checked: {e}. Run with --offline to check without it"
-                ))
-            })?
-        };
-
-        let mut old_adv_keys: HashSet<(String, String, String, String)> = HashSet::new();
-        for adv in &removed_res.advisories {
-            for k in advisory_alias_keys(adv) {
-                old_adv_keys.insert(k);
-            }
-        }
-        let mut new_adv_keys: HashSet<(String, String, String, String)> = HashSet::new();
-        for adv in &added_res.advisories {
-            for k in advisory_alias_keys(adv) {
-                new_adv_keys.insert(k);
-            }
-        }
-        for mut adv in added_res.advisories {
-            let existed = advisory_alias_keys(&adv)
-                .iter()
-                .any(|k| old_adv_keys.contains(k));
-            if existed {
-                preexisting_count += 1;
-            } else {
-                adv.delta_status = Some("introduced".to_owned());
-                introduced_advisories.push(adv);
-            }
-        }
-        for adv in &removed_res.advisories {
-            let still_present = advisory_alias_keys(adv)
-                .iter()
-                .any(|k| new_adv_keys.contains(k));
-            if !still_present {
-                fixed_count += 1;
-            }
-        }
-    }
-
     let owned_inv;
     let manifests = if let Some(inv) = existing_inv {
         &inv.manifests
@@ -5195,6 +7660,180 @@ fn evaluate_deps_delta(
         &owned_inv.manifests
     };
     let direct_map = build_direct_dep_map(manifests);
+
+    for (rel, reason) in &new_unreadable {
+        findings.push(Finding {
+            rule_code: "dep:lockfile_unreadable".to_owned(),
+            pattern_key: "lockfile_unreadable".to_owned(),
+            severity: SecSeverity::Block,
+            path: rel.clone(),
+            line: 1,
+            title: "Lockfile could not be read".to_owned(),
+            detail: format!(
+                "{reason}; its dependency advisories and version changes are not checked, so the change is blocked"
+            ),
+        });
+    }
+
+    // Minor and major moves are reported offline too. Direct ones get a
+    // finding; transitive ones are counted, not listed.
+    let mut transitive_moves = 0usize;
+    for (old, new) in version_jump_pairs(&removed_pkgs, &added_pkgs) {
+        if !is_minor_or_major_move(&old.version, &new.version) {
+            continue;
+        }
+        let dir = parent_of(old.path.as_str()).to_owned();
+        let direct_key = (
+            old.ecosystem.as_str().to_ascii_lowercase(),
+            old.name.to_ascii_lowercase(),
+            dir,
+        );
+        if direct_map.contains_key(&direct_key) {
+            findings.push(Finding {
+                rule_code: "dep:version_jump".to_owned(),
+                pattern_key: format!("version_jump:{}", old.name),
+                severity: SecSeverity::Warn,
+                path: old.path.as_str().to_owned(),
+                line: 1,
+                title: format!(
+                    "Direct dependency {} moved a minor or major version",
+                    old.name
+                ),
+                detail: format!("{} -> {}", old.version, new.version),
+            });
+        } else {
+            transitive_moves += 1;
+        }
+    }
+    if transitive_moves > 0 {
+        notes.push(format!(
+            "{transitive_moves} transitive dependency minor or major version move(s) in changed lockfiles (not listed)"
+        ));
+    }
+
+    let mut introduced_advisories = Vec::new();
+    let mut fixed_advisories: Vec<DepAdvisory> = Vec::new();
+    // `None` until the removed side is looked up; stays `None` when offline,
+    // when the new side is unreadable, or when the removed lookup fails.
+    let mut fixed_count: Option<usize> = None;
+    let mut preexisting_count = 0usize;
+    if !args.offline {
+        fixed_count = Some(0);
+        if !added_pkgs.is_empty() || !removed_pkgs.is_empty() {
+            let added_res = if added_pkgs.is_empty() {
+                OsvQueryResult {
+                    advisories: Vec::new(),
+                    unhydrated: 0,
+                    hydration_truncated: 0,
+                }
+            } else {
+                query_osv(&added_pkgs, &config.deps.ignore_advisories).map_err(|e| {
+                    CliError::Git(format!(
+                        "the dependency advisory lookup at api.osv.dev failed, so dependencies were not checked: {e}. Run with --offline to check without it"
+                    ))
+                })?
+            };
+            note_osv_hydration_gaps(&added_res, notes);
+            // The removed side only feeds the fixed count: a failed lookup is a note.
+            let removed_res: Option<OsvQueryResult> = if removed_pkgs.is_empty() {
+                Some(OsvQueryResult {
+                    advisories: Vec::new(),
+                    unhydrated: 0,
+                    hydration_truncated: 0,
+                })
+            } else {
+                match query_osv(&removed_pkgs, &config.deps.ignore_advisories) {
+                    Ok(res) => {
+                        note_osv_hydration_gaps(&res, notes);
+                        Some(res)
+                    }
+                    Err(e) => {
+                        notes.push(format!(
+                            "removed-side advisory lookup at api.osv.dev failed ({e}); the removed count is not available"
+                        ));
+                        None
+                    }
+                }
+            };
+
+            let old_adv_keys: HashSet<(String, String, String, String)> = removed_res
+                .iter()
+                .flat_map(|r| r.advisories.iter().flat_map(advisory_alias_keys))
+                .collect();
+            let mut new_adv_keys: HashSet<(String, String, String, String)> = added_res
+                .advisories
+                .iter()
+                .flat_map(advisory_alias_keys)
+                .collect();
+            for mut adv in added_res.advisories {
+                let existed = advisory_alias_keys(&adv)
+                    .iter()
+                    .any(|k| old_adv_keys.contains(k));
+                if existed {
+                    preexisting_count += 1;
+                } else {
+                    adv.delta_status = Some("introduced".to_owned());
+                    introduced_advisories.push(adv);
+                }
+            }
+            if let Some(removed) = removed_res {
+                // Unchanged packages that share a name with a removed one: the
+                // advisory on the removed version can still apply to them, so query
+                // them before anything counts as fixed.
+                let removed_names: HashSet<(String, String, String)> =
+                    removed_pkgs.iter().map(name_key).collect();
+                let kept_same_name: Vec<Package> = new_filtered
+                    .iter()
+                    .filter(|p| {
+                        old_set.contains(&pkg_key(p)) && removed_names.contains(&name_key(p))
+                    })
+                    .cloned()
+                    .collect();
+                let kept_ok = if kept_same_name.is_empty() {
+                    true
+                } else {
+                    match query_osv(&kept_same_name, &config.deps.ignore_advisories) {
+                        Ok(kept_res) => {
+                            note_osv_hydration_gaps(&kept_res, notes);
+                            for adv in &kept_res.advisories {
+                                for k in advisory_alias_keys(adv) {
+                                    new_adv_keys.insert(k);
+                                }
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            notes.push(format!(
+                                "kept-package advisory lookup at api.osv.dev failed ({e}); the removed count is not available"
+                            ));
+                            false
+                        }
+                    }
+                };
+                if kept_ok {
+                    let (fixed_now, still_present) =
+                        split_fixed_advisories(&removed.advisories, &new_adv_keys);
+                    fixed_count = Some(fixed_now.len());
+                    fixed_advisories = fixed_now;
+                    if still_present > 0 {
+                        notes.push(format!(
+                            "{} on removed versions still apply to other versions in the tree; not counted as fixed",
+                            plural(still_present, "advisory", "advisories")
+                        ));
+                    }
+                } else {
+                    fixed_count = None;
+                }
+            } else {
+                fixed_count = None;
+            }
+        }
+    }
+    if !new_unreadable.is_empty() {
+        fixed_count = None;
+        fixed_advisories.clear();
+    }
+    apply_lockfile_lines(&mut introduced_advisories, &new_texts);
     annotate_direct_deps(&mut introduced_advisories, &direct_map);
     let fail_threshold = dep_fail_threshold(&config.deps.fail_on_severity);
     push_advisory_findings(&introduced_advisories, fail_threshold, findings);
@@ -5214,8 +7853,10 @@ fn evaluate_deps_delta(
         delta: Some(DepsDelta {
             introduced: introduced_count,
             fixed: fixed_count,
+            fixed_advisories,
             preexisting: preexisting_count,
             changed_lockfiles: changed_lockfiles.len() + changed_pyprojects.len(),
+            advisories_checked: !args.offline,
         }),
     })
 }
@@ -5362,18 +8003,17 @@ fn post_json_curl(url: &str, body: &str) -> Result<Value, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not launch curl: {e}"))?;
-    let payload = body.as_bytes().to_vec();
-    let writer = child.stdin.take().map(|mut stdin| {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-        })
-    });
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-    if let Some(handle) = writer {
-        let _ = handle.join();
-    }
+    let payload = body.as_bytes();
+    let out = std::thread::scope(|scope| {
+        if let Some(mut stdin) = child.stdin.take() {
+            scope.spawn(move || {
+                let _ = stdin.write_all(payload);
+            });
+        }
+        child
+            .wait_with_output()
+            .map_err(|e| format!("curl failed: {e}"))
+    })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
@@ -5486,13 +8126,21 @@ fn render_grouped_dep_advisories(out: &mut String, advisories: &[DepAdvisory]) {
                     sev_parts.push(format!("{} {label}", counts[idx]));
                 }
             }
-            let best_fix = pkg_advs
-                .iter()
-                .filter_map(|a| a.fixed_in.as_deref())
-                .max_by(|a, b| parse_version_tuple(a).cmp(&parse_version_tuple(b)));
-            let fix_hint = best_fix
-                .map(|v| format!(" — fix: upgrade to >={}", clean(v)))
-                .unwrap_or_default();
+            let fixes: Vec<Option<&str>> = pkg_advs.iter().map(|a| a.fixed_in.as_deref()).collect();
+            let unpatched_count = pkg_advs.iter().filter(|a| a.fixed_in.is_none()).count();
+            let fix_hint = match gitgo_inventory::version::fix_advice(ver, &fixes).hint() {
+                Some(hint) => {
+                    let mut out_hint = format!(" — {hint}");
+                    if unpatched_count > 0 {
+                        let _ = write!(out_hint, " (partial — {unpatched_count} unpatched)");
+                    }
+                    out_hint
+                }
+                None if pkg_advs.iter().all(|a| !a.detail_missing) => {
+                    " — no fix published".to_owned()
+                }
+                None => String::new(),
+            };
             let adv_word = if pkg_advs.len() == 1 {
                 "advisory"
             } else {
@@ -5518,7 +8166,11 @@ fn render_grouped_dep_advisories(out: &mut String, advisories: &[DepAdvisory]) {
             };
             for adv in pkg_advs.iter().take(max_shown) {
                 let sev_label = adv.severity.as_deref().unwrap_or("unknown");
-                let summary = adv.summary.as_deref().unwrap_or("no summary provided");
+                let summary = adv.summary.as_deref().unwrap_or(if adv.detail_missing {
+                    "summary not read (OSV lookup failed or capped)"
+                } else {
+                    "no summary provided"
+                });
                 let fixed_part = adv
                     .fixed_in
                     .as_deref()
@@ -5541,6 +8193,54 @@ fn render_grouped_dep_advisories(out: &mut String, advisories: &[DepAdvisory]) {
             }
         }
     }
+}
+
+/// The advisories a `--base` or `--staged` delta counts as fixed, one line
+/// per removed `package@version`, so the developer sees which ids went away.
+fn render_fixed_dep_advisories(out: &mut String, fixed: &[DepAdvisory]) {
+    let _ = writeln!(out, "  fixed ({}):", fixed.len());
+    let mut by_pkg: BTreeMap<(&str, &str, &str), Vec<&DepAdvisory>> = BTreeMap::new();
+    for adv in fixed {
+        by_pkg
+            .entry((
+                adv.package.as_str(),
+                adv.version.as_str(),
+                adv.path.as_str(),
+            ))
+            .or_default()
+            .push(adv);
+    }
+    for ((pkg, ver, path), mut advs) in by_pkg {
+        advs.sort_by(|a, b| {
+            advisory_severity_rank(b.severity.as_deref())
+                .cmp(&advisory_severity_rank(a.severity.as_deref()))
+                .then(a.id.cmp(&b.id))
+        });
+        let ids: Vec<String> = advs
+            .iter()
+            .map(|a| {
+                let sev = a.severity.as_deref().unwrap_or("unknown");
+                format!("{} ({})", clean(&a.id), clean(sev))
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "    {}@{} [{}]: {}",
+            clean(pkg),
+            clean(ver),
+            clean(path),
+            ids.join(", ")
+        );
+    }
+}
+
+/// Dependency findings that name a file, not a vulnerable package. They are
+/// listed without a line number.
+fn is_dep_lockfile_finding(rule_code: &str) -> bool {
+    matches!(
+        rule_code,
+        "dep:lockfile_without_manifest" | "dep:lockfile_unreadable" | "dep:version_jump"
+    )
 }
 
 #[allow(
@@ -5594,21 +8294,29 @@ fn render_text(report: &CheckReport) -> String {
         );
     }
     if let Some(ref deps) = report.dependencies {
-        let offline_suffix = if report.offline { " (offline)" } else { "" };
         if let Some(ref delta) = deps.delta {
-            let _ = writeln!(
-                out,
-                "  deps: {} changed {}, +{} introduced, -{} fixed, {} preexisting{offline_suffix}",
-                delta.changed_lockfiles,
-                if delta.changed_lockfiles == 1 {
-                    "lockfile"
-                } else {
-                    "lockfiles"
-                },
-                delta.introduced,
-                delta.fixed,
-                delta.preexisting,
-            );
+            let lock_word = if delta.changed_lockfiles == 1 {
+                "lockfile"
+            } else {
+                "lockfiles"
+            };
+            if delta.advisories_checked {
+                let fixed_part = delta.fixed.map_or_else(
+                    || "removed count not available".to_owned(),
+                    |n| format!("-{n} fixed"),
+                );
+                let _ = writeln!(
+                    out,
+                    "  deps: {} changed {lock_word}, +{} introduced, {fixed_part}, {} preexisting",
+                    delta.changed_lockfiles, delta.introduced, delta.preexisting,
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  deps: {} changed {lock_word}, advisories not checked (offline)",
+                    delta.changed_lockfiles,
+                );
+            }
         } else {
             let declared_without_lockfile: usize = if deps.packages == 0
                 && !deps.manifest_summaries.is_empty()
@@ -5619,16 +8327,24 @@ fn render_text(report: &CheckReport) -> String {
                 0
             };
             if declared_without_lockfile > 0 {
+                let offline_suffix = if report.offline { " (offline)" } else { "" };
                 let _ = writeln!(
                     out,
                     "  deps: {} ({declared_without_lockfile} declared, no lockfile — pin with a lockfile for advisory checks), {}{offline_suffix}",
                     plural(deps.manifests, "manifest", "manifests"),
                     plural(deps.advisories.len(), "advisory", "advisories"),
                 );
+            } else if report.offline {
+                let _ = writeln!(
+                    out,
+                    "  deps: {}, {}, advisories not checked (offline)",
+                    plural(deps.manifests, "manifest/lockfile", "manifests/lockfiles"),
+                    plural(deps.packages, "package", "packages"),
+                );
             } else {
                 let _ = writeln!(
                     out,
-                    "  deps: {}, {}, {}{offline_suffix}",
+                    "  deps: {}, {}, {}",
                     plural(deps.manifests, "manifest/lockfile", "manifests/lockfiles"),
                     plural(deps.packages, "package", "packages"),
                     plural(deps.advisories.len(), "advisory", "advisories"),
@@ -5674,9 +8390,7 @@ fn render_text(report: &CheckReport) -> String {
     let non_adv_findings: Vec<&Finding> = report
         .findings
         .iter()
-        .filter(|f| {
-            !f.rule_code.starts_with("dep:") || f.rule_code == "dep:lockfile_without_manifest"
-        })
+        .filter(|f| !f.rule_code.starts_with("dep:") || is_dep_lockfile_finding(&f.rule_code))
         .collect();
     if !non_adv_findings.is_empty() {
         let _ = writeln!(out);
@@ -5692,7 +8406,7 @@ fn render_text(report: &CheckReport) -> String {
                     SecSeverity::Block => style.red_bold(f.severity.as_str()),
                     SecSeverity::Warn => style.yellow(f.severity.as_str()),
                 };
-                if f.rule_code == "dep:lockfile_without_manifest" {
+                if is_dep_lockfile_finding(&f.rule_code) {
                     let _ = writeln!(
                         out,
                         "  [{sev}] ({}): {} — {}",
@@ -5718,6 +8432,12 @@ fn render_text(report: &CheckReport) -> String {
     {
         let _ = writeln!(out);
         render_grouped_dep_advisories(&mut out, &deps.advisories);
+    }
+    if let Some(delta) = report.dependencies.as_ref().and_then(|d| d.delta.as_ref())
+        && !delta.fixed_advisories.is_empty()
+    {
+        let _ = writeln!(out);
+        render_fixed_dep_advisories(&mut out, &delta.fixed_advisories);
     }
 
     if !report.notes.is_empty() {
@@ -5756,7 +8476,7 @@ mod tests {
         );
     }
 
-    fn temp_repo(label: &str) -> PathBuf {
+    pub(super) fn temp_repo(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "gitgo-check-test-{label}-{}-{}",
             std::process::id(),
@@ -5802,6 +8522,7 @@ mod tests {
             security: true,
             deps: false,
             api: false,
+            specs: None,
             staged: true,
             base: None,
             changeset: None,
@@ -5869,6 +8590,7 @@ mod tests {
             security: false,
             deps: false,
             api: false,
+            specs: None,
             staged: false,
             base: None,
             changeset: path,
@@ -6467,6 +9189,8 @@ mod tests {
             direct: false,
             dev: false,
             delta_status: None,
+            detail_missing: false,
+            line: None,
         };
         let mut list = vec![
             adv(
@@ -6501,6 +9225,245 @@ mod tests {
     }
 
     #[test]
+    fn generated_output_defaults_are_reported_as_not_content_scanned() {
+        let dir = temp_repo("generated-skip");
+        let key = format!("{}{}", "sk_live_", "51HqRealLookingKeyAbc123XyZ789");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist/app.js"), format!("const k = \"{key}\";\n")).unwrap();
+        // Empty and binary files under dist/ must NOT appear in the skipped note.
+        std::fs::write(dir.join("dist/empty.js"), "").unwrap();
+        std::fs::write(
+            dir.join("dist/logo.png"),
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR",
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.tsbuildinfo"), format!("{{\"k\":\"{key}\"}}\n")).unwrap();
+        // A hand-written `src/build/` folder is not generated output.
+        std::fs::create_dir_all(dir.join("src/build")).unwrap();
+        std::fs::write(
+            dir.join("src/build/x.ts"),
+            format!("export const k = \"{key}\";\n"),
+        )
+        .unwrap();
+
+        let args = CheckArgs {
+            path: dir.clone(),
+            security: true,
+            deps: false,
+            api: false,
+            specs: None,
+            staged: false,
+            base: None,
+            changeset: None,
+            full: true,
+            offline: true,
+            format: ScanFormat::Json,
+            json: false,
+            fail_on: CheckFailOn::Warn,
+            allowlist: Vec::new(),
+        };
+        let (_n, findings, notes) =
+            run_security_checks(&dir, &args, &RepoConfig::default()).expect("full check");
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.rule_code == "check_skipped_generated"),
+            "generated-output skips must be coverage notes, not warn findings: {findings:?}"
+        );
+        let hits: Vec<&str> = findings.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            hits.iter().any(|p| p.ends_with("src/build/x.ts")),
+            "{hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|p| p.starts_with("dist/") || p.ends_with(".tsbuildinfo")),
+            "{hits:?}"
+        );
+        let note = notes
+            .iter()
+            .find(|n| n.contains("not content-scanned"))
+            .expect("expected a not-checked note for generated files");
+        assert!(note.contains("dist/app.js"), "{note}");
+        assert!(note.contains("a.tsbuildinfo"), "{note}");
+        assert!(!note.contains("dist/empty.js"), "{note}");
+        assert!(!note.contains("dist/logo.png"), "{note}");
+        assert!(note.contains("generated-output defaults"), "{note}");
+        assert!(note.contains("full_scan_ignore_paths = []"), "{note}");
+
+        // Opting out scans the generated files and drops the note.
+        let mut cfg = RepoConfig::default();
+        cfg.security.full_scan_ignore_paths = Vec::new();
+        let (_n, findings, opt_out_notes) =
+            run_security_checks(&dir, &args, &cfg).expect("full check, no defaults");
+        assert!(findings.iter().any(|f| f.path.starts_with("dist/")));
+        assert!(
+            !opt_out_notes
+                .iter()
+                .any(|n| n.contains("not content-scanned")),
+            "{opt_out_notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_output_custom_ignore_wording_and_clean_warn_gate() {
+        let dir = temp_repo("generated-custom-warn");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist/app.js"), "export const ok = 1;\n").unwrap();
+
+        let args = CheckArgs {
+            path: dir.clone(),
+            security: true,
+            deps: false,
+            api: false,
+            specs: None,
+            staged: false,
+            base: None,
+            changeset: None,
+            full: true,
+            offline: true,
+            format: ScanFormat::Json,
+            json: false,
+            fail_on: CheckFailOn::Warn,
+            allowlist: Vec::new(),
+        };
+
+        // User-configured full_scan_ignore_paths uses distinct wording.
+        let mut custom = RepoConfig::default();
+        custom.security.full_scan_ignore_paths = vec!["dist".to_owned()];
+        let (_n, custom_findings, custom_notes) =
+            run_security_checks(&dir, &args, &custom).expect("full check, custom list");
+        assert!(custom_findings.is_empty(), "{custom_findings:?}");
+        let custom_note = custom_notes
+            .iter()
+            .find(|n| n.contains("not content-scanned"))
+            .expect("expected a coverage note for custom full_scan_ignore_paths");
+        assert!(
+            custom_note.contains("full_scan_ignore_paths in .gitgo/config.toml"),
+            "{custom_note}"
+        );
+        assert!(
+            !custom_note.contains("generated-output defaults"),
+            "{custom_note}"
+        );
+
+        // Clean repo with generated output must not fail `--full --fail-on warn`.
+        let rep = evaluate(&args).expect("clean full evaluate");
+        assert_eq!(rep.blocking, 0, "{:?}", rep.findings);
+        assert_eq!(rep.warnings, 0, "{:?}", rep.findings);
+        assert!(
+            rep.notes.iter().any(|n| n.contains("not content-scanned")),
+            "{:?}",
+            rep.notes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_files_do_not_starve_source_scan_or_tracked_backfill() {
+        let dir = temp_repo("generated-no-starve");
+        for sub in [".next/chunks", "dist/assets", "src"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let pem = format!(
+            "-----{}-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\n-----{}-----\n",
+            "BEGIN RSA PRIVATE KEY", "END RSA PRIVATE KEY"
+        );
+        for idx in 0..8 {
+            let next_path = dir.join(format!(".next/chunks/chunk-{idx:02}.js"));
+            let dist_path = dir.join(format!("dist/assets/bundle-{idx:02}.js"));
+            std::fs::write(next_path, format!("/* generated */\n{pem}")).unwrap();
+            std::fs::write(dist_path, format!("/* bundle {idx} */\n{pem}")).unwrap();
+        }
+        let stripe_key = format!("sk_live_{}", "9a8b7c6d5e4f3a2b1c0d9e8f");
+        let tracked_key = format!("sk_live_{}", "7a8b9c0d1e2f3a4b5c6d7e8f");
+        std::fs::write(
+            dir.join("src/app.ts"),
+            format!("export const key = \"{stripe_key}\";\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join(".gitignore"), "src/force_tracked.ts\n").unwrap();
+        std::fs::write(
+            dir.join("src/force_tracked.ts"),
+            format!("export const backup = \"{tracked_key}\";\n"),
+        )
+        .unwrap();
+        git(&dir, &["add", ".gitignore", "src/app.ts"]);
+        git(&dir, &["add", "-f", "src/force_tracked.ts"]);
+        git(
+            &dir,
+            &["commit", "-q", "-m", "add src and tracked ignored file"],
+        );
+
+        let args = CheckArgs {
+            path: dir.clone(),
+            security: true,
+            deps: false,
+            api: false,
+            specs: None,
+            staged: false,
+            base: None,
+            changeset: None,
+            full: true,
+            offline: true,
+            format: ScanFormat::Json,
+            json: false,
+            fail_on: CheckFailOn::Block,
+            allowlist: Vec::new(),
+        };
+        let (mut seen, mut findings, mut notes) = (HashSet::new(), Vec::new(), Vec::new());
+        let limits = TreeScanLimits {
+            max_files: 6,
+            max_generated_files: 3,
+        };
+        let total_scanned = scan_tree_with_limits(
+            &dir,
+            &args,
+            &RepoConfig::default(),
+            Some(&dir),
+            None,
+            &mut seen,
+            &mut findings,
+            &mut notes,
+            limits,
+        )
+        .expect("bounded tree scan");
+
+        assert!(
+            !findings.iter().any(|f| f.rule_code == "check_capped"),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.path == "src/app.ts"),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.path == "src/force_tracked.ts"),
+            "{findings:?}"
+        );
+        let gen_secret_hits = findings
+            .iter()
+            .filter(|f| {
+                (f.path.starts_with(".next/") || f.path.starts_with("dist/"))
+                    && f.rule_code == "sec:secret_content"
+                    && f.detail.to_ascii_lowercase().contains("private key")
+            })
+            .count();
+        assert_eq!(gen_secret_hits, 3, "{findings:?}");
+        assert!(
+            total_scanned <= 9,
+            "expected bounded scan, got {total_scanned}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("not content-scanned")),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn full_check_is_a_superset_catching_path_marker_symlink_and_node_modules() {
         let dir = temp_repo("full-superset");
         std::fs::write(dir.join(".env"), "API_KEY=1\n").unwrap();
@@ -6532,6 +9495,7 @@ mod tests {
             security: true,
             deps: false,
             api: false,
+            specs: None,
             staged: false,
             base: None,
             changeset: None,
@@ -6584,6 +9548,7 @@ mod tests {
             security: true,
             deps: false,
             api: false,
+            specs: None,
             staged: false,
             base: None,
             changeset: None,
@@ -6759,6 +9724,35 @@ mod tests {
     }
 
     #[test]
+    fn bomless_utf16_cjk_source_reaches_the_secret_scan() {
+        // Mostly CJK text, no BOM: ASCII units are `xx 00` on disk, so the
+        // bytes hold NULs and must not be taken for binary.
+        let fake = format!("sk_live_{}", "1234567890abcdef12345678");
+        let mut text = String::new();
+        for _ in 0..20 {
+            text.push_str("// 支付服务配置文件，请勿手动修改。这里是生成的类型定义。\n");
+        }
+        text.push_str("import Stripe from 'stripe';\nexport const 支付 = new Stripe(\"");
+        text.push_str(&fake);
+        text.push_str("\");\n");
+        text.push_str(
+            "export async function 创建() { return stripe.paymentIntents.create({ amount: 100, currency: 'usd' }); }\n",
+        );
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            gitgo_core::encoding::detect_utf16(&bytes),
+            Some(gitgo_core::encoding::TextEncoding::Utf16Le)
+        );
+        match decode_scannable_bytes("types_db.ts", &bytes) {
+            ScannedContent::Text { text: decoded, .. } => {
+                assert!(decoded.contains(&fake), "secret key must reach the scan");
+                assert!(decoded.contains("stripe.paymentIntents.create"));
+            }
+            _ => panic!("BOM-less UTF-16 CJK source was not read as text"),
+        }
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn osv_summary_fixed_in_unknown_severity_and_grouped_rendering() {
         let v = json!({
@@ -6836,12 +9830,16 @@ mod tests {
                     direct: true,
                     dev: false,
                     delta_status: Some("introduced".into()),
+                    detail_missing: false,
+                    line: None,
                 }],
                 delta: Some(DepsDelta {
                     introduced: 1,
-                    fixed: 2,
+                    fixed: Some(2),
+                    fixed_advisories: Vec::new(),
                     preexisting: 3,
                     changed_lockfiles: 1,
+                    advisories_checked: true,
                 }),
             }),
             vendors: Some(Vec::new()),
@@ -6901,6 +9899,7 @@ mod tests {
             security: false,
             deps: true,
             api: false,
+            specs: None,
             staged: true,
             base: None,
             changeset: None,
@@ -6949,6 +9948,7 @@ mod tests {
             security: true,
             deps: false,
             api: false,
+            specs: None,
             staged: true,
             base: None,
             changeset: None,
@@ -7003,18 +10003,19 @@ mod tests {
             .expect("config");
         let (_n, findings, _) =
             run_security_checks(&dir, &staged_args(&dir), &cfg).expect("staged check");
-        for quiet in [
-            "src/inline.ts",
-            "src/next.py",
-            "src/allowed.ts",
-            "src/supabase.ts",
-        ] {
+        // A comment naming an allow pattern no longer allows the secret next to it.
+        for quiet in ["src/inline.ts", "src/next.py", "src/supabase.ts"] {
             assert!(
                 !findings.iter().any(|f| f.path == quiet),
                 "{quiet} was allowed on its line: {findings:?}"
             );
         }
-        for loud in ["src/forged.ts", "src/plain.ts", "src/ignored_wrong_line.ts"] {
+        for loud in [
+            "src/allowed.ts",
+            "src/forged.ts",
+            "src/plain.ts",
+            "src/ignored_wrong_line.ts",
+        ] {
             assert!(
                 findings
                     .iter()
@@ -7023,6 +10024,306 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_patterns_match_key_or_value_never_comments_and_preserve_urls() {
+        let pats = vec![
+            "env\\(.*\\)".to_owned(),
+            "demo_token".to_owned(),
+            "https://demo.example.com".to_owned(),
+            "postgres://demo:pass@localhost".to_owned(),
+            "file:///tmp/demo".to_owned(),
+        ];
+        let key = format!("sk_live_{}", "9a8b7c6d5e4f3a2b1c0d9e8f");
+
+        // Comment bypass attempts across //, #, /* */, -- , Rust lifetimes, and escaped quotes.
+        for bypass in [
+            format!("export const k = \"{key}\"; // env(prod)"),
+            format!("export const k = \"{key}\"; // demo_token"),
+            format!("API_KEY = \"{key}\" # demo_token"),
+            format!("API_KEY = \"{key}\"#demo_token"),
+            format!("export const k = \"{key}\" /* demo_token */"),
+            format!("/* demo_token */ export const k = \"{key}\""),
+            format!("export const k = /* demo_token */ \"{key}\""),
+            format!("export const k = \"{key}\" /* unclosed demo_token"),
+            format!("SELECT '{key}' -- demo_token"),
+            format!("let k: &'static str = \"{key}\"; // demo_token"),
+            format!("const k = \"{key}\\\" // not comment\"; // demo_token"),
+            "// demo_token = \"x\"".to_owned(),
+            "# demo_token = \"x\"".to_owned(),
+            "-- demo_token = \"x\"".to_owned(),
+        ] {
+            assert!(
+                !allow_subject_matches(&bypass, &pats),
+                "comment bypass must NOT match: {bypass}"
+            );
+        }
+
+        // Legitimate key/value matches, URLs with `://`, quoted `#`, backticks, and inline C#.
+        for allowed in [
+            "const url = \"env(STRIPE_KEY)\"; // real",
+            "demo_token = \"x\"",
+            "const url = \"https://demo.example.com/v1\"; // comment",
+            "const url = 'https://demo.example.com/v1'; # comment",
+            "const url = `https://demo.example.com/${id}`; /* comment */",
+            "DATABASE_URL = \"postgres://demo:pass@localhost/db\" # local",
+            "DATABASE_URL = postgres://demo:pass@localhost/db # unquoted url",
+            "FILE_URL = \"file:///tmp/demo/key.txt\" // local",
+            "FILE_URL = file:///tmp/demo/key.txt",
+            "const link = \"https://example.com/page#demo_token\";",
+            "LINK = https://example.com/page#demo_token",
+            "const label = \"C#\" + \"_demo_token\";",
+            "/* harmless note */ const tok = \"demo_token\";",
+            "<!-- harmless note --> const tok = \"demo_token\";",
+        ] {
+            assert!(
+                allow_subject_matches(allowed, &pats),
+                "legitimate allow pattern should match: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_patterns_block_comment_raw_string_and_regex_bypasses_r1_h2() {
+        let pats = vec!["env\\(.*\\)".to_owned(), "demo_token".to_owned()];
+        let key = format!("sk_live_{}", "9a8b7c6d5e4f3a2b1c0d9e8f");
+
+        let bypasses = [
+            // 1. Multiline block-comment closers (single-line tail & nested)
+            format!(" demo_token */ const k = \"{key}\";"),
+            format!(" \"demo_token */ const k = \"{key}\";"),
+            format!("/* inner */ demo_token */ let k = \"{key}\";"),
+            format!(" demo_token --> <input value=\"{key}\">"),
+            format!(" \"demo_token --> <input value=\"{key}\">"),
+            // 2a. Go raw backtick strings & JS template literals
+            format!("k := `{key}\\` // demo_token"),
+            format!("k := `{key}\\ ` // demo_token"),
+            format!("const k = `{key}\\``; // demo_token"),
+            format!("const k = `${{\"{key}`\"}}`; // demo_token"),
+            format!("const k = `${{\"{key}\" /* demo_token */}}`;"),
+            // 2b. Rust raw strings & Python raw strings
+            format!("let k = r\"{key}\\\"; // demo_token"),
+            format!("let k = r#\"{key}\"#; // demo_token"),
+            format!("let k = r#\"{key}\"\"#; // demo_token"),
+            format!("let k = r#\"{key}\\\"#; // demo_token"),
+            format!("let k = r##\"{key}\"#\"##; // demo_token"),
+            format!("let k = br#\"{key}\\\"#; // demo_token"),
+            format!("let k = cr#\"{key}\\\"#; // demo_token"),
+            format!("k = r\"{key}\\\"\" # demo_token"),
+            // 2c. Python / TOML / Kotlin triple-quoted & single-quoted escapes
+            format!("k = \"\"\"{key}\" \"\"\" # demo_token"),
+            format!("k = '''{key}' ''' # demo_token"),
+            format!("k = \"\"\"{key}\\\"\"\"\" # demo_token"),
+            format!("k = r\"\"\"{key}\" \"\"\" # demo_token"),
+            format!("k = '''{key}\\''' # demo_token"),
+            format!("val k = \"\"\"{key}\\\"\"\" // demo_token"),
+            format!("k = '{key}\\' # demo_token"),
+            format!("const k = '{key}\\''; // demo_token"),
+            // 2d. JS regex literals & slash-prefixed .env values
+            format!("const re = /\"/; const k = \"{key}\"; // demo_token"),
+            format!("const k = /\"/.test(x) ? \"{key}\" : \"a\"; // demo_token"),
+            format!("const re = /[\"\\/]/, k = \"{key}\"; // demo_token"),
+            format!("return /\"/.test(x) ? \"{key}\" : \"\"; // demo_token"),
+            format!("const k = /* note */ /\"/.test(x) ? \"{key}\" : \"a\"; // demo_token"),
+            format!("KEY=/{key} # demo_token /"),
+            // 6. HTML/XML comments
+            format!("<!-- demo_token --> <input value=\"{key}\">"),
+            format!("<input value=\"{key}\"> <!-- demo_token -->"),
+            format!("<input value=\"{key}\"> <!-- demo_token"),
+        ];
+        for bypass in &bypasses {
+            assert!(
+                !allow_subject_matches(bypass, &pats),
+                "R1-H2 bypass must NOT match: {bypass}"
+            );
+        }
+
+        // File-level multiline block comment tracking (even when quotes balance inside comments).
+        let multiline_c = format!("/*\n \"demo_token */ const k = \"{key}\"; // \"\n");
+        let multiline_c_lines: Vec<&str> = multiline_c.lines().collect();
+        assert!(!allow_subject_matches_in_lines(
+            &multiline_c_lines,
+            2,
+            &pats
+        ));
+        assert!(!allow_subject_matches_in_text(&multiline_c, 2, &pats));
+
+        let multiline_html =
+            format!("<!--\n \"demo_token --> <input value=\"{key}\"> <!-- \" -->\n");
+        let multiline_html_lines: Vec<&str> = multiline_html.lines().collect();
+        assert!(!allow_subject_matches_in_lines(
+            &multiline_html_lines,
+            2,
+            &pats
+        ));
+        assert!(!allow_subject_matches_in_text(&multiline_html, 2, &pats));
+    }
+
+    #[test]
+    fn allow_patterns_block_url_hash_sql_and_multistmt_bypasses_r1_h2() {
+        let pats = vec![
+            "env\\(.*\\)".to_owned(),
+            "demo_token".to_owned(),
+            "https://demo.example.com".to_owned(),
+            "postgres://demo:pass@localhost".to_owned(),
+            "file:///tmp/demo".to_owned(),
+        ];
+        let key = format!("sk_live_{}", "9a8b7c6d5e4f3a2b1c0d9e8f");
+
+        let bypasses = [
+            // 3. Unconstrained `://` URL heuristic bypasses
+            format!("const k = ok ? \"{key}\" :// demo_token"),
+            format!("{{ k: \"{key}\", x:// demo_token"),
+            format!("{{ k: \"{key}\", http:// demo_token"),
+            format!("{{ k: \"{key}\", http://demo_token"),
+            // 4. `#` after identifier/digit
+            format!("k = \"{key}\" + x#demo_token"),
+            format!("k = \"{key}\" + 0#demo_token"),
+            format!("k = \"{key}\" + c# demo_token"),
+            format!("k = \"{key}\" + C# demo_token"),
+            format!("k = \"{key}\" + C#demo_token"),
+            // 5. SQL/Lua `--` without trailing space
+            format!("SELECT '{key}' --demo_token"),
+            format!("SELECT '{key}'--demo_token"),
+            format!("local k = \"{key}\"--demo_token"),
+            format!("SELECT '{key}', x--demo_token"),
+            "--demo_token = \"x\"".to_owned(),
+            // 7. Multi-statement and multi-assignment smuggling
+            format!("const k = \"{key}\"; const x = \"demo_token\";"),
+            format!("const x = \"demo_token\"; const k = \"{key}\";"),
+            format!("const k = \"{key}\", x = \"demo_token\";"),
+            format!("const x = \"demo_token\", k = \"{key}\";"),
+            format!("{{ k: \"{key}\", x: \"demo_token\" }}"),
+            format!("{{\"x\": \"demo_token\", \"k\": \"{key}\"}}"),
+            format!("k, x = \"{key}\", \"demo_token\""),
+        ];
+        for bypass in &bypasses {
+            assert!(
+                !allow_subject_matches(bypass, &pats),
+                "R1-H2 bypass must NOT match: {bypass}"
+            );
+        }
+
+        // Legitimate constructs remain allowed.
+        for allowed in [
+            "const a = \"demo_token\"; const b = \"env(STRIPE_KEY)\";",
+            "const x = env(\"STRIPE_KEY\", \"fallback\");",
+            "const cfg = { token: \"demo_token\", };",
+            "let demo_token: Result<String, Error> = Ok(\"x\");",
+            "let s = r#\"demo_token\"#;",
+            "let s = r\"demo_token\";",
+            "k = \"\"\"demo_token\"\"\"",
+            "postgres://demo:pass@localhost/db",
+            "https://demo.example.com/v1#frag",
+            "const demo_token = `hello \\` world`;",
+        ] {
+            assert!(
+                allow_subject_matches(allowed, &pats),
+                "legitimate allow pattern should match: {allowed}"
+            );
+        }
+        assert!(allow_subject_matches("LANG = C#", &["C#".to_owned()]));
+        assert!(allow_subject_matches("LANG = F#", &["F#".to_owned()]));
+    }
+
+    #[test]
+    fn staged_check_blocks_r1_h2_comment_and_multistmt_secret_smuggling() {
+        let dir = temp_repo("r1-h2-smuggle");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let key = format!("sk_live_{}", "9a8b7c6d5e4f3a2b1c0d9e8f");
+        let files = [
+            (
+                "src/multiline.ts",
+                format!("/*\n demo_token */ export const k = \"{key}\";\n"),
+            ),
+            (
+                "src/multiline_quote.ts",
+                format!("/*\n \"demo_token */ export const k = \"{key}\"; // \"\n"),
+            ),
+            (
+                "src/raw.go",
+                format!("package p\nvar k = `{key}\\` // demo_token\n"),
+            ),
+            (
+                "src/raw.rs",
+                format!("const K: &str = r#\"{key}\\\"#; // demo_token\n"),
+            ),
+            (
+                "src/triple.py",
+                format!("k = \"\"\"{key}\" \"\"\" # demo_token\n"),
+            ),
+            (
+                "src/multi_after.ts",
+                format!("export const k = \"{key}\"; export const x = \"demo_token\";\n"),
+            ),
+            (
+                "src/multi_before.ts",
+                format!("export const x = \"demo_token\"; export const k = \"{key}\";\n"),
+            ),
+            (
+                "src/html.html",
+                format!("<!-- demo_token --> <input value=\"{key}\">\n"),
+            ),
+        ];
+        for (path, body) in &files {
+            std::fs::write(dir.join(path), body).unwrap();
+        }
+        git(&dir, &["add", "src"]);
+        let cfg = RepoConfig::parse_bytes(b"[security]\nallow_patterns = [\"demo_token\"]\n")
+            .expect("config");
+        let (_n, findings, _) =
+            run_security_checks(&dir, &staged_args(&dir), &cfg).expect("staged check");
+        for (path, _) in &files {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.path == *path && f.severity == SecSeverity::Block),
+                "{path} must still block under allow_patterns: {findings:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_allow_entries_drop_their_rule_on_their_path_only() {
+        use gitgo_inventory::config::SecurityAllow;
+        let cfg = RepoConfig::parse_bytes(
+            b"[[security.allow]]\npath = \"fixtures/*.ts\"\nrule = \"secret_content\"\nreason = \"test fixture\"\n",
+        )
+        .expect("config");
+        let finding = |path: &str, rule: &str, detail: &str| Finding {
+            rule_code: rule.to_owned(),
+            pattern_key: "secret_content".to_owned(),
+            severity: SecSeverity::Block,
+            path: path.to_owned(),
+            line: 1,
+            title: String::new(),
+            detail: detail.to_owned(),
+        };
+        let mut findings = vec![
+            finding("fixtures/a.ts", "sec:secret_content", "Detected a key"),
+            finding("fixtures/a.ts", "secret_content", "line 1: adds a key"),
+            finding("src/a.ts", "sec:secret_content", "Detected a key"),
+            finding(
+                "fixtures/a.ts",
+                "sec:secret_content",
+                "Detected PEM Private Key header",
+            ),
+            finding("fixtures/a.ts", "sec:bidi_trojan", "bidi"),
+        ];
+        let used = apply_security_allow(&mut findings, &cfg.security.allow);
+        assert_eq!(used.len(), 1);
+        let (entry, count): (&SecurityAllow, usize) = used[0];
+        assert_eq!((entry.path.as_str(), count), ("fixtures/*.ts", 2));
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert!(findings.iter().any(|f| f.path == "src/a.ts"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.detail.to_ascii_lowercase().contains("private key"))
+        );
+        assert!(findings.iter().any(|f| f.rule_code == "sec:bidi_trojan"));
     }
 
     #[test]
@@ -7083,6 +10384,8 @@ mod tests {
             direct: false,
             dev: false,
             delta_status: None,
+            detail_missing: false,
+            line: None,
         }
     }
 
@@ -7280,6 +10583,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("src/allow_by_pat.ts"),
+            format!("export const my_custom_demo_marker = \"{fake_live}\";\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/comment_bypass.ts"),
             format!("export const k = \"{fake_live}\"; // my_custom_demo_marker\n"),
         )
         .unwrap();
@@ -7304,6 +10612,7 @@ mod tests {
             security: true,
             deps: false,
             api: false,
+            specs: None,
             staged: false,
             base: None,
             changeset: None,
@@ -7330,6 +10639,13 @@ mod tests {
         assert!(
             !rep.findings.iter().any(|f| f.path == "src/allow_by_pat.ts"),
             "--allowlist pattern should suppress matching non-key secret: {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.path == "src/comment_bypass.ts" && f.severity == SecSeverity::Block),
+            "trailing comment containing --allowlist pattern must NOT suppress a live secret: {:?}",
             rep.findings
         );
         assert!(
@@ -7383,6 +10699,7 @@ mod tests {
             security: true,
             deps: false,
             api: false,
+            specs: None,
             staged: false,
             base: None,
             changeset: None,
@@ -7470,6 +10787,7 @@ mod tests {
             security: true,
             deps: false,
             api: false,
+            specs: None,
             staged: false,
             base: None,
             changeset: None,
@@ -7516,5 +10834,1155 @@ mod tests {
             "raw BiDi control char must be sanitized in JSON findings: {json_out}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_match_double_star_slash_requires_boundary_l1() {
+        assert!(!glob_match("foo**/bar", "foobar"));
+        assert!(!glob_match("foo**/bar", "fooXbar"));
+        assert!(glob_match("foo**/bar", "foo/bar"));
+        assert!(glob_match("foo**/bar", "foo123/bar"));
+        assert!(glob_match("**/bar", "bar"));
+        assert!(glob_match("**/bar", "a/b/bar"));
+        assert!(glob_match("foo/**/bar", "foo/bar"));
+        assert!(glob_match("foo/**/bar", "foo/x/y/bar"));
+    }
+
+    #[test]
+    fn allow_patterns_reject_wildcards_and_non_suppressible_rules_hold_h5() {
+        // Wildcard-only or single-char patterns must never match.
+        for bad in ["*", "**", ".*", "*.*", "a", "*a*"] {
+            let pat = vec![bad.to_owned()];
+            assert!(
+                !matches_allow_pattern("const x = 2 * 3; // secret a", &pat),
+                "pattern `{bad}` must be rejected"
+            );
+        }
+        assert!(matches_allow_pattern(
+            "token = demo_token_123",
+            &["demo_token".to_owned()]
+        ));
+
+        // Non-suppressible rules include private keys, NUL content, CI changes,
+        // history/message secrets, and not_scanned.
+        assert!(is_non_suppressible(
+            "secret_content",
+            "line 1: contains an RSA private key"
+        ));
+        assert!(is_non_suppressible(
+            "sec:secret_content",
+            "PEM Private Key header"
+        ));
+        assert!(!is_non_suppressible(
+            "sec:secret_content",
+            "hardcoded API token"
+        ));
+        for code in [
+            "sec:nul_content",
+            "ci_change",
+            "secret_in_history",
+            "secret_in_message",
+            "not_scanned",
+            "sec:bidi_trojan",
+        ] {
+            assert!(
+                is_non_suppressible(code, "any"),
+                "{code} must not be suppressible"
+            );
+        }
+
+        // Source-line-only matching: an allow_pattern that only appears in the
+        // English finding detail ("hardcoded") must NOT suppress a finding whose
+        // source line does not match.
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        let cfg = RepoConfig::parse_bytes(b"[security]\nallow_patterns = [\"hardcoded\"]\n")
+            .expect("parse cfg");
+        let code_hits = vec![security_gate::SecurityHit {
+            rule_code: "sec:shell_injection".into(),
+            pattern_key: "shell_injection".into(),
+            severity: GateSeverity::Block,
+            path: "app.js".into(),
+            line: 1,
+            title: "Shell injection".into(),
+            detail: "hardcoded english description only".into(),
+        }];
+        push_full_security_hits(
+            code_hits,
+            &["exec(userInput);"],
+            false,
+            &cfg,
+            &mut seen,
+            &mut findings,
+        );
+        assert_eq!(
+            findings.len(),
+            1,
+            "allow_patterns must match source line, not English detail: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn osv_fixed_in_semver_ranges_no_downgrade_and_annotations_h6() {
+        // Semver ordering: prerelease < release, zero-padded core equality.
+        use gitgo_inventory::version::compare;
+        use std::cmp::Ordering::{Equal, Less};
+        assert_eq!(compare("1.2.0-alpha.1", "1.2"), Some(Less));
+        assert_eq!(compare("1.2", "1.2.0"), Some(Equal));
+
+        // Multi-branch OSV ranges: pick only from the range covering installed.
+        let v = json!({
+            "id": "GHSA-range-test",
+            "affected": [{
+                "package": {"ecosystem": "npm", "name": "pkg"},
+                "ranges": [
+                    {
+                        "type": "SEMVER",
+                        "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.3"}]
+                    },
+                    {
+                        "type": "SEMVER",
+                        "events": [{"introduced": "2.0.0"}, {"fixed": "2.1.0"}]
+                    }
+                ]
+            }]
+        });
+        let fixes = extract_osv_affected_fixes(&v);
+        assert_eq!(
+            pick_fixed_version(&fixes, "npm", "pkg", "1.1.0").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            pick_fixed_version(&fixes, "npm", "pkg", "2.0.0-rc.1").as_deref(),
+            None,
+            "2.0.0-rc.1 is outside [1.0.0, 1.2.3) and below 2.0.0"
+        );
+        assert_eq!(
+            pick_fixed_version(&fixes, "npm", "pkg", "2.0.5").as_deref(),
+            Some("2.1.0")
+        );
+        // Never downgrade when installed >= highest fixed version.
+        assert_eq!(
+            pick_fixed_version(&fixes, "npm", "pkg", "3.0.0"),
+            None,
+            "must never suggest a downgrade when no fix > installed"
+        );
+        // Strict `>`: equal to fixed is not a fix upgrade.
+        assert_eq!(pick_fixed_version(&fixes, "npm", "pkg", "2.1.0"), None);
+
+        // Grouped summary annotations for major upgrade + partial unpatched.
+        let advisories = vec![
+            DepAdvisory {
+                id: "GHSA-0001".into(),
+                ecosystem: "npm".into(),
+                package: "foo".into(),
+                version: "1.4.0".into(),
+                path: "package-lock.json".into(),
+                severity: Some("high".into()),
+                aliases: Vec::new(),
+                summary: Some("vuln 1".into()),
+                fixed_in: Some("2.0.1".into()),
+                direct: true,
+                dev: false,
+                delta_status: None,
+                detail_missing: false,
+                line: None,
+            },
+            DepAdvisory {
+                id: "GHSA-0002".into(),
+                ecosystem: "npm".into(),
+                package: "foo".into(),
+                version: "1.4.0".into(),
+                path: "package-lock.json".into(),
+                severity: Some("medium".into()),
+                aliases: Vec::new(),
+                summary: Some("vuln 2".into()),
+                fixed_in: None,
+                direct: true,
+                dev: false,
+                delta_status: None,
+                detail_missing: false,
+                line: None,
+            },
+        ];
+        let mut rendered = String::new();
+        render_grouped_dep_advisories(&mut rendered, &advisories);
+        assert!(
+            rendered.contains("fix: upgrade to >=2.0.1")
+                && rendered.contains("(major upgrade)")
+                && rendered.contains("(partial — 1 unpatched)"),
+            "expected major upgrade + partial unpatched annotations:\n{rendered}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn osv_cache_hardening_enforces_perms_symlinks_and_id_match_h4() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "gitgo-osv-cache-h4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let cache = base.join("osv");
+        let val = json!({"id": "GHSA-abcd-1234-ef56", "summary": "ok"});
+        assert!(store_cached_osv_json_in(
+            &cache,
+            "GHSA-abcd-1234-ef56",
+            &val
+        ));
+
+        let dir_mode = std::fs::symlink_metadata(&cache)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "cache dir must be 0700");
+        let file_path = cache.join("GHSA-abcd-1234-ef56.json");
+        let file_mode = std::fs::symlink_metadata(&file_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "cache file must be 0600");
+        assert_eq!(
+            load_cached_osv_json_in(&cache, "GHSA-abcd-1234-ef56").as_ref(),
+            Some(&val)
+        );
+
+        // Mismatched JSON `id` must be rejected.
+        let poisoned = cache.join("GHSA-fake-0000-0000.json");
+        std::fs::write(&poisoned, br#"{"id":"GHSA-other-9999-9999"}"#).unwrap();
+        std::fs::set_permissions(&poisoned, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_cached_osv_json_in(&cache, "GHSA-fake-0000-0000"), None);
+
+        // Symlinked cache entry must be rejected by O_NOFOLLOW.
+        let sym = cache.join("GHSA-sym-0000-0000.json");
+        std::os::unix::fs::symlink(&file_path, &sym).unwrap();
+        assert_eq!(load_cached_osv_json_in(&cache, "GHSA-sym-0000-0000"), None);
+
+        // Symlinked cache directory must be refused for both load and store.
+        let sym_dir = base.join("osv-link");
+        std::os::unix::fs::symlink(&cache, &sym_dir).unwrap();
+        assert_eq!(
+            load_cached_osv_json_in(&sym_dir, "GHSA-abcd-1234-ef56"),
+            None
+        );
+        assert!(!store_cached_osv_json_in(
+            &sym_dir,
+            "GHSA-abcd-1234-ef56",
+            &val
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deps_delta_handles_lockfile_migration_and_fails_closed_on_corrupt_lockfile_m1() {
+        let dir = temp_repo("deps-delta-m1");
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"name\":\"app\",\"dependencies\":{\"lodash\":\"4.17.20\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("yarn.lock"),
+            "# yarn lockfile v1\n\nlodash@^4.17.20:\n  version \"4.17.20\"\n",
+        )
+        .unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init with yarn"]);
+
+        // 1) Migrate `yarn.lock` -> `pnpm-lock.yaml` with the same `lodash@4.17.20`.
+        std::fs::remove_file(dir.join("yarn.lock")).unwrap();
+        std::fs::write(
+            dir.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\npackages:\n  lodash@4.17.20:\n    resolution: {integrity: sha512-x}\n",
+        )
+        .unwrap();
+        git(&dir, &["add", "-A"]);
+
+        let args = CheckArgs {
+            security: false,
+            deps: true,
+            ..staged_args(&dir)
+        };
+        let rep = evaluate(&args).expect("migration delta");
+        let deps = rep.dependencies.expect("deps summary");
+        assert_eq!(
+            deps.packages, 0,
+            "migrated lodash@4.17.20 must not be treated as newly introduced: {deps:?}"
+        );
+        assert!(
+            !rep.findings
+                .iter()
+                .any(|f| f.path == "yarn.lock" && f.rule_code == "dep:lockfile_without_manifest"),
+            "deleted lockfile must not trigger lockfile_without_manifest: {:?}",
+            rep.findings
+        );
+
+        // 2) Corrupt changed lockfile must fail closed with a Block finding.
+        std::fs::write(dir.join("package-lock.json"), "{not valid json").unwrap();
+        git(&dir, &["add", "package-lock.json"]);
+        let rep_bad = evaluate(&args).expect("corrupt lockfile delta");
+        assert!(
+            rep_bad.findings.iter().any(|f| {
+                f.path == "package-lock.json"
+                    && f.rule_code == "dep:lockfile_unreadable"
+                    && f.severity == SecSeverity::Block
+            }),
+            "unparseable changed lockfile must emit a Block finding: {:?}",
+            rep_bad.findings
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_git_command_pins_extra_helpers_and_gates_index_file_m2() {
+        let dir = std::env::temp_dir();
+        let non_staged = safe_git_command(&dir);
+        let args: Vec<String> = non_staged
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for required in [
+            "protocol.allow=never",
+            "protocol.git.allow=never",
+            "diff.external=",
+            "gpg.program=false",
+            "core.gitProxy=",
+            "core.askPass=",
+        ] {
+            assert!(
+                args.iter().any(|a| a == required),
+                "missing pin `{required}` in {args:?}"
+            );
+        }
+        assert!(
+            non_staged
+                .get_envs()
+                .any(|(k, v)| k == "GIT_INDEX_FILE" && v.is_none()),
+            "non-staged safe_git_command must explicitly remove GIT_INDEX_FILE"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deps_fix_tests {
+    use super::*;
+
+    fn adv(
+        id: &str,
+        pkg: &str,
+        ver: &str,
+        sev: &str,
+        summary: Option<&str>,
+        fixed: Option<&str>,
+    ) -> DepAdvisory {
+        DepAdvisory {
+            id: id.into(),
+            ecosystem: "npm".into(),
+            package: pkg.into(),
+            version: ver.into(),
+            path: "pnpm-lock.yaml".into(),
+            severity: Some(sev.into()),
+            aliases: Vec::new(),
+            summary: summary.map(str::to_owned),
+            fixed_in: fixed.map(str::to_owned),
+            direct: true,
+            dev: false,
+            delta_status: None,
+            detail_missing: false,
+            line: None,
+        }
+    }
+
+    #[test]
+    fn next_14_2_3_hint_names_the_same_major_fix_and_counts_the_major_upgrade() {
+        let mut advs = vec![adv(
+            "GHSA-a",
+            "next",
+            "14.2.3",
+            "high",
+            Some("s"),
+            Some("14.2.35"),
+        )];
+        for i in 0..26 {
+            advs.push(adv(
+                &format!("GHSA-m{i}"),
+                "next",
+                "14.2.3",
+                "high",
+                Some("s"),
+                Some("15.5.29"),
+            ));
+        }
+        advs.push(adv("GHSA-none", "next", "14.2.3", "low", None, None));
+        let mut out = String::new();
+        render_grouped_dep_advisories(&mut out, &advs);
+        assert!(
+            out.contains(
+                "fix: upgrade to >=14.2.35; 26 advisories need >=15.5.29 (major upgrade) (partial — 1 unpatched)"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("fix: upgrade to >=15.5.29"), "{out}");
+    }
+
+    #[test]
+    fn pick_fixed_version_uses_the_range_covering_the_installed_version_and_prefers_releases() {
+        let fixes = vec![(
+            "npm".to_owned(),
+            "pkg".to_owned(),
+            vec![
+                ("1.0.0".to_owned(), "1.2.3".to_owned()),
+                ("2.0.0".to_owned(), "2.1.0".to_owned()),
+            ],
+        )];
+        assert_eq!(
+            pick_fixed_version(&fixes, "npm", "pkg", "2.0.5").as_deref(),
+            Some("2.1.0")
+        );
+        assert_eq!(
+            pick_fixed_version(&fixes, "npm", "pkg", "1.0.1").as_deref(),
+            Some("1.2.3")
+        );
+        // A pre-release fix loses to a release fix in a later major.
+        let rc = vec![(
+            "pypi".to_owned(),
+            "pkg".to_owned(),
+            vec![
+                ("0".to_owned(), "15.0.0-rc.1".to_owned()),
+                ("0".to_owned(), "15.0.0".to_owned()),
+            ],
+        )];
+        assert_eq!(
+            pick_fixed_version(&rc, "pypi", "pkg", "14.2.3").as_deref(),
+            Some("15.0.0")
+        );
+        // PyPI pre-release installed: the release of the same core is a fix.
+        let pypi = vec![(
+            "pypi".to_owned(),
+            "pkg".to_owned(),
+            vec![("0".to_owned(), "2.0".to_owned())],
+        )];
+        assert_eq!(
+            pick_fixed_version(&pypi, "pypi", "pkg", "2.0rc1").as_deref(),
+            Some("2.0")
+        );
+        // Epoch bump with the same numeric major (`1!1.0.1`) is NOT same-major
+        // as epoch-0 `1.0.0`, so epoch-0 `2.0.0` (lower overall) wins over `1!1.0.1`,
+        // while same-epoch `1!1.2.0` still beats `1!2.0.0` for `1!1.0.0`.
+        let epoch_fixes = vec![(
+            "pypi".to_owned(),
+            "pkg".to_owned(),
+            vec![
+                ("0".to_owned(), "1!1.0.1".to_owned()),
+                ("0".to_owned(), "2.0.0".to_owned()),
+            ],
+        )];
+        assert_eq!(
+            pick_fixed_version(&epoch_fixes, "pypi", "pkg", "1.0.0").as_deref(),
+            Some("2.0.0")
+        );
+        let same_epoch = vec![(
+            "pypi".to_owned(),
+            "pkg".to_owned(),
+            vec![
+                ("1!1.0.0".to_owned(), "1!1.2.0".to_owned()),
+                ("1!1.0.0".to_owned(), "1!2.0.0".to_owned()),
+                ("1!1.0.0".to_owned(), "2!1.0.1".to_owned()),
+            ],
+        )];
+        assert_eq!(
+            pick_fixed_version(&same_epoch, "pypi", "pkg", "1!1.0.0").as_deref(),
+            Some("1!1.2.0")
+        );
+    }
+
+    #[test]
+    fn fixed_section_lists_each_removed_advisory_by_package_version() {
+        let fixed = vec![
+            adv("GHSA-a", "next", "14.2.3", "critical", Some("s"), None),
+            adv("GHSA-b", "next", "14.2.3", "high", Some("s"), None),
+        ];
+        let mut out = String::new();
+        render_fixed_dep_advisories(&mut out, &fixed);
+        assert!(out.contains("  fixed (2):"), "{out}");
+        assert!(
+            out.contains("next@14.2.3 [pnpm-lock.yaml]: GHSA-a (critical), GHSA-b (high)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn fixed_is_not_counted_when_another_version_of_the_package_still_carries_the_id() {
+        let removed = vec![
+            adv(
+                "GHSA-brace",
+                "brace-expansion",
+                "1.1.11",
+                "medium",
+                Some("s"),
+                None,
+            ),
+            adv("GHSA-old", "next", "14.2.3", "high", Some("s"), None),
+        ];
+        let mut carried = HashSet::new();
+        for k in advisory_alias_keys(&adv(
+            "GHSA-brace",
+            "brace-expansion",
+            "2.0.1",
+            "medium",
+            None,
+            None,
+        )) {
+            carried.insert(k);
+        }
+        let (fixed, still) = split_fixed_advisories(&removed, &carried);
+        assert_eq!(still, 1);
+        assert_eq!(fixed.len(), 1);
+        assert_eq!(fixed[0].id, "GHSA-old");
+    }
+
+    #[test]
+    fn withdrawn_osv_records_are_flagged_and_others_are_not() {
+        let withdrawn =
+            parse_hydrated_vuln(&json!({"id": "GHSA-w", "withdrawn": "2025-01-01T00:00:00Z"}));
+        assert!(withdrawn.withdrawn);
+        let live = parse_hydrated_vuln(&json!({"id": "GHSA-l", "withdrawn": null}));
+        assert!(!live.withdrawn);
+    }
+
+    #[test]
+    fn json_summary_fallback_matches_the_text_wording() {
+        let advisories = vec![adv(
+            "GHSA-nosum",
+            "next",
+            "14.2.3",
+            "high",
+            None,
+            Some("14.2.35"),
+        )];
+        let mut findings = Vec::new();
+        push_advisory_findings(&advisories, 3, &mut findings);
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].detail.starts_with("no summary provided"),
+            "{}",
+            findings[0].detail
+        );
+        let mut out = String::new();
+        render_grouped_dep_advisories(&mut out, &advisories);
+        assert!(out.contains("no summary provided"), "{out}");
+    }
+
+    #[test]
+    fn bomless_utf16_decoding_populates_raw_utf8_fallback() {
+        let text = "export const ok = 42;\n";
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        match decode_scannable_bytes("types.ts", &bytes) {
+            ScannedContent::Text {
+                text: decoded,
+                raw_utf8_fallback: Some(raw),
+            } => {
+                assert_eq!(decoded, text);
+                assert_eq!(raw.len(), bytes.len());
+            }
+            _ => panic!("expected UTF-16 text with raw_utf8_fallback"),
+        }
+    }
+
+    #[test]
+    fn scan_tree_file_enforces_non_suppressible_rules_even_without_full_rules() {
+        let dir = super::tests::temp_repo("non-suppressible-nonfull");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        let pem = format!(
+            "-----{}-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\n-----{}-----\n",
+            "BEGIN RSA PRIVATE KEY", "END RSA PRIVATE KEY"
+        );
+        let payload = format!(
+            "{pem}const x = /* \u{202e}evil */ 1;\n<<<<<<< HEAD\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> feat\n"
+        );
+        let file = dir.join("dist/leak.ts");
+        std::fs::write(&file, payload).unwrap();
+
+        let mut seen = HashSet::new();
+        let mut findings = Vec::new();
+        let mut too_large = Vec::new();
+        let mut generated = Vec::new();
+        let scanned = scan_tree_file(
+            "dist/leak.ts",
+            &file,
+            None,
+            false,
+            true,
+            &RepoConfig::default(),
+            &mut seen,
+            &mut findings,
+            &mut too_large,
+            &mut generated,
+        );
+        assert_eq!(scanned, TreeFileScan::ScannedGenerated);
+        assert_eq!(generated, vec!["dist/leak.ts"]);
+        assert!(
+            findings.iter().any(|f| f.rule_code == "sec:secret_content"
+                && f.detail.to_ascii_lowercase().contains("private key")),
+            "PEM private key must not be skipped: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.rule_code == "sec:bidi_trojan"),
+            "BiDi trojan must not be skipped: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.rule_code == "conflict_markers"),
+            "conflict markers must not be skipped: {findings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_not_checked_emits_note_and_survives_ignored_first_call_path() {
+        let dir = super::tests::temp_repo("api-not-checked-note");
+        std::fs::create_dir_all(dir.join(".gitgo")).unwrap();
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("empty-specs")).unwrap();
+        std::fs::write(
+            dir.join(".gitgo/config.toml"),
+            "[security]\nignore_paths = [\"app/**\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/stripe.ts"),
+            "import Stripe from 'stripe';\nexport const stripe = new Stripe(process.env.STRIPE_KEY!, { apiVersion: '2026-11-18.endive' });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("app/a.ts"),
+            "import { stripe } from '../src/stripe';\nexport async function demo(id: string) {\n  return stripe.subscriptionItems.reportUsage(id, { quantity: 1 });\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/billing.ts"),
+            "import { stripe } from './stripe';\nexport async function report(id: string) {\n  return stripe.subscriptionItems.reportUsage(id, { quantity: 1 });\n}\n",
+        )
+        .unwrap();
+
+        let args = CheckArgs {
+            path: dir.clone(),
+            security: false,
+            deps: false,
+            api: true,
+            specs: Some(dir.join("empty-specs")),
+            staged: false,
+            base: None,
+            changeset: None,
+            full: true,
+            offline: true,
+            format: ScanFormat::Json,
+            json: false,
+            fail_on: CheckFailOn::Warn,
+            allowlist: Vec::new(),
+        };
+        let rep = evaluate(&args).expect("api check");
+        assert_eq!(rep.blocking, 0, "{:?}", rep.findings);
+        assert_eq!(rep.warnings, 0, "{:?}", rep.findings);
+        assert!(
+            rep.notes
+                .iter()
+                .any(|n| n.contains("not checked") && n.contains("2026-11-18.endive")),
+            "grouped api:not_checked note must survive ignored calls[0].path: {:?}",
+            rep.notes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn osv_skips_git_ranges_rejects_unparseable_introduced_and_handles_empty_withdrawn() {
+        let v = json!({
+            "id": "GHSA-git-and-semver",
+            "affected": [{
+                "package": {"ecosystem": "npm", "name": "pkg"},
+                "ranges": [
+                    {
+                        "type": "GIT",
+                        "events": [{"introduced": "0"}, {"fixed": "1.0.5"}]
+                    },
+                    {
+                        "type": "SEMVER",
+                        "events": [
+                            {"introduced": "not-a-version-sha"},
+                            {"fixed": "1.0.6"},
+                            {"introduced": "1.0.0"},
+                            {"fixed": "1.2.0"}
+                        ]
+                    }
+                ]
+            }]
+        });
+        let hydrated = parse_hydrated_vuln(&v);
+        assert_eq!(
+            pick_fixed_version(&hydrated.affected_fixes, "npm", "pkg", "1.0.1").as_deref(),
+            Some("1.2.0"),
+            "GIT ranges and unparseable introduced bounds must be rejected: {:?}",
+            hydrated.affected_fixes
+        );
+        let unparseable_only = vec![(
+            "npm".to_owned(),
+            "pkg".to_owned(),
+            vec![("deadbeefcafe".to_owned(), "1.2.0".to_owned())],
+        )];
+        assert_eq!(
+            pick_fixed_version(&unparseable_only, "npm", "pkg", "1.0.1"),
+            None
+        );
+
+        assert!(!parse_hydrated_vuln(&json!({"id": "GHSA-1", "withdrawn": ""})).withdrawn);
+        assert!(!parse_hydrated_vuln(&json!({"id": "GHSA-2", "withdrawn": "   "})).withdrawn);
+        assert!(!parse_hydrated_vuln(&json!({"id": "GHSA-3", "withdrawn": false})).withdrawn);
+        assert!(!parse_hydrated_vuln(&json!({"id": "GHSA-4", "withdrawn": null})).withdrawn);
+        assert!(
+            parse_hydrated_vuln(&json!({"id": "GHSA-5", "withdrawn": "2025-01-01T00:00:00Z"}))
+                .withdrawn
+        );
+    }
+}
+
+#[cfg(test)]
+mod dep_report_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn pkg(eco: Ecosystem, name: &str, version: &str, path: &str) -> Package {
+        Package {
+            ecosystem: eco,
+            name: name.to_owned(),
+            version: version.to_owned(),
+            path: gitgo_inventory::LockPath::from(path),
+        }
+    }
+
+    fn line_of(text: &str, wanted: &str) -> usize {
+        text.lines()
+            .position(|l| l.trim_end_matches('\r') == wanted)
+            .expect("fixture line")
+            + 1
+    }
+
+    #[test]
+    fn lockfile_line_finds_pnpm_packages_entry_not_snapshots() {
+        let text = "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      next:\n        specifier: 14.2.3\n        version: 14.2.3\n\npackages:\n\n  next@14.2.3:\n    resolution: {integrity: sha512-x}\n\n  '@scope/pkg@1.0.0':\n    resolution: {}\n\nsnapshots:\n\n  next@14.2.3(react@18.2.0):\n    dependencies: {}\n";
+        assert_eq!(
+            lockfile_line("pnpm-lock.yaml", text, "next", "14.2.3"),
+            Some(line_of(text, "  next@14.2.3:"))
+        );
+        assert_eq!(
+            lockfile_line("pnpm-lock.yaml", text, "@scope/pkg", "1.0.0"),
+            Some(line_of(text, "  '@scope/pkg@1.0.0':"))
+        );
+        // Only in snapshots: no packages entry, so no line.
+        let snap_only = "packages:\n\nsnapshots:\n\n  other@1.0.0:\n    dependencies: {}\n";
+        assert_eq!(
+            lockfile_line("pnpm-lock.yaml", snap_only, "other", "1.0.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn lockfile_line_handles_crlf_and_bom() {
+        let lf = "packages:\n  a@1.0.0:\n    resolution: {}\n";
+        let crlf = format!("\u{feff}{}", lf.replace('\n', "\r\n"));
+        assert_eq!(lockfile_line("pnpm-lock.yaml", lf, "a", "1.0.0"), Some(2));
+        assert_eq!(
+            lockfile_line("pnpm-lock.yaml", &crlf, "a", "1.0.0"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn lockfile_line_finds_npm_cargo_yarn_and_requirements_entries() {
+        let npm = "{\n  \"packages\": {\n    \"\": {},\n    \"node_modules/next\": {\n      \"version\": \"14.2.3\"\n    },\n    \"node_modules/a/node_modules/next\": {\n      \"version\": \"13.0.0\"\n    }\n  }\n}\n";
+        assert_eq!(
+            lockfile_line("package-lock.json", npm, "next", "14.2.3"),
+            Some(4)
+        );
+        assert_eq!(
+            lockfile_line("package-lock.json", npm, "next", "13.0.0"),
+            Some(7)
+        );
+
+        let cargo = "version = 4\n\n[[package]]\nname = \"rsa\"\nversion = \"0.9.10\"\n";
+        assert_eq!(lockfile_line("Cargo.lock", cargo, "rsa", "0.9.10"), Some(4));
+
+        let yarn = "# yarn lockfile v1\n\n\"@babel/code-frame@^7.0.0\", \"@babel/code-frame@^7.10.4\":\n  version \"7.12.11\"\n  resolved \"x\"\n";
+        assert_eq!(
+            lockfile_line("yarn.lock", yarn, "@babel/code-frame", "7.12.11"),
+            Some(3)
+        );
+
+        let reqs = "flask==2.0.0\nRequests==2.31.0 \\\n    --hash=sha256:abc\n";
+        assert_eq!(
+            lockfile_line("requirements.txt", reqs, "requests", "2.31.0"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn lockfile_line_never_guesses() {
+        assert_eq!(
+            lockfile_line("pnpm-lock.yaml", "packages:\n  a@1.0.0:\n", "a", "2.0.0"),
+            None
+        );
+        assert_eq!(
+            lockfile_line("composer.lock", "{\"packages\":[]}", "a", "1.0.0"),
+            None
+        );
+        assert_eq!(
+            lockfile_line("Cargo.lock", "name = \"a\"\n", "a", "1.0.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn fixed_version_is_never_below_the_installed_one() {
+        let fixes = |v: &[&str]| {
+            vec![(
+                "npm".to_owned(),
+                "next".to_owned(),
+                v.iter()
+                    .map(|s| ("0".to_owned(), (*s).to_owned()))
+                    .collect::<Vec<_>>(),
+            )]
+        };
+        assert_eq!(
+            pick_fixed_version(&fixes(&["13.5.1"]), "npm", "next", "14.2.3"),
+            None
+        );
+        assert_eq!(
+            pick_fixed_version(&fixes(&["14.2.25", "15.2.3"]), "npm", "next", "14.2.3").as_deref(),
+            Some("14.2.25")
+        );
+        assert_eq!(
+            pick_fixed_version(&fixes(&["15.2.3"]), "npm", "next", "14.2.3").as_deref(),
+            Some("15.2.3")
+        );
+    }
+
+    #[test]
+    fn osv_summary_skips_markdown_headings_and_code() {
+        let heading = json!({"details": "# Impact\n\nIt is possible to bypass. More text."});
+        assert_eq!(
+            extract_osv_summary(&heading).as_deref(),
+            Some("It is possible to bypass.")
+        );
+        let emphasis = json!({"details": "### Summary\n\n**A** decompression bomb. More."});
+        assert_eq!(
+            extract_osv_summary(&emphasis).as_deref(),
+            Some("A decompression bomb.")
+        );
+        let code_only = json!({"details": "```\nlet x = 1;\n```"});
+        assert_eq!(extract_osv_summary(&code_only), None);
+    }
+
+    #[test]
+    fn osv_record_fetch_retries_once_then_gives_up() {
+        let calls = Cell::new(0usize);
+        let flaky = |_: &str| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err("timeout".to_owned())
+            } else {
+                Ok(json!({"id": "x"}))
+            }
+        };
+        assert!(fetch_osv_record("https://example.invalid/v1/vulns/x", flaky).is_ok());
+        assert_eq!(calls.get(), 2);
+
+        let calls = Cell::new(0usize);
+        let down = |_: &str| {
+            calls.set(calls.get() + 1);
+            Err::<Value, String>("HTTP 503".to_owned())
+        };
+        assert!(fetch_osv_record("https://example.invalid/v1/vulns/x", down).is_err());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn minor_and_major_moves_are_flagged_patch_moves_are_not() {
+        assert!(is_minor_or_major_move("2.43.4", "2.120.0"));
+        assert!(is_minor_or_major_move("14.2.3", "15.0.0"));
+        assert!(!is_minor_or_major_move("1.2.3", "1.2.9"));
+    }
+
+    #[test]
+    fn version_pairs_need_one_removed_and_one_added_version() {
+        let old = [pkg(Ecosystem::Npm, "next", "14.2.3", "pnpm-lock.yaml")];
+        let new = [pkg(Ecosystem::Npm, "next", "15.2.3", "pnpm-lock.yaml")];
+        let pairs = version_jump_pairs(&old, &new);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].1.version, "15.2.3");
+        let two_new = [
+            pkg(Ecosystem::Npm, "next", "15.2.3", "pnpm-lock.yaml"),
+            pkg(Ecosystem::Npm, "next", "14.2.9", "pnpm-lock.yaml"),
+        ];
+        assert!(version_jump_pairs(&old, &two_new).is_empty());
+    }
+
+    #[test]
+    fn failed_detail_lookup_says_summary_not_read() {
+        let adv = |id: &str| DepAdvisory {
+            id: id.to_owned(),
+            ecosystem: "npm".into(),
+            package: "next".into(),
+            version: "14.2.3".into(),
+            path: "pnpm-lock.yaml".into(),
+            severity: None,
+            aliases: Vec::new(),
+            summary: None,
+            fixed_in: None,
+            direct: false,
+            dev: false,
+            delta_status: None,
+            detail_missing: true,
+            line: None,
+        };
+        let mut findings = Vec::new();
+        push_advisory_findings(&[adv("GHSA-f82v-jwr5-mffw")], 0, &mut findings);
+        assert!(
+            findings[0].detail.contains("summary not read"),
+            "{}",
+            findings[0].detail
+        );
+        assert_eq!(findings[0].line, 1);
+    }
+
+    #[test]
+    fn monorepo_direct_dep_map_scopes_by_parent_dir() {
+        let manifests = vec![ManifestSummary {
+            path: "apps/web/package.json".into(),
+            ecosystem: Ecosystem::Npm,
+            lockfile: false,
+            dependencies: vec![gitgo_inventory::DirectDep {
+                name: "next".into(),
+                version: None,
+                requirement: Some("14.2.3".into()),
+                direct: true,
+                dev: false,
+            }],
+        }];
+        let direct_map = build_direct_dep_map(&manifests);
+        let mk = |path: &str| DepAdvisory {
+            id: "GHSA-1".into(),
+            ecosystem: "npm".into(),
+            package: "next".into(),
+            version: "14.2.3".into(),
+            path: path.into(),
+            severity: Some("high".into()),
+            aliases: Vec::new(),
+            summary: None,
+            fixed_in: None,
+            direct: false,
+            dev: false,
+            delta_status: None,
+            detail_missing: false,
+            line: None,
+        };
+        let mut advs = vec![mk("apps/web/pnpm-lock.yaml"), mk("apps/api/pnpm-lock.yaml")];
+        annotate_direct_deps(&mut advs, &direct_map);
+        assert!(advs[0].direct, "same-dir manifest marks advisory direct");
+        assert!(
+            !advs[1].direct,
+            "sibling package must not inherit direct attribution"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_worktree_lockfiles_rejects_traversal_absolute_and_ancestor_or_leaf_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "gitgo-lockfile-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.lock"), "SECRET").unwrap();
+        std::fs::write(repo.join("sub/pnpm-lock.yaml"), "packages:\n  a@1.0.0:\n").unwrap();
+
+        // Leaf symlink pointing outside repo.
+        std::os::unix::fs::symlink(outside.join("secret.lock"), repo.join("leaf-link.lock"))
+            .unwrap();
+        // Ancestor directory symlink pointing outside repo.
+        std::os::unix::fs::symlink(&outside, repo.join("dir-link")).unwrap();
+
+        let mk = |path: &str| DepAdvisory {
+            id: "GHSA-1".into(),
+            ecosystem: "npm".into(),
+            package: "a".into(),
+            version: "1.0.0".into(),
+            path: path.into(),
+            severity: None,
+            aliases: Vec::new(),
+            summary: None,
+            fixed_in: None,
+            direct: false,
+            dev: false,
+            delta_status: None,
+            detail_missing: false,
+            line: None,
+        };
+        let abs = outside.join("secret.lock").display().to_string();
+        let advs = vec![
+            mk("sub/pnpm-lock.yaml"),
+            mk("../outside/secret.lock"),
+            mk("sub/../../outside/secret.lock"),
+            mk(&abs),
+            mk("leaf-link.lock"),
+            mk("dir-link/secret.lock"),
+        ];
+        let texts = read_worktree_lockfiles(&repo, &advs);
+        assert!(texts.contains_key("sub/pnpm-lock.yaml"));
+        assert_eq!(
+            texts.len(),
+            1,
+            "only regular in-tree lockfile allowed: {texts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repo on `main` with a manifest and pnpm lock, then a branch that
+    /// changes `next` from `old` to `new` in both files.
+    fn delta_repo(label: &str, old: &str, new_lock: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-deps-delta-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Tester"]);
+        git(&dir, &["config", "user.email", "tester@example.com"]);
+        let lock = |v: &str| {
+            format!(
+                "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      next:\n        specifier: {v}\n        version: {v}\n\npackages:\n\n  next@{v}:\n    resolution: {{integrity: sha512-x}}\n\nsnapshots:\n\n  next@{v}: {{}}\n"
+            )
+        };
+        let manifest = |v: &str| {
+            format!(
+                "{{\n  \"name\": \"demo\",\n  \"dependencies\": {{\n    \"next\": \"{v}\"\n  }}\n}}\n"
+            )
+        };
+        std::fs::write(dir.join("package.json"), manifest(old)).expect("write manifest");
+        std::fs::write(dir.join("pnpm-lock.yaml"), lock(old)).expect("write lock");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+        git(&dir, &["checkout", "-q", "-b", "feat/bump"]);
+        let new_v = if new_lock.is_empty() {
+            lock("15.2.3")
+        } else {
+            new_lock.to_owned()
+        };
+        std::fs::write(dir.join("package.json"), manifest("15.2.3")).expect("write manifest");
+        std::fs::write(dir.join("pnpm-lock.yaml"), new_v).expect("write lock");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "bump"]);
+        dir
+    }
+
+    fn delta_args(dir: &Path, offline: bool) -> CheckArgs {
+        CheckArgs {
+            path: dir.to_path_buf(),
+            security: false,
+            deps: true,
+            api: false,
+            specs: None,
+            staged: false,
+            base: Some("main".to_owned()),
+            changeset: None,
+            full: false,
+            offline,
+            format: ScanFormat::Json,
+            json: false,
+            fail_on: CheckFailOn::Block,
+            allowlist: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn offline_delta_warns_on_direct_major_move_and_says_advisories_not_checked() {
+        let dir = delta_repo("jump", "14.2.3", "");
+        let report = evaluate(&delta_args(&dir, true)).expect("offline delta check");
+        let _ = std::fs::remove_dir_all(&dir);
+        let jump = report
+            .findings
+            .iter()
+            .find(|f| f.rule_code == "dep:version_jump")
+            .expect("version jump finding");
+        assert_eq!(jump.severity, SecSeverity::Warn);
+        assert_eq!(jump.detail, "14.2.3 -> 15.2.3");
+        assert_eq!(report.blocking, 0);
+        let delta = report
+            .dependencies
+            .as_ref()
+            .and_then(|d| d.delta.as_ref())
+            .expect("delta");
+        assert!(!delta.advisories_checked);
+        assert_eq!(delta.fixed, None);
+        let text = render_text(&report);
+        assert!(text.contains("advisories not checked (offline)"), "{text}");
+        assert!(text.contains("dep:version_jump"), "{text}");
+    }
+
+    #[test]
+    fn unreadable_new_lockfile_blocks_instead_of_passing() {
+        let conflicted = "<<<<<<< HEAD\npackages:\n=======\npackages:\n>>>>>>> main\n";
+        let dir = delta_repo("conflict", "14.2.3", conflicted);
+        let report = evaluate(&delta_args(&dir, true)).expect("offline delta check");
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocked = report
+            .findings
+            .iter()
+            .find(|f| f.rule_code == "dep:lockfile_unreadable")
+            .expect("unreadable finding");
+        assert_eq!(blocked.severity, SecSeverity::Block);
+        assert_eq!(blocked.path, "pnpm-lock.yaml");
+        assert!(report.blocking >= 1);
+        let delta = report
+            .dependencies
+            .as_ref()
+            .and_then(|d| d.delta.as_ref())
+            .expect("delta");
+        assert_eq!(delta.introduced, 0);
+        assert_eq!(delta.fixed, None);
     }
 }

@@ -114,19 +114,137 @@ jobs:
                       if rel not in allowed_tools:
                           errors.append(f"non-allowlisted file under tools/: {rel}")
 
-          # 4. Apache-2.0 license verification on workspace and every crate
+          # 4. Apache-2.0 license and Cargo.toml manifest boundary verification
+          forbidden_prefixes = ("gitgo-", "ae" + "gis-")
+          forbidden_features = {"cloud", "enterprise"}
+          forbidden_backend = {
+              "sqlx",
+              "sqlx-core",
+              "sqlx-postgres",
+              "axum",
+              "axum-core",
+              "tower-http",
+              "lettre",
+              "scraper",
+          }
+          dep_sections = ("dependencies", "dev-dependencies", "build-dependencies")
+          crates_resolved = (root / "crates").resolve()
+
+          def is_forbidden_crate(name: str) -> bool:
+              norm = name.strip().lower().replace("_", "-")
+              if norm in forbidden_backend:
+                  return True
+              return norm.startswith(forbidden_prefixes) and norm not in allowed_crates
+
+          def check_features_table(rel: str, manifest: dict) -> None:
+              features = manifest.get("features", {})
+              if not isinstance(features, dict):
+                  return
+              for feat_name, members in features.items():
+                  if feat_name.lower() in forbidden_features:
+                      errors.append(f"{rel}: forbidden feature {feat_name!r} in [features]")
+                  if isinstance(members, list):
+                      for item in members:
+                          if not isinstance(item, str):
+                              continue
+                          dep_part, _, sub_feat = item.partition("/")
+                          if item.lower() in forbidden_features or sub_feat.lower() in forbidden_features:
+                              errors.append(
+                                  f"{rel}: feature {feat_name!r} enables forbidden feature {item!r}"
+                              )
+                          dep_ref = dep_part.removeprefix("dep:").rstrip("?").lower().replace("_", "-")
+                          if is_forbidden_crate(dep_ref):
+                              errors.append(
+                                  f"{rel}: feature {feat_name!r} references forbidden/backend crate {dep_ref!r}"
+                              )
+
+          def check_dep_entry(rel: str, section: str, alias: str, raw_spec: object, base_dir: Path) -> None:
+              spec = raw_spec if isinstance(raw_spec, dict) else {"version": raw_spec}
+              pkg_val = spec.get("package")
+              pkg_name = pkg_val if isinstance(pkg_val, str) and pkg_val else alias
+              if is_forbidden_crate(alias) or is_forbidden_crate(pkg_name):
+                  errors.append(
+                      f"{rel}: {section}.{alias} references forbidden/backend crate {pkg_name!r}"
+                  )
+              dep_feats = spec.get("features")
+              if isinstance(dep_feats, list):
+                  for feat in dep_feats:
+                      if isinstance(feat, str) and feat.lower() in forbidden_features:
+                          errors.append(
+                              f"{rel}: {section}.{alias} enables forbidden feature {feat!r}"
+                          )
+              raw_path = spec.get("path")
+              if raw_path:
+                  if not isinstance(raw_path, str):
+                      errors.append(f"{rel}: {section}.{alias} has non-string path {raw_path!r}")
+                  else:
+                      resolved = (base_dir / raw_path).resolve()
+                      if (
+                          root not in resolved.parents
+                          or resolved.parent != crates_resolved
+                          or resolved.name not in allowed_crates
+                      ):
+                          errors.append(
+                              f"{rel}: path dependency {section}.{alias} -> {raw_path!r} escapes allowlisted crates"
+                          )
+
+          def check_manifest_deps(rel: str, manifest: dict, base_dir: Path) -> None:
+              check_features_table(rel, manifest)
+              tables = [("", manifest)]
+              target_table = manifest.get("target", {})
+              if isinstance(target_table, dict):
+                  for cfg, sub in target_table.items():
+                      if isinstance(sub, dict):
+                          tables.append((f"target.{cfg}.", sub))
+              for prefix, table in tables:
+                  for kind in dep_sections:
+                      sec = table.get(kind, {})
+                      if isinstance(sec, dict):
+                          for alias, raw_spec in sec.items():
+                              check_dep_entry(rel, f"{prefix}{kind}", alias, raw_spec, base_dir)
+              ws_deps = manifest.get("workspace", {}).get("dependencies", {})
+              if isinstance(ws_deps, dict):
+                  for alias, raw_spec in ws_deps.items():
+                      check_dep_entry(rel, "workspace.dependencies", alias, raw_spec, base_dir)
+              patch_table = manifest.get("patch", {})
+              if isinstance(patch_table, dict):
+                  for source, patches in patch_table.items():
+                      if isinstance(patches, dict):
+                          for alias, raw_spec in patches.items():
+                              check_dep_entry(rel, f"patch.{source}", alias, raw_spec, base_dir)
+
           root_cargo = tomllib.loads((root / "Cargo.toml").read_text())
           ws_lic = root_cargo.get("workspace", {}).get("package", {}).get("license")
           if ws_lic != "Apache-2.0":
               errors.append(f"Cargo.toml workspace.package.license must be 'Apache-2.0' (got {ws_lic!r})")
+          ws_members = root_cargo.get("workspace", {}).get("members")
+          if not isinstance(ws_members, list) or not ws_members:
+              errors.append("Cargo.toml: workspace.members must be a non-empty list")
+          else:
+              for mem in ws_members:
+                  if not isinstance(mem, str):
+                      errors.append(f"Cargo.toml: non-string workspace member {mem!r}")
+                      continue
+                  parts = Path(mem).parts
+                  if ".." in parts or Path(mem).is_absolute() or mem.startswith("/"):
+                      errors.append(f"Cargo.toml: workspace.members entry {mem!r} escapes workspace")
+                  elif mem != "crates/*" and not (
+                      len(parts) == 2 and parts[0] == "crates" and parts[1] in allowed_crates
+                  ):
+                      errors.append(
+                          f"Cargo.toml: workspace.members entry {mem!r} points outside allowlisted crates/*"
+                      )
+          check_manifest_deps("Cargo.toml", root_cargo, root)
           for name in sorted(allowed_crates):
               manifest = root / "crates" / name / "Cargo.toml"
               if not manifest.is_file():
                   errors.append(f"missing crates/{name}/Cargo.toml")
                   continue
-              lic = tomllib.loads(manifest.read_text()).get("package", {}).get("license")
+              manifest_data = tomllib.loads(manifest.read_text())
+              lic = manifest_data.get("package", {}).get("license")
               if lic != "Apache-2.0":
                   errors.append(f"crates/{name}/Cargo.toml license must be 'Apache-2.0' (got {lic!r})")
+              check_manifest_deps(f"crates/{name}/Cargo.toml", manifest_data, manifest.parent)
 
           # 5. Disallowed license/restriction markers across all files
           restricted_literals = [
@@ -137,19 +255,41 @@ jobs:
               r"\b(?:" + ("PROPR" + "IETARY") + "|" + ("CONFID" + "ENTIAL") + r")\b",
               re.I | re.ASCII,
           )
+          known_binary_exts = {
+              ".gz",
+              ".png",
+              ".jpg",
+              ".jpeg",
+              ".ico",
+              ".wasm",
+              ".woff",
+              ".woff2",
+              ".pdf",
+              ".zip",
+              ".tar",
+          }
           for dp, dns, fns in os.walk(root, followlinks=False):
               cur = Path(dp)
-              dns[:] = [d for d in sorted(dns) if not (cur == root and d == ".git")]
+              kept_dns: list[str] = []
+              for d in sorted(dns):
+                  if cur == root and d == ".git":
+                      continue
+                  dpath = cur / d
+                  if dpath.is_symlink():
+                      drel = dpath.relative_to(root).as_posix()
+                      errors.append(f"symlink directory not allowed in repository: {drel}")
+                      continue
+                  kept_dns.append(d)
+              dns[:] = kept_dns
               for fn in sorted(fns):
                   p = cur / fn
                   rel = p.relative_to(root).as_posix()
                   if p.is_symlink():
                       errors.append(f"symlink not allowed in repository: {rel}")
                       continue
-                  try:
-                      text = p.read_text()
-                  except UnicodeDecodeError:
+                  if p.suffix.lower() in known_binary_exts:
                       continue
+                  text = p.read_text(encoding="utf-8", errors="replace")
                   low = text.lower()
                   for lit in restricted_literals:
                       if lit.lower() in low:
@@ -157,8 +297,40 @@ jobs:
                   if m := restricted_word_re.search(text):
                       errors.append(f"{rel}: contains restricted word {m.group(0)!r}")
 
-          # 6. Commit message check (no forbidden third-party AI co-author email)
+          # 6. Cargo.lock package allowlist and backend crate denylist
+          lock_path = root / "Cargo.lock"
+          if not lock_path.is_file():
+              errors.append("missing Cargo.lock")
+          else:
+              lock_data = tomllib.loads(lock_path.read_text())
+              lock_names = {pkg.get("name", "") for pkg in lock_data.get("package", [])}
+              bad_internal = sorted(
+                  n
+                  for n in lock_names
+                  if n.lower().replace("_", "-").startswith(forbidden_prefixes)
+                  and n not in allowed_crates
+              )
+              if bad_internal:
+                  errors.append(
+                      f"Cargo.lock contains non-allowlisted internal package(s): {bad_internal}"
+                  )
+              bad_backend = sorted(
+                  n for n in lock_names if n.lower().replace("_", "-") in forbidden_backend
+              )
+              if bad_backend:
+                  errors.append(f"Cargo.lock contains forbidden backend package(s): {bad_backend}")
+
+          # 7. Commit message check (no forbidden third-party AI co-author trailers/emails)
           bad_email = "noreply@" + "anthropic.com"
+          bad_coauthor_re = re.compile(
+              ("co-authored" + "-by")
+              + r"\s*:[^\n]*(?:\b"
+              + ("clau" + "de")
+              + r"\b|"
+              + r"anthro"
+              + r"pic\.com)",
+              re.I | re.ASCII,
+          )
           event = os.environ.get("EVENT_NAME", "")
           base_sha = os.environ.get("PR_BASE_SHA", "")
           rev_range = f"{base_sha}..HEAD" if (event == "pull_request" and base_sha) else "HEAD"
@@ -173,8 +345,8 @@ jobs:
               if not rec:
                   continue
               sha, _, msg = rec.partition("\x1f")
-              if bad_email in msg.lower():
-                  errors.append(f"commit {sha[:12]} contains disallowed co-author email")
+              if bad_email in msg.lower() or bad_coauthor_re.search(msg):
+                  errors.append(f"commit {sha[:12]} contains disallowed co-author trailer or email")
 
           if errors:
               for err in errors:

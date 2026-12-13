@@ -17,15 +17,16 @@ use gitgo_core::{
 use tree_sitter::Node;
 
 use super::{
-    Binding, Collector, Context, Export, Exports, Found, Handle, Modules, ObjectType, TypeExport,
-    join_path, normalize_relative, parent_dir, shopify_resource_operation, shopify_rest_operation,
-    under,
+    Binding, Collector, Context, Export, Exports, Found, Handle, Modules, ObjectType, ReturnObject,
+    TypeExport, join_path, normalize_relative, parent_dir, shopify_resource_operation,
+    shopify_rest_operation, under,
 };
 use crate::graphql;
 use crate::index::OperationIndex;
 use crate::prefilter::Vendors;
 use crate::source::{
     SourceFile, Tree, is_event_name, is_field, named_children, pluralize, preorder, prop,
+    singularize,
 };
 
 mod http;
@@ -118,6 +119,8 @@ enum Decl {
     Function(usize),
     /// An imported function that returns an SDK object.
     Factory(Binding),
+    /// An imported function whose return type annotation names a Stripe object.
+    ObjectFactory(ReturnObject),
     /// A verified Stripe webhook event: the result of
     /// `stripe.webhooks.constructEvent(...)`, or typed `Stripe.Event`.
     Event,
@@ -169,8 +172,12 @@ struct Js<'a, 't, 'o> {
     /// Scope node id → declared names.
     scopes: HashMap<usize, HashMap<String, Decl>>,
     functions: HashMap<usize, Node<'t>>,
+    /// `(class_body node id, method name)` → `method_definition` node id (excluding getters).
+    class_methods: HashMap<(usize, String), usize>,
     /// Function node id → what it returns, when that is an SDK object.
     returns: HashMap<usize, Binding>,
+    /// Function/method node id → Stripe object named by its return type annotation.
+    object_returns: HashMap<usize, ReturnObject>,
     /// `this.x` members holding an SDK object.
     this_members: HashMap<String, Binding>,
     /// The file imports the Stripe SDK, directly or through a module.
@@ -178,6 +185,24 @@ struct Js<'a, 't, 'o> {
     /// Functions that make a plain HTTP request built from their parameters.
     http: http::Wrappers<'t>,
     out: &'o mut Collector,
+}
+
+/// What a resolved Stripe object type refers to in the indexed OpenAPI spec.
+enum StripeObjectTarget {
+    /// A resource with a standalone retrieve endpoint (`GET /v1/subscriptions/{id}`).
+    Operation(OperationRef),
+    /// An embedded/expandable schema with no standalone retrieve endpoint
+    /// (`Stripe.Discount`, `Stripe.InvoiceLineItem`).
+    Schema,
+}
+
+impl StripeObjectTarget {
+    fn into_operation(self) -> Option<OperationRef> {
+        match self {
+            Self::Operation(op) => Some(op),
+            Self::Schema => None,
+        }
+    }
 }
 
 /// A member chain such as `this.stripe.paymentIntents.create`.
@@ -465,8 +490,21 @@ fn is_unambiguous_supabase_factory(name: &str) -> bool {
     )
 }
 
+fn is_local_or_alias_specifier(module: &str) -> bool {
+    is_relative(module) || module.starts_with("@/") || module.starts_with("~/")
+}
+
 fn is_supabase_local_module(module: &str) -> bool {
-    module.to_ascii_lowercase().contains("supabase")
+    is_local_or_alias_specifier(module) && module.to_ascii_lowercase().contains("supabase")
+}
+
+fn is_supabase_constant_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "config", "configs", "url", "urls", "key", "keys", "option", "options",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
 }
 
 fn is_local_supabase_factory(name: &str) -> bool {
@@ -484,11 +522,17 @@ fn is_local_supabase_factory(name: &str) -> bool {
 }
 
 fn unscanned_supabase_import(module: &str, name: &str) -> Decl {
+    if !is_local_or_alias_specifier(module) {
+        return Decl::Unknown;
+    }
     if is_unambiguous_supabase_factory(name)
         || (is_supabase_local_module(module) && is_local_supabase_factory(name))
     {
         Decl::Factory(Binding::new(Handle::SupabaseClient))
-    } else if is_supabase_local_module(module) && name.to_ascii_lowercase().contains("supabase") {
+    } else if is_supabase_local_module(module)
+        && name.to_ascii_lowercase().contains("supabase")
+        && !is_supabase_constant_name(name)
+    {
         Decl::Client(Binding::new(Handle::SupabaseClient))
     } else {
         Decl::Unknown
@@ -518,7 +562,9 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             supabase_imports: HashMap::new(),
             scopes: HashMap::new(),
             functions: HashMap::new(),
+            class_methods: HashMap::new(),
             returns: HashMap::new(),
+            object_returns: HashMap::new(),
             this_members: HashMap::new(),
             stripe_bound: false,
             http: http::Wrappers::default(),
@@ -534,6 +580,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         for &node in &nodes {
             js.declare(node);
         }
+        js.collect_object_returns();
         for _ in 0..BINDING_ROUNDS {
             let mut changed = false;
             for &node in &nodes {
@@ -623,6 +670,10 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                     self.stripe_bound = true;
                 }
                 Decl::Factory(binding.clone())
+            }
+            Some(Export::ObjectFactory(ret)) => {
+                self.stripe_bound = true;
+                Decl::ObjectFactory(ret.clone())
             }
             Some(Export::Type(_)) => Decl::Other,
             None => Decl::Unknown,
@@ -954,6 +1005,14 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             }
             kind if FUNCTION_KINDS.contains(&kind) => {
                 self.functions.insert(node.id(), node);
+                if kind == "method_definition"
+                    && !is_getter(node)
+                    && let Some(body) = self.parent(node).filter(|p| p.kind() == "class_body")
+                    && let Some(name) = node.child_by_field_name("name")
+                {
+                    self.class_methods
+                        .insert((body.id(), self.text(name).to_owned()), node.id());
+                }
                 self.declare_parameters(node);
             }
             _ => {}
@@ -1015,11 +1074,12 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         if matches!(text, "any" | "unknown") {
             return Decl::Unknown;
         }
-        let (head, last) = text.rsplit_once('.').unwrap_or(("", text));
+        let non_null = single_non_nullish_type(text).unwrap_or(text);
+        let (head, last) = non_null.rsplit_once('.').unwrap_or(("", non_null));
         if last.ends_with("Event") && self.stripe_ctors.contains(head) {
             return Decl::Event;
         }
-        if self.stripe_ctors.contains(text)
+        if self.stripe_ctors.contains(non_null)
             || (last == "Stripe" && self.stripe_ctors.contains(head))
         {
             return Decl::Client(Binding::new(Handle::StripeClient));
@@ -1086,7 +1146,13 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                 }
                 changed
             }
-            "assignment_expression" => {
+            "assignment_expression" | "augmented_assignment_expression" => {
+                if node.kind() == "augmented_assignment_expression" {
+                    let op = node.child_by_field_name("operator").map(|o| self.text(o));
+                    if !matches!(op, Some("??=" | "||=")) {
+                        return false;
+                    }
+                }
                 let (Some(left), Some(right)) = (
                     node.child_by_field_name("left"),
                     node.child_by_field_name("right"),
@@ -1153,11 +1219,19 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                 let Some(binding) = self.returned_binding(node) else {
                     return false;
                 };
-                if self.returns.get(&node.id()) == Some(&binding) {
-                    return false;
+                let mut changed = false;
+                if kind == "method_definition"
+                    && is_getter(node)
+                    && let Some(name) = node.child_by_field_name("name")
+                {
+                    changed |=
+                        self.set_member(format!("this.{}", self.text(name)), binding.clone());
                 }
-                self.returns.insert(node.id(), binding);
-                true
+                if self.returns.get(&node.id()) != Some(&binding) {
+                    self.returns.insert(node.id(), binding);
+                    changed = true;
+                }
+                changed
             }
             _ => false,
         }
@@ -1222,18 +1296,36 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
     }
 
     /// What a function returns, when it returns an SDK object.
+    ///
+    /// Ignores bare `return;` and `return null` / `return undefined`; rejects
+    /// functions whose return branches disagree on handle/prefix or return a
+    /// non-SDK literal.
     fn returned_binding(&self, function: Node<'t>) -> Option<Binding> {
         let body = function.child_by_field_name("body")?;
         if body.kind() != "statement_block" {
             return self.value_binding(body);
         }
+        let mut found: Option<Binding> = None;
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             if node.kind() == "return_statement" {
-                if let Some(value) = node.named_child(0)
-                    && let Some(binding) = self.value_binding(value)
-                {
-                    return Some(binding);
+                let Some(value) = node.named_child(0) else {
+                    continue;
+                };
+                let value = unwrap_expr(value);
+                if self.is_nullish(value) {
+                    continue;
+                }
+                if let Some(binding) = self.value_binding(value) {
+                    found = match found {
+                        None => Some(binding),
+                        Some(prev) => Some(merge_bindings(prev, &binding)?),
+                    };
+                } else if matches!(
+                    value.kind(),
+                    "string" | "template_string" | "number" | "true" | "false" | "object" | "array"
+                ) {
+                    return None;
                 }
                 continue;
             }
@@ -1243,11 +1335,51 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                 }
             }
         }
-        None
+        found
+    }
+
+    fn is_nullish(&self, node: Node<'t>) -> bool {
+        node.kind() == "null"
+            || node.kind() == "undefined"
+            || (node.kind() == "identifier" && self.text(node) == "undefined")
+    }
+
+    /// True when `right` is an assignment to `left` (e.g.
+    /// `cached ?? (cached = new Stripe(key))` or
+    /// `this.stripe || (this.stripe = new Stripe(key))`).
+    fn same_lvalue_assigned(&self, left: Node<'t>, right: Node<'t>) -> bool {
+        let right = unwrap_expr(right);
+        if !matches!(
+            right.kind(),
+            "assignment_expression" | "augmented_assignment_expression"
+        ) {
+            return false;
+        }
+        let Some(target) = right.child_by_field_name("left").map(unwrap_expr) else {
+            return false;
+        };
+        let left = unwrap_expr(left);
+        matches!(left.kind(), "identifier" | "member_expression")
+            && target.kind() == left.kind()
+            && self.text(target) == self.text(left)
+    }
+
+    /// The nearest enclosing `class_body` around `node`, if any.
+    fn enclosing_class_body(&self, node: Node<'t>) -> Option<Node<'t>> {
+        std::iter::successors(self.parent(node), |n| self.parent(*n))
+            .find(|n| n.kind() == "class_body")
     }
 
     /// The SDK object an expression evaluates to, if any.
     fn value_binding(&self, expr: Node<'t>) -> Option<Binding> {
+        self.value_binding_in(expr, 0)
+    }
+
+    #[allow(clippy::too_many_lines, reason = "one arm per expression kind")]
+    fn value_binding_in(&self, expr: Node<'t>, depth: u8) -> Option<Binding> {
+        if depth > 8 {
+            return None;
+        }
         let expr = unwrap_expr(expr);
         match expr.kind() {
             "new_expression" => self.constructed(expr),
@@ -1266,6 +1398,33 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                         if let Some(builder) = self.supabase_builder_binding(expr, callee) {
                             return Some(builder);
                         }
+                        if let (Some(object), Some(property)) = (
+                            callee.child_by_field_name("object").map(unwrap_expr),
+                            callee.child_by_field_name("property"),
+                        ) {
+                            if object.kind() == "this" {
+                                let body = self.enclosing_class_body(expr)?;
+                                let id = self
+                                    .class_methods
+                                    .get(&(body.id(), self.text(property).to_owned()))?;
+                                return self.returns.get(id).cloned();
+                            }
+                            if let Some(spec) = self.require_spec(object) {
+                                let method = self.text(property);
+                                if let Some(exports) = self.load(&spec) {
+                                    return match exports.get(method)? {
+                                        Export::Factory(binding) => Some(binding.clone()),
+                                        Export::Value(_)
+                                        | Export::ObjectFactory(_)
+                                        | Export::Type(_) => None,
+                                    };
+                                }
+                                return match unscanned_supabase_import(&spec, method) {
+                                    Decl::Factory(binding) => Some(binding),
+                                    _ => None,
+                                };
+                            }
+                        }
                         let chain = self.chain(callee)?;
                         if let Some(admin) = self.admin_context(&chain, expr) {
                             return Some(admin);
@@ -1276,7 +1435,9 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                         match self.lookup(chain.root, expr)? {
                             Decl::Module(exports) => match exports.get(*name)? {
                                 Export::Factory(binding) => Some(binding.clone()),
-                                Export::Value(_) | Export::Type(_) => None,
+                                Export::Value(_) | Export::ObjectFactory(_) | Export::Type(_) => {
+                                    None
+                                }
                             },
                             _ => None,
                         }
@@ -1292,6 +1453,70 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                 let chain = self.chain(expr)?;
                 let (binding, start) = self.bound_receiver(&chain, expr)?;
                 Some(binding.member(chain.props[start..].iter().copied()))
+            }
+            // `old ? stripeOld : stripeNew`, `key ? new Stripe(key) : null`:
+            // both sides the same client, or one side null or undefined.
+            "ternary_expression" => {
+                let side = |field| {
+                    let node = unwrap_expr(expr.child_by_field_name(field)?);
+                    Some(if self.is_nullish(node) {
+                        None
+                    } else {
+                        Some(self.value_binding_in(node, depth + 1)?)
+                    })
+                };
+                match (side("consequence")?, side("alternative")?) {
+                    (Some(a), Some(b)) => merge_bindings(a, &b),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    _ => None,
+                }
+            }
+            // `stripeA ?? stripeB`, `stripeA || stripeB`,
+            // `cached ?? (cached = new Stripe(key))`, `stripe ?? null`,
+            // `globalForStripe.stripe ?? new Stripe(key)`: an untyped slot
+            // falling back to a new client holds that client.
+            "binary_expression" => {
+                let op = expr.child_by_field_name("operator").map(|o| self.text(o));
+                if !matches!(op, Some("??" | "||")) {
+                    return None;
+                }
+                let left = unwrap_expr(expr.child_by_field_name("left")?);
+                let right = unwrap_expr(expr.child_by_field_name("right")?);
+                let lb = if self.is_nullish(left) {
+                    None
+                } else {
+                    self.value_binding_in(left, depth + 1)
+                };
+                let rb = if self.is_nullish(right) {
+                    None
+                } else {
+                    self.value_binding_in(right, depth + 1)
+                };
+                match (lb, rb) {
+                    (Some(a), Some(b)) => merge_bindings(a, &b),
+                    (Some(a), None) if self.is_nullish(right) => Some(a),
+                    (None, Some(b))
+                        if self.is_nullish(left)
+                            || self.same_lvalue_assigned(left, right)
+                            || (matches!(left.kind(), "identifier" | "member_expression")
+                                && self.constructed(right).is_some()) =>
+                    {
+                        Some(b)
+                    }
+                    _ => None,
+                }
+            }
+            "assignment_expression" => {
+                let right = expr.child_by_field_name("right")?;
+                self.value_binding_in(right, depth + 1)
+            }
+            "augmented_assignment_expression" => {
+                let op = expr.child_by_field_name("operator").map(|o| self.text(o));
+                if !matches!(op, Some("??=" | "||=")) {
+                    return None;
+                }
+                let right = expr.child_by_field_name("right")?;
+                self.value_binding_in(right, depth + 1)
             }
             _ => None,
         }
@@ -1375,6 +1600,34 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                 .then(|| Binding::new(Handle::StripeClient));
         }
         if function.kind() == "member_expression" {
+            if let (Some(object), Some(property)) = (
+                function.child_by_field_name("object").map(unwrap_expr),
+                function.child_by_field_name("property"),
+            ) && let Some(spec) = self.require_spec(object)
+            {
+                let method = self.text(property);
+                if is_supabase_package(&spec) && is_supabase_factory_name(method) {
+                    return Some(Binding::new(Handle::SupabaseClient));
+                }
+                if is_shopify_package(&spec) {
+                    let handle = match method {
+                        "shopifyApi" => Some(Handle::ShopifyApi),
+                        "shopifyApp" => Some(Handle::ShopifyApp),
+                        "createAdminRestApiClient" => Some(Handle::ShopifyRestAdmin),
+                        "createAdminApiClient"
+                        | "createStorefrontApiClient"
+                        | "createGraphQLClient" => Some(Handle::ShopifyGraphql),
+                        _ => None,
+                    };
+                    if let Some(handle) = handle {
+                        return Some(Binding::new(handle));
+                    }
+                }
+                if is_stripe_module(&spec) && matches!(method, "Stripe" | "default") {
+                    return Some(Binding::new(Handle::StripeClient));
+                }
+                return None;
+            }
             let chain = self.chain(function)?;
             if matches!(
                 self.supabase_imports.get(chain.root).map(String::as_str),
@@ -1557,7 +1810,9 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                     props.push(self.literal_text(index).unwrap_or(DYNAMIC_MEMBER));
                     node = node.child_by_field_name("object")?;
                 }
-                "non_null_expression" | "parenthesized_expression" => node = node.named_child(0)?,
+                "await_expression" | "non_null_expression" | "parenthesized_expression" => {
+                    node = node.named_child(0)?;
+                }
                 _ => break,
             }
         }
@@ -1565,11 +1820,12 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         Some((node, props))
     }
 
-    /// `getStripe().subscriptions.retrieve`: members read off the result of
-    /// a call that returns a client, as a binding and the members after it.
+    /// `getStripe().subscriptions.retrieve`, `(old ? a : b).subscriptions.retrieve`,
+    /// `(cached ??= new Stripe(k)).subscriptions.retrieve`, `this.getStripe().subscriptions.retrieve`:
+    /// members read off any non-identifier/non-`this` expression that evaluates to a client.
     fn call_receiver(&self, function: Node<'t>) -> Option<(Binding, Vec<&'a str>)> {
         let (root, props) = self.members(function)?;
-        if root.kind() != "call_expression" || props.is_empty() {
+        if props.is_empty() || matches!(root.kind(), "identifier" | "this") {
             return None;
         }
         Some((self.value_binding(root)?, props))
@@ -1621,7 +1877,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         }
         if matches!(
             self.lookup(chain.root, at),
-            Some(Decl::Client(_) | Decl::Function(_) | Decl::Factory(_))
+            Some(Decl::Client(_) | Decl::Function(_) | Decl::Factory(_) | Decl::ObjectFactory(_))
         ) {
             return None;
         }
@@ -1768,7 +2024,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             _ => {}
         }
         for (at, name, member, object) in typed {
-            let Some(operation) = self.object_operation(&object.name) else {
+            let Some(target) = self.resolve_stripe_object(&object.name) else {
                 continue;
             };
             let mut reads = Vec::new();
@@ -1795,7 +2051,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                 self.file.span(at),
                 object.name,
             );
-            found.operation = Some(operation);
+            found.operation = target.into_operation();
             found.response_fields = reads;
             self.out.push(found);
         }
@@ -1827,7 +2083,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         let Some(object) = self.object_type(self.text(ty)) else {
             return;
         };
-        let Some(operation) = self.object_operation(&object.name) else {
+        let Some(target) = self.resolve_stripe_object(&object.name) else {
             return;
         };
         // Checked last: it walks the enclosing functions.
@@ -1864,7 +2120,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             self.file.span(node),
             object.name,
         );
-        found.operation = Some(operation);
+        found.operation = target.into_operation();
         found.response_fields = reads;
         self.out.push(found);
     }
@@ -1887,17 +2143,47 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             return None;
         }
         let text = annotation.trim_start_matches(':').trim();
-        let mut parts = text
-            .split('|')
-            .map(str::trim)
+        let mut parts = split_top_level(text, '|')
+            .into_iter()
             .filter(|p| !matches!(*p, "" | "null" | "undefined" | "string"));
         let ty = parts.next()?;
         if parts.next().is_some() {
             return None;
         }
+        let ty = intersection_base(ty)?;
         let (ty, array) = array_element(ty);
         if let Some(name) = self.stripe_object_name(ty) {
             return Some(ObjectType { name, array });
+        }
+        if let Some(inner) = self.stripe_response_inner(ty) {
+            let found = self.object_type_in(inner, depth + 1)?;
+            if found.array && array {
+                return None;
+            }
+            return Some(ObjectType {
+                name: found.name,
+                array: found.array || array,
+            });
+        }
+        if let Some((generic, args)) = generic_args(ty) {
+            // `Omit<Stripe.Subscription, "schedule">`, or a local/imported
+            // `type Expanded<T, K> = Omit<T, K> & { … }` applied to one: a
+            // read compiles only on the fields the object keeps.
+            let first = *args.first()?;
+            let keeps_first = KEEPS_FIELDS.contains(&generic)
+                || self.generic_alias_keeps_first(generic)
+                || self.type_imports.get(generic) == Some(&TypeExport::KeepsFirst);
+            if !keeps_first {
+                return None;
+            }
+            let found = self.object_type_in(first, depth + 1)?;
+            if found.array && array {
+                return None;
+            }
+            return Some(ObjectType {
+                name: found.name,
+                array: found.array || array,
+            });
         }
         if !ty
             .chars()
@@ -1909,7 +2195,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             Some(value) => self.object_type_in(value, depth + 1)?,
             None => match self.type_imports.get(ty)? {
                 TypeExport::Object(object) => object.clone(),
-                TypeExport::Members(_) => return None,
+                TypeExport::Members(_) | TypeExport::KeepsFirst => return None,
             },
         };
         if found.array && array {
@@ -1918,6 +2204,123 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         Some(ObjectType {
             name: found.name,
             array: found.array || array,
+        })
+    }
+
+    /// The inner `T` of `Stripe.Response<T>` (or `Response<T>` imported from
+    /// `'stripe'`), which preserves every field of `T`.
+    fn stripe_response_inner<'s>(&self, ty: &'s str) -> Option<&'s str> {
+        let (name, rest) = ty.split_once('<')?;
+        let inner = rest.strip_suffix('>')?;
+        let name = name.trim();
+        let is_stripe_response = if let Some((head, tail)) = name.split_once('.') {
+            tail == "Response"
+                && (self.stripe_ctors.contains(head)
+                    || (head == "Stripe" && (self.vendors.stripe || self.stripe_bound)))
+        } else {
+            self.stripe_types.get(name).map(String::as_str) == Some("Stripe.Response")
+        };
+        if !is_stripe_response {
+            return None;
+        }
+        let args = split_top_level(inner, ',');
+        (args.len() == 1).then(|| args[0])
+    }
+
+    /// Record return-type annotations of every function/method declared in this
+    /// file that returns a Stripe object (directly or in a `Promise<...>`).
+    fn collect_object_returns(&mut self) {
+        let funcs: Vec<(usize, Node<'t>)> =
+            self.functions.iter().map(|(&id, &n)| (id, n)).collect();
+        for (id, func) in funcs {
+            if let Some(ret) = self.return_object_type(func) {
+                self.object_returns.insert(id, ret);
+            }
+        }
+    }
+
+    /// The Stripe object named by `function`'s return type annotation:
+    /// `(): Stripe.Subscription`, `(): Promise<Stripe.Subscription | null>`,
+    /// `(): Promise<Stripe.Response<Stripe.Invoice>>`.
+    fn return_object_type(&self, function: Node<'t>) -> Option<ReturnObject> {
+        let annotation = function.child_by_field_name("return_type")?;
+        let text = self.text(annotation).trim_start_matches(':').trim();
+        let non_null = single_non_nullish_type(text)?;
+        if let Some((generic, args)) = generic_args(non_null)
+            && matches!(generic, "Promise" | "PromiseLike")
+            && let [inner] = args.as_slice()
+        {
+            return Some(ReturnObject {
+                object: self.object_type(inner)?,
+                promise: true,
+            });
+        }
+        Some(ReturnObject {
+            object: self.object_type(text)?,
+            promise: false,
+        })
+    }
+
+    /// Whether `type name<T, …> = …` is its first type parameter with some
+    /// fields left out or retyped: `Omit<T, K> & { [P in K]: … }`, `T | null`,
+    /// `T | string`, etc.
+    fn generic_alias_keeps_first(&self, name: &str) -> bool {
+        let Some(declaration) = self
+            .type_declaration(name)
+            .filter(|d| d.kind() == "type_alias_declaration")
+        else {
+            return false;
+        };
+        self.generic_alias_keeps_first_decl(declaration, 0)
+    }
+
+    fn generic_alias_keeps_first_decl(&self, declaration: Node<'t>, depth: u8) -> bool {
+        if depth > 3 {
+            return false;
+        }
+        let param = declaration
+            .child_by_field_name("type_parameters")
+            .and_then(|params| named_children(params).into_iter().next())
+            .and_then(|param| param.child_by_field_name("name"));
+        let Some(value) = declaration.child_by_field_name("value") else {
+            return false;
+        };
+        param.is_some_and(|param| self.keeps_param(self.text(value), self.text(param), depth))
+    }
+
+    fn keeps_param(&self, value: &str, param: &str, depth: u8) -> bool {
+        if depth > 3 {
+            return false;
+        }
+        let mut parts = split_top_level(value, '|')
+            .into_iter()
+            .filter(|p| !matches!(*p, "" | "null" | "undefined" | "string"));
+        let Some(ty) = parts.next() else {
+            return false;
+        };
+        if parts.next().is_some() {
+            return false;
+        }
+        let Some(base) = intersection_base(ty) else {
+            return false;
+        };
+        if base == param {
+            return true;
+        }
+        if let Some(inner) = self.stripe_response_inner(base) {
+            return self.keeps_param(inner, param, depth + 1);
+        }
+        generic_args(base).is_some_and(|(generic, args)| {
+            let keeps = KEEPS_FIELDS.contains(&generic)
+                || self.type_imports.get(generic) == Some(&TypeExport::KeepsFirst)
+                || self
+                    .type_declaration(generic)
+                    .filter(|d| d.kind() == "type_alias_declaration")
+                    .is_some_and(|d| self.generic_alias_keeps_first_decl(d, depth + 1));
+            keeps
+                && args
+                    .first()
+                    .is_some_and(|a| self.keeps_param(a, param, depth + 1))
         })
     }
 
@@ -2018,11 +2421,17 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
 
     /// What a type declaration exports about Stripe objects.
     fn type_export(&self, declaration: Node<'t>) -> Option<TypeExport> {
-        if declaration.kind() == "type_alias_declaration"
-            && let Some(value) = declaration.child_by_field_name("value")
-            && value.kind() != "object_type"
-        {
-            return self.object_type(self.text(value)).map(TypeExport::Object);
+        if declaration.kind() == "type_alias_declaration" {
+            if declaration.child_by_field_name("type_parameters").is_some() {
+                return self
+                    .generic_alias_keeps_first_decl(declaration, 0)
+                    .then_some(TypeExport::KeepsFirst);
+            }
+            if let Some(value) = declaration.child_by_field_name("value")
+                && value.kind() != "object_type"
+            {
+                return self.object_type(self.text(value)).map(TypeExport::Object);
+            }
         }
         let body = declaration
             .child_by_field_name("value")
@@ -2038,6 +2447,18 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             })
             .collect();
         (!members.is_empty()).then_some(TypeExport::Members(members))
+    }
+
+    /// The retrieve operation of a Stripe object type when the indexed spec
+    /// defines one, or [`StripeObjectTarget::Schema`] when the type is an
+    /// embedded/expandable schema with no standalone retrieve endpoint.
+    fn resolve_stripe_object(&self, object: &str) -> Option<StripeObjectTarget> {
+        if let Some(op) = self.object_operation(object) {
+            return Some(StripeObjectTarget::Operation(op));
+        }
+        self.index
+            .resolve_stripe_schema(object)
+            .map(|_| StripeObjectTarget::Schema)
     }
 
     /// The retrieve operation of a Stripe object type, which the indexed
@@ -2169,12 +2590,14 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         }
         let (binding, props) = if let Some(chain) = self.chain(function) {
             let Some((binding, start)) = self.receiver(&chain, call) else {
+                self.object_factory_call(call, function);
                 return;
             };
             (binding, chain.props[start..].to_vec())
         } else if let Some(found) = self.call_receiver(function) {
             found
         } else {
+            self.object_factory_call(call, function);
             return;
         };
         let rest: Vec<&str> = binding
@@ -2206,8 +2629,70 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             Handle::ShopifyApi
             | Handle::ShopifyApp
             | Handle::StripeModule
-            | Handle::ShopifyModule => {}
+            | Handle::ShopifyModule
+            | Handle::SupabaseModule => {}
         }
+    }
+
+    /// A call to a local function, `this.<method>()`, or imported helper whose
+    /// declared return type is a Stripe object (`Promise<Stripe.Subscription>`,
+    /// `Stripe.Discount`, etc.): record reads from the returned value.
+    fn object_factory_call(&mut self, call: Node<'t>, function: Node<'t>) {
+        let callee = unwrap_expr(function);
+        let ret = match callee.kind() {
+            "identifier" => match self.lookup(self.text(callee), call) {
+                Some(Decl::Function(id)) => self.object_returns.get(id).cloned(),
+                Some(Decl::ObjectFactory(ret)) => Some(ret.clone()),
+                _ => None,
+            },
+            "member_expression" => {
+                if let (Some(object), Some(property)) = (
+                    callee.child_by_field_name("object").map(unwrap_expr),
+                    callee.child_by_field_name("property"),
+                ) && object.kind() == "this"
+                {
+                    self.enclosing_class_body(call).and_then(|body| {
+                        let id = self
+                            .class_methods
+                            .get(&(body.id(), self.text(property).to_owned()))?;
+                        self.object_returns.get(id).cloned()
+                    })
+                } else if let Some(chain) = self.chain(callee)
+                    && let [name] = chain.props.as_slice()
+                    && let Some(Decl::Module(exports)) = self.lookup(chain.root, call)
+                {
+                    match exports.get(*name) {
+                        Some(Export::ObjectFactory(ret)) => Some(ret.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(ret) = ret else {
+            return;
+        };
+        let Some(target) = self.resolve_stripe_object(&ret.object.name) else {
+            return;
+        };
+        let mut reads = self.call_response_fields(call, ret.promise);
+        if ret.object.array {
+            reads = under(reads, &FieldSegment::Items);
+        }
+        if reads.is_empty() {
+            return;
+        }
+        let mut found = Found::new(
+            "stripe",
+            UsageKind::TypedValue,
+            self.file.span(call),
+            ret.object.name,
+        );
+        found.operation = target.into_operation();
+        found.response_fields = reads;
+        self.out.push(found);
     }
 
     // ---- exports ---------------------------------------------------------
@@ -2231,12 +2716,170 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         out
     }
 
+    fn function_export(&self, id: usize) -> Option<Export> {
+        self.returns
+            .get(&id)
+            .cloned()
+            .map(Export::Factory)
+            .or_else(|| {
+                self.object_returns
+                    .get(&id)
+                    .cloned()
+                    .map(Export::ObjectFactory)
+            })
+            .or_else(|| {
+                let function = *self.functions.get(&id)?;
+                self.inferred_object_return(function)
+                    .map(Export::ObjectFactory)
+            })
+    }
+
+    /// What a function with no return type annotation returns when every
+    /// value it returns is one Stripe SDK call: `return
+    /// stripe.subscriptions.retrieve(id)` is `Promise<Stripe.Subscription>`.
+    /// Only for exports: callers in this file are followed from the SDK
+    /// call itself ([`Self::follow_returned`]).
+    fn inferred_object_return(&self, function: Node<'t>) -> Option<ReturnObject> {
+        if function.child_by_field_name("return_type").is_some() {
+            return None;
+        }
+        let body = function.child_by_field_name("body")?;
+        let mut values = Vec::new();
+        // `const s = await stripe...; return s`: names this function
+        // declares, with the value when declared once with `const`.
+        let mut locals: HashMap<&str, Option<Node<'t>>> = HashMap::new();
+        // A parameter of the same name makes the name unknown.
+        let params = function
+            .child_by_field_name("parameters")
+            .map(named_children)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.child_by_field_name("pattern"))
+            .chain(function.child_by_field_name("parameter"));
+        for pattern in params {
+            for (_, local) in self.pattern_names(pattern) {
+                locals.insert(local, None);
+            }
+        }
+        if body.kind() == "statement_block" {
+            let mut stack = vec![body];
+            while let Some(node) = stack.pop() {
+                if matches!(node.kind(), "lexical_declaration" | "variable_declaration") {
+                    let is_const = node.child(0).is_some_and(|k| k.kind() == "const");
+                    for declarator in named_children(node) {
+                        let Some(name) = declarator.child_by_field_name("name") else {
+                            continue;
+                        };
+                        let value = declarator.child_by_field_name("value");
+                        let single = (is_const && name.kind() == "identifier")
+                            .then_some(value)
+                            .flatten();
+                        for (_, local) in self.pattern_names(name) {
+                            locals
+                                .entry(local)
+                                .and_modify(|v| *v = None)
+                                .or_insert(single);
+                        }
+                    }
+                }
+                if node.kind() == "return_statement" {
+                    if let Some(value) = node.named_child(0).map(unwrap_expr)
+                        && !self.is_nullish(value)
+                    {
+                        values.push(value);
+                    }
+                    continue;
+                }
+                for child in named_children(node) {
+                    if !FUNCTION_KINDS.contains(&child.kind()) {
+                        stack.push(child);
+                    }
+                }
+            }
+        } else {
+            values.push(unwrap_expr(body));
+        }
+        let mut name: Option<String> = None;
+        for value in values {
+            let value = if value.kind() == "identifier" {
+                unwrap_expr((*locals.get(self.text(value))?)?)
+            } else {
+                value
+            };
+            let object = self.sdk_call_object(value)?;
+            if name.as_ref().is_some_and(|prev| *prev != object) {
+                return None;
+            }
+            name = Some(object);
+        }
+        Some(ReturnObject {
+            object: ObjectType {
+                name: name?,
+                array: false,
+            },
+            promise: true,
+        })
+    }
+
+    /// The Stripe object a `retrieve`, `create` or `update` call on a
+    /// client this file declares or imports returns:
+    /// `stripe.checkout.sessions.create(...)` → `Stripe.Checkout.Session`.
+    /// Only when the spec's retrieve operation for that name is the one
+    /// for the call's resource.
+    fn sdk_call_object(&self, call: Node<'t>) -> Option<String> {
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let function = call.child_by_field_name("function")?;
+        let (binding, props) = if let Some(chain) = self.chain(function) {
+            let (binding, start) = self.bound_receiver(&chain, call)?;
+            (binding, chain.props[start..].to_vec())
+        } else {
+            self.call_receiver(function)?
+        };
+        if binding.handle != Handle::StripeClient || binding.name_only {
+            return None;
+        }
+        let rest: Vec<&str> = binding
+            .prefix
+            .iter()
+            .map(String::as_str)
+            .chain(props.iter().copied())
+            .collect();
+        let (method, resources) = rest.split_last()?;
+        if !matches!(*method, "retrieve" | "create" | "update") {
+            return None;
+        }
+        let (last, namespaces) = resources.split_last()?;
+        let pascal = |word: &str| {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |c| {
+                c.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        };
+        let mut name = String::from("Stripe");
+        for part in namespaces
+            .iter()
+            .copied()
+            .chain([singularize(last).as_str()])
+        {
+            name.push('.');
+            name.push_str(&pascal(part));
+        }
+        let resource = self
+            .index
+            .resolve_stripe(&format!("{}.retrieve", resources.join(".")))?;
+        let object = self.object_operation(&name)?;
+        crate::index::same_operation(&resource, &object).then_some(name)
+    }
+
     /// What a program-level name exports as.
     fn export_of_name(&self, name: &str) -> Option<Export> {
         match self.scopes.get(&self.root.id())?.get(name)? {
             Decl::Client(binding) => Some(Export::Value(binding.clone())),
             Decl::Factory(binding) => Some(Export::Factory(binding.clone())),
-            Decl::Function(id) => self.returns.get(id).cloned().map(Export::Factory),
+            Decl::ObjectFactory(ret) => Some(Export::ObjectFactory(ret.clone())),
+            Decl::Function(id) => self.function_export(*id),
             _ => None,
         }
     }
@@ -2248,7 +2891,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
             return self.export_of_name(self.text(value));
         }
         if FUNCTION_KINDS.contains(&value.kind()) {
-            return self.returns.get(&value.id()).cloned().map(Export::Factory);
+            return self.function_export(value.id());
         }
         self.value_binding(value).map(Export::Value)
     }
@@ -2285,12 +2928,7 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                     }
                 }
                 _ => {
-                    let export = self
-                        .returns
-                        .get(&declaration.id())
-                        .cloned()
-                        .map(Export::Factory);
-                    if let Some(export) = export {
+                    if let Some(export) = self.function_export(declaration.id()) {
                         if let Some(name) = declaration.child_by_field_name("name") {
                             out.insert(self.text(name).to_owned(), export.clone());
                         }
@@ -2891,10 +3529,21 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
     /// `call(...).catch(cb)` resolves to the call's result when it succeeds,
     /// so reads go on past the `.catch`.
     fn response_fields(&self, call: Node<'t>) -> Vec<FieldUse> {
+        self.call_response_fields(call, false)
+    }
+
+    /// Like [`Self::response_fields`]; when `require_promise_unwrap` is true
+    /// (for a call whose return type is `Promise<T>`), reads are recorded only
+    /// when the promise is unwrapped via `await` or `.then(cb)`.
+    fn call_response_fields(&self, call: Node<'t>, require_promise_unwrap: bool) -> Vec<FieldUse> {
         let mut out = Vec::new();
         let mut expr = call;
+        let mut saw_await = false;
         while let Some(parent) = self.parent(expr) {
             if TRANSPARENT.contains(&parent.kind()) {
+                if parent.kind() == "await_expression" {
+                    saw_await = true;
+                }
                 expr = parent;
             } else if parent.kind() == "member_expression"
                 && is_field(parent, "object", expr)
@@ -2926,6 +3575,9 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
                 }
                 return out;
             }
+        }
+        if require_promise_unwrap && !saw_await {
+            return out;
         }
         self.follow_value(expr, &FieldPath::root(), &mut out, 0);
         out
@@ -3005,9 +3657,9 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         }
     }
 
-    /// A function this file declares returns a value with shape `base`
-    /// (`return stripe.subscriptions.retrieve(id)`): follow it from each
-    /// call of that function by name in this file.
+    /// A function or class method this file declares returns a value with shape
+    /// `base` (`return stripe.subscriptions.retrieve(id)`): follow it from each
+    /// call of that function (or `this.<method>()` inside its class).
     fn follow_returned(
         &self,
         function: Node<'t>,
@@ -3018,17 +3670,41 @@ impl<'a, 't, 'o> Js<'a, 't, 'o> {
         if depth > MAX_ALIAS_DEPTH || !self.functions.contains_key(&function.id()) {
             return;
         }
-        let mut stack = vec![self.root];
+        let method_target = if function.kind() == "method_definition" && !is_getter(function) {
+            let body = self.parent(function).filter(|p| p.kind() == "class_body");
+            let name = function.child_by_field_name("name").map(|n| self.text(n));
+            body.zip(name)
+        } else {
+            None
+        };
+        let search_root = method_target.map_or(self.root, |(body, _)| body);
+        let mut stack = vec![search_root];
         while let Some(node) = stack.pop() {
             if !self.step(1) {
                 return;
             }
             if node.kind() == "call_expression"
                 && let Some(callee) = node.child_by_field_name("function")
-                && callee.kind() == "identifier"
-                && self.lookup(self.text(callee), node) == Some(&Decl::Function(function.id()))
             {
-                self.follow_value(node, base, out, depth);
+                let matches = if let Some((body, method_name)) = method_target {
+                    let callee = unwrap_expr(callee);
+                    callee.kind() == "member_expression"
+                        && callee
+                            .child_by_field_name("object")
+                            .map(unwrap_expr)
+                            .is_some_and(|o| o.kind() == "this")
+                        && callee
+                            .child_by_field_name("property")
+                            .is_some_and(|p| self.text(p) == method_name)
+                        && self.enclosing_class_body(node).map(|b| b.id()) == Some(body.id())
+                } else {
+                    callee.kind() == "identifier"
+                        && self.lookup(self.text(callee), node)
+                            == Some(&Decl::Function(function.id()))
+                };
+                if matches {
+                    self.follow_value(node, base, out, depth);
+                }
             }
             stack.extend(named_children(node));
         }
@@ -4203,8 +4879,88 @@ fn enclosing_scope<'t>(tree: &Tree<'t>, node: Node<'t>) -> Node<'t> {
     current
 }
 
-/// The element type of an array type: `Stripe.Invoice[]`,
-/// `readonly Stripe.Invoice[]`, `Array<Stripe.Invoice>`.
+/// True when a `method_definition` is a JS/TS getter (`get stripe() { ... }`).
+fn is_getter(node: Node<'_>) -> bool {
+    (0..node.child_count())
+        .filter_map(|i| node.child(i))
+        .any(|c| !c.is_named() && c.kind() == "get")
+}
+
+/// Merge two SDK bindings that represent alternative branches of the same
+/// expression (`cond ? a : b`, `a ?? b`, multiple `return` statements).
+fn merge_bindings(a: Binding, b: &Binding) -> Option<Binding> {
+    (a.handle == b.handle && a.prefix == b.prefix).then_some(Binding {
+        name_only: a.name_only || b.name_only,
+        ..a
+    })
+}
+
+/// Strip `| null | undefined` from a union type; returns `Some(ty)` only when
+/// exactly one non-nullish branch remains.
+fn single_non_nullish_type(text: &str) -> Option<&str> {
+    let mut parts = split_top_level(text, '|')
+        .into_iter()
+        .filter(|p| !matches!(*p, "" | "null" | "undefined"));
+    let first = parts.next()?;
+    parts.next().is_none().then_some(first)
+}
+
+/// Generic types whose first argument's fields a read can still reach.
+const KEEPS_FIELDS: [&str; 6] = [
+    "Omit",
+    "Pick",
+    "Partial",
+    "Required",
+    "Readonly",
+    "NonNullable",
+];
+
+/// The one member of an intersection that is not an object literal type:
+/// `Stripe.Subscription & { team: Team }` → `Stripe.Subscription`. A type
+/// that is no intersection is itself.
+fn intersection_base(ty: &str) -> Option<&str> {
+    let mut named = split_top_level(ty, '&')
+        .into_iter()
+        .filter(|p| !p.starts_with('{'));
+    let base = named.next()?;
+    named.next().is_none().then_some(base)
+}
+
+/// `Name<A, B>` → (`Name`, [`A`, `B`]).
+fn generic_args(ty: &str) -> Option<(&str, Vec<&str>)> {
+    let (name, rest) = ty.split_once('<')?;
+    let inner = rest.strip_suffix('>')?;
+    let name = name.trim();
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    plain.then(|| (name, split_top_level(inner, ',')))
+}
+
+/// `text` split at `sep` outside brackets and quotes, each part trimmed.
+fn split_top_level(text: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start, mut quote, mut prev) = (0i32, 0, None, ' ');
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '<' | '(' | '[' | '{') => depth += 1,
+            (None, '>') if prev == '=' => {}
+            (None, '>' | ')' | ']' | '}') => depth -= 1,
+            (None, c) if c == sep && depth == 0 => {
+                parts.push(text[start..i].trim());
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
 fn array_element(ty: &str) -> (&str, bool) {
     let ty = ty.strip_prefix("readonly ").map_or(ty, str::trim);
     if let Some(inner) = ty.strip_suffix("[]") {
@@ -4435,5 +5191,93 @@ await client.connect();
             &OperationIndex::new(),
         );
         assert!(redis_usages.is_empty(), "{redis_usages:?}");
+    }
+
+    #[test]
+    fn supabase_unscanned_import_await_member_and_require_create_client() {
+        // Non-local packages and config/url/key/options constants are NOT Supabase clients.
+        let ignored = r"
+import { createServerClient } from 'third-party-pkg';
+import { supabaseClient } from 'mock-supabase-helper';
+import { supabaseConfig, supabaseUrl, supabaseKey, supabaseOptions } from '@/lib/supabase';
+export async function noop() {
+  const c = createServerClient();
+  await c.from('t').select('*');
+  await supabaseClient.from('t').select('*');
+  supabaseConfig.from('t').select('*');
+  supabaseUrl.from('t').select('*');
+  supabaseKey.from('t').select('*');
+  supabaseOptions.from('t').select('*');
+}
+";
+        let ignored_usages = crate::detect(
+            Language::TypeScript,
+            "src/noop.ts",
+            ignored,
+            &OperationIndex::new(),
+        );
+        assert!(ignored_usages.is_empty(), "{ignored_usages:?}");
+
+        // `(await createClient()).from(...)` unwraps await_expression inside members().
+        let awaited = r"
+import { createClient } from '@/utils/supabase/server';
+export async function load() {
+  await (await createClient()).from('orders').select('*');
+  await (await createClient()).auth.getUser();
+}
+";
+        let awaited_usages = crate::detect(
+            Language::TypeScript,
+            "app/orders/page.ts",
+            awaited,
+            &OperationIndex::new(),
+        );
+        let awaited_paths: Vec<(UsageKind, &str)> = awaited_usages
+            .iter()
+            .map(|u| (u.kind, u.sdk_path.as_str()))
+            .collect();
+        assert_eq!(
+            awaited_paths,
+            vec![
+                (UsageKind::Call, "from.orders.select"),
+                (UsageKind::Call, "auth.getUser"),
+            ]
+        );
+
+        // `require(spec).createClient(...)` works for `@supabase/supabase-js` and ignores `redis`.
+        let cjs = r"
+const sb = require('@supabase/supabase-js').createClient(url, key);
+const r = require('redis').createClient();
+async function run() {
+  await sb.from('items').select('*');
+  await require('@supabase/supabase-js').createClient(url, key).from('logs').insert({ ok: true });
+  await r.connect();
+}
+";
+        let cjs_usages = crate::detect(
+            Language::JavaScript,
+            "scripts/sync.cjs",
+            cjs,
+            &OperationIndex::new(),
+        );
+        let cjs_paths: Vec<(UsageKind, &str)> = cjs_usages
+            .iter()
+            .map(|u| (u.kind, u.sdk_path.as_str()))
+            .collect();
+        assert_eq!(
+            cjs_paths,
+            vec![
+                (
+                    UsageKind::ClientInit,
+                    "require('@supabase/supabase-js').createClient"
+                ),
+                (UsageKind::Call, "from.items.select"),
+                (
+                    UsageKind::ClientInit,
+                    "require('@supabase/supabase-js').createClient"
+                ),
+                (UsageKind::Call, "from.logs.insert"),
+            ]
+        );
     }
 }

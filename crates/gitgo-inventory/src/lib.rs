@@ -9,6 +9,7 @@ pub mod lockfile;
 pub mod manifest;
 pub mod scan;
 pub mod vendors;
+pub mod version;
 
 pub use config::RepoConfig;
 pub use ecosystem::{

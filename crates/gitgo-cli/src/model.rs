@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
@@ -235,22 +235,16 @@ impl CurlModel {
             .spawn()
             .map_err(|e| ModelError::new(format!("could not run curl: {e}"), false))?;
         let config = self.curl_config(&body);
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| ModelError::new("curl has no stdin", false))?;
-        let writer = thread::spawn(move || {
-            let _ = stdin.write_all(config.as_bytes());
-        });
-        let mut stdout = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let _ = out.take(MAX_RESPONSE_BYTES + 16).read_to_end(&mut stdout);
-        }
-        let mut stderr = String::new();
-        if let Some(err) = child.stderr.take() {
-            let _ = err.take(4096).read_to_string(&mut stderr);
-        }
-        let _ = writer.join();
+        let (stdout, stderr) = drain_child_pipes(
+            stdin,
+            child.stdout.take(),
+            child.stderr.take(),
+            config.as_bytes(),
+        );
         let status = child
             .wait()
             .map_err(|e| ModelError::new(format!("curl: {e}"), false))?;
@@ -295,6 +289,35 @@ impl CurlModel {
             Provider::Openai => openai_answer(&value),
         }
     }
+}
+
+fn drain_child_pipes(
+    mut stdin: ChildStdin,
+    stdout_pipe: Option<ChildStdout>,
+    stderr_pipe: Option<ChildStderr>,
+    input: &[u8],
+) -> (Vec<u8>, String) {
+    thread::scope(|s| {
+        s.spawn(move || {
+            let _ = stdin.write_all(input);
+        });
+        let err_reader = s.spawn(move || {
+            let mut captured = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = (&mut err).take(4096).read_to_end(&mut captured);
+                // Keep draining any remaining stderr so a noisy child can never
+                // fill the OS pipe buffer (>64 KiB) and deadlock while writing stdout.
+                let _ = std::io::copy(&mut err, &mut std::io::sink());
+            }
+            String::from_utf8_lossy(&captured).into_owned()
+        });
+        let mut stdout = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(MAX_RESPONSE_BYTES + 16).read_to_end(&mut stdout);
+        }
+        let stderr = err_reader.join().unwrap_or_default();
+        (stdout, stderr)
+    })
 }
 
 fn anthropic_answer(value: &Value) -> Result<ModelAnswer, ModelError> {
@@ -661,5 +684,28 @@ mod tests {
         let request = request();
         let answer = block_on(Echo.complete(&request)).unwrap();
         assert_eq!(answer.text, "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_child_pipes_does_not_deadlock_on_large_stderr_before_stdout() {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'E' >&2; printf 'ok\\n200'",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /bin/sh");
+        let stdin = child.stdin.take().expect("stdin");
+        let (stdout, stderr) =
+            drain_child_pipes(stdin, child.stdout.take(), child.stderr.take(), b"");
+        let status = child.wait().expect("wait");
+        assert!(status.success(), "child exited with {status}");
+        assert_eq!(stdout, b"ok\n200");
+        assert_eq!(stderr.len(), 4096);
+        assert!(stderr.bytes().all(|b| b == b'E'));
     }
 }

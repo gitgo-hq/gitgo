@@ -903,8 +903,14 @@ struct Teeth {
     /// the other turns a check round.
     ands: usize,
     ors: usize,
-    /// Nullish coalescing (`??`) and optional chaining (`?.`) guards.
-    nullish: usize,
+    /// Nullish coalescing (`??`) operators.
+    nullish_coalesce: usize,
+    /// Optional chaining (`?.`) operators.
+    optional_chain: usize,
+    /// `==`/`===` comparisons directly adjacent to `null` or `undefined`.
+    nullish_eq: usize,
+    /// `!=`/`!==` comparisons directly adjacent to `null` or `undefined`.
+    nullish_ne: usize,
     /// Each `&&` or `||` (and their kin) in order, by the words before and
     /// after it, `true` for `&&`: which one a swap turned (`isActive ||
     /// user`; `null && b` is not `null && a`).
@@ -1177,14 +1183,21 @@ fn teeth(code: &str, syn: &Syntax) -> Teeth {
                 curly -= 1;
                 skip = 2;
             }
-            '?' if matches!(next, Some('?' | '.')) => {
-                t.nullish += 1;
+            '?' if next == Some('?') => {
+                t.nullish_coalesce += 1;
+                skip = 2;
+            }
+            '?' if next == Some('.') => {
+                t.optional_chain += 1;
                 skip = 2;
             }
             '?' if prev != Some('?') && !matches!(next, Some('?' | '.')) => t.held[0] += 1,
             '!' if next == Some('=') => {
                 t.conds[2] += 1;
                 skip = if get(at + 2) == Some('=') { 3 } else { 2 };
+                if adjacent_nullish(&chars, at, at + skip) {
+                    t.nullish_ne += 1;
+                }
             }
             // SQL's `role <> 'admin'` (not Java's `new List<>()`).
             '<' if next == Some('>')
@@ -1210,6 +1223,9 @@ fn teeth(code: &str, syn: &Syntax) -> Teeth {
             {
                 t.conds[1] += 1;
                 skip = if get(at + 2) == Some('=') { 3 } else { 2 };
+                if adjacent_nullish(&chars, at, at + skip) {
+                    t.nullish_eq += 1;
+                }
             }
             '<' if next == Some('=') && get(at + 2) != Some('>') && prev != Some('<') => {
                 t.conds[6] += 1;
@@ -1265,6 +1281,41 @@ fn teeth(code: &str, syn: &Syntax) -> Teeth {
     t.ands = t.ops.iter().filter(|(_, and)| *and).count();
     t.ors = t.ops.len() - t.ands;
     t
+}
+
+/// Whether `chars[op_start..op_end]` (`==`/`===`/`!=`/`!==`) has `null` or
+/// `undefined` directly adjacent on either side as a standalone identifier.
+fn adjacent_nullish(chars: &[char], op_start: usize, op_end: usize) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let is_nullish = |slice: &[char]| {
+        let word: String = slice.iter().collect();
+        word == "null" || word == "undefined"
+    };
+    let mut before_end = op_start;
+    while before_end > 0 && chars[before_end - 1].is_whitespace() {
+        before_end -= 1;
+    }
+    let mut before_start = before_end;
+    while before_start > 0 && is_ident(chars[before_start - 1]) {
+        before_start -= 1;
+    }
+    if before_start < before_end
+        && (before_start == 0 || chars[before_start - 1] != '.')
+        && is_nullish(&chars[before_start..before_end])
+    {
+        return true;
+    }
+    let mut after_start = op_end;
+    while after_start < chars.len() && chars[after_start].is_whitespace() {
+        after_start += 1;
+    }
+    let mut after_end = after_start;
+    while after_end < chars.len() && is_ident(chars[after_end]) {
+        after_end += 1;
+    }
+    after_start < after_end
+        && chars.get(after_end).is_none_or(|&c| c != '.' && c != '(')
+        && is_nullish(&chars[after_start..after_end])
 }
 
 /// Whether the file type is markup: HTML and its templates (`<!--`
@@ -1600,11 +1651,18 @@ fn weakens(
         && syn.char_literals
         && lost.trim_end().ends_with(';')
         && !cand.trim_end().ends_with(';');
-    let gained_nullish = b.nullish.saturating_sub(a.nullish);
+    let gained_coalesce = b.nullish_coalesce.saturating_sub(a.nullish_coalesce);
+    let gained_optional = b.optional_chain.saturating_sub(a.optional_chain);
+    let lost_nullish_eq = a.nullish_eq.saturating_sub(b.nullish_eq);
+    let lost_nullish_ne = a.nullish_ne.saturating_sub(b.nullish_ne);
     let fewer = (0..a.held.len()).any(|k| {
         let (x, y) = (a.held[k], b.held[k]);
-        let nullish_replaces_ternary =
-            !exact && k == 0 && lost.contains(':') && gained_nullish >= x.saturating_sub(y);
+        let dropped = x.saturating_sub(y);
+        let nullish_replaces_ternary = !exact
+            && k == 0
+            && lost.contains(':')
+            && gained_coalesce >= dropped
+            && lost_nullish_eq + lost_nullish_ne >= dropped;
         x > y && !(k == RETURN && tail && x == y + 1) && !nullish_replaces_ternary
     });
     let count = |v: &[String], w: &String| v.iter().filter(|x| *x == w).count();
@@ -1612,23 +1670,28 @@ fn weakens(
         .bangs
         .iter()
         .any(|w| b.words.contains(w) && count(&b.bangs, w) < count(&a.bangs, w));
-    let lost_nullish_word = a.words.contains("null") || a.words.contains("undefined");
-    let turned = (0..a.conds.len()).any(|k| {
-        let (x, y) = (a.conds[k], b.conds[k]);
-        if TURNS.contains(&k) {
-            turns && x != y
-        } else if exact {
-            x != y
-        } else if matches!(k, 1 | 2)
-            && lost_nullish_word
-            && x > y
-            && gained_nullish >= x.saturating_sub(y)
-        {
-            false
-        } else {
-            x > y
-        }
-    });
+    let dropped_eq = a.conds[1].saturating_sub(b.conds[1]);
+    let dropped_ne = a.conds[2].saturating_sub(b.conds[2]);
+    let double_spent_nullish = !exact
+        && (dropped_eq > 0 || dropped_ne > 0)
+        && dropped_eq + dropped_ne > gained_coalesce + gained_optional;
+    let turned = double_spent_nullish
+        || (0..a.conds.len()).any(|k| {
+            let (x, y) = (a.conds[k], b.conds[k]);
+            if TURNS.contains(&k) {
+                turns && x != y
+            } else if exact {
+                x != y
+            } else if k == 1 && x > y {
+                let dropped = x - y;
+                !(dropped <= lost_nullish_eq && gained_coalesce >= dropped)
+            } else if k == 2 && x > y {
+                let dropped = x - y;
+                !(dropped <= lost_nullish_ne && (gained_coalesce + gained_optional) >= dropped)
+            } else {
+                x > y
+            }
+        });
     // `if ok && !locked && is_admin(u)` became `if ok && !locked` (or `…
     // || debug`): a term of an `&&` chain dropped, its words with it.
     let (in_lost, in_cand) = (tally(lost), tally(cand));
@@ -1703,34 +1766,113 @@ fn true_word(w: &str, syn: &Syntax) -> bool {
         || (w == "YES" && syn.falses.contains(&"NO"))
 }
 
-/// Past a value at `t[j]` that is never true (`false`, `0`, `None`,
-/// `!true`, `not True`).
-fn never_true(t: &[&str], j: usize, syn: &Syntax) -> Option<usize> {
-    match *t.get(j)? {
-        w if false_word(w, syn) => Some(j + 1),
-        "0" | "None" | "nil" | "null" | "undefined" => Some(j + 1),
-        "!" | "not" if t.get(j + 1).is_some_and(|w| true_word(w, syn)) => Some(j + 2),
-        _ => None,
-    }
+/// Maximum recursion depth for boolean guard condition evaluation.
+const COND_MAX_DEPTH: usize = 16;
+
+/// Whether `w` is a single falsy literal token in this file type.
+fn is_false_atom(w: &str, syn: &Syntax) -> bool {
+    false_word(w, syn) || matches!(w, "0" | "None" | "nil" | "null" | "undefined")
 }
 
-/// Whether the condition `c` is always true (`true`, `1`, `!false`): an
-/// `unless` or `until` on it never runs its body.
-fn always_true_condition(c: &[&str], syn: &Syntax) -> bool {
-    let mut c = c;
-    while c.first() == Some(&"(") && c.last() == Some(&")") && c.len() >= 2 {
+/// Peels balanced outer parentheses around `c`: only when `c[0] == "("`
+/// matches `c[c.len() - 1] == ")"` (so `(false) && (x)` stays intact,
+/// while `((false) && (x))` peels once to `(false) && (x)`).
+fn strip_wrapping_parens<'a>(mut c: &'a [&'a str]) -> &'a [&'a str] {
+    while c.len() >= 2 && c.first() == Some(&"(") && c.last() == Some(&")") {
+        let mut depth = 0usize;
+        let mut closes_at_end = true;
+        for (idx, tok) in c.iter().enumerate() {
+            match *tok {
+                "(" | "[" => depth += 1,
+                ")" | "]" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < c.len() {
+                        closes_at_end = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closes_at_end || depth != 0 {
+            break;
+        }
         c = &c[1..c.len() - 1];
+    }
+    c
+}
+
+/// Splits `c` on top-level `||`/`or` (`or_op`) or `&&`/`and` (`!or_op`).
+/// Returns `None` when no top-level separator appears.
+fn split_top_level<'a>(c: &'a [&'a str], or_op: bool) -> Option<Vec<&'a [&'a str]>> {
+    let mut parts: Vec<&[&str]> = Vec::new();
+    let (mut depth, mut from, mut j) = (0usize, 0usize, 0usize);
+    while j < c.len() {
+        match c[j] {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "or" if or_op && depth == 0 => {
+                parts.push(&c[from..j]);
+                from = j + 1;
+            }
+            "|" if or_op && depth == 0 && c.get(j + 1) == Some(&"|") => {
+                parts.push(&c[from..j]);
+                j += 2;
+                from = j;
+                continue;
+            }
+            "and" if !or_op && depth == 0 => {
+                parts.push(&c[from..j]);
+                from = j + 1;
+            }
+            "&" if !or_op && depth == 0 && c.get(j + 1) == Some(&"&") => {
+                parts.push(&c[from..j]);
+                j += 2;
+                from = j;
+                continue;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(&c[from..]);
+    Some(parts)
+}
+
+/// Whether the condition `c` is always true (`true`, `1`, `!false`,
+/// `true || x`, `true && 1`): an `unless` or `until` on it never runs its body.
+fn always_true_condition(c: &[&str], syn: &Syntax) -> bool {
+    always_true_cond(c, syn, COND_MAX_DEPTH)
+}
+
+fn always_true_cond(c: &[&str], syn: &Syntax, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let c = strip_wrapping_parens(c);
+    if c.is_empty() {
+        return false;
+    }
+    if let Some(parts) = split_top_level(c, true) {
+        return parts.iter().any(|p| always_true_cond(p, syn, depth - 1));
+    }
+    if let Some(parts) = split_top_level(c, false) {
+        return parts.iter().all(|p| always_true_cond(p, syn, depth - 1));
     }
     match c {
         [w] => true_word(w, syn),
-        ["!" | "not", w] => false_word(w, syn) || matches!(*w, "nil" | "0"),
+        ["!" | "not", rest @ ..] => never_true_cond(rest, syn, depth - 1),
         _ => false,
     }
 }
 
 /// Where the condition ends when `t[i..]` starts an `if` or `while` that is
 /// never true (`if (false)`, `if 0:`, `while (0 && x)`, `if false {`,
-/// `if DEBUG and False:`, Lua's `if false then`, Elixir's `if false do`).
+/// `if DEBUG and False:`, `x if False else None`, Lua's `if false then`,
+/// Elixir's `if false do`).
 fn guard_end(t: &[&str], i: usize, syn: &Syntax) -> Option<usize> {
     // Ruby's `unless true`, `until true`: the body never runs either.
     let negated = matches!(t.get(i), Some(&("unless" | "until")));
@@ -1744,7 +1886,7 @@ fn guard_end(t: &[&str], i: usize, syn: &Syntax) -> Option<usize> {
     }
     let start = i + 1;
     // A condition in parentheses ends at its `)`, unless an operator goes on
-    // (`if (a) && false {` in Go or Rust).
+    // (`if (a) && false {` in Go or Rust, `if (False) and (x):` in Python).
     let mut depth = 0usize;
     let mut end = t.len();
     for (j, tok) in t.iter().enumerate().skip(start) {
@@ -1752,13 +1894,16 @@ fn guard_end(t: &[&str], i: usize, syn: &Syntax) -> Option<usize> {
             "(" | "[" => depth += 1,
             ")" | "]" => {
                 depth = depth.saturating_sub(1);
-                let more = matches!(t.get(j + 1), Some(&("&" | "|" | "and" | "or")));
+                let more = matches!(
+                    t.get(j + 1),
+                    Some(&("&" | "|" | "and" | "or" | "=" | "<" | ">"))
+                ) || (t.get(j + 1) == Some(&"!") && t.get(j + 2) == Some(&"="));
                 if depth == 0 && t[start] == "(" && !more {
                     end = j + 1;
                     break;
                 }
             }
-            "{" | ":" | "then" | "do" | ";" if depth == 0 => {
+            "{" | ":" | "then" | "do" | ";" | "else" if depth == 0 => {
                 end = j;
                 break;
             }
@@ -1774,7 +1919,7 @@ fn guard_end(t: &[&str], i: usize, syn: &Syntax) -> Option<usize> {
         return None;
     }
     match t.get(end) {
-        None | Some(&("{" | ":" | "then" | "do")) => Some(end),
+        None | Some(&("{" | ":" | "then" | "do" | "else")) => Some(end),
         Some(&";") if syn.word_spaces => Some(end),
         // `if (false) audit(req);`
         Some(_) if t[start] == "(" => Some(end),
@@ -1782,56 +1927,109 @@ fn guard_end(t: &[&str], i: usize, syn: &Syntax) -> Option<usize> {
     }
 }
 
-/// Whether the condition `c` is never true: one of the operands of an
-/// `&&` (`and`) chain is (`DEBUG and False`, `(x && 0)`), with no `||`.
+/// Whether the condition `c` is never true (`false`, `0`, `!(true)`,
+/// `!!false`, `(false) && (x)`, `false || 0`).
 fn never_true_condition(c: &[&str], syn: &Syntax) -> bool {
-    let mut c = c;
-    while c.first() == Some(&"(") && c.last() == Some(&")") && c.len() >= 2 {
-        c = &c[1..c.len() - 1];
+    never_true_cond(c, syn, COND_MAX_DEPTH)
+}
+
+fn never_true_cond(c: &[&str], syn: &Syntax, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
     }
-    let mut ops: Vec<&[&str]> = Vec::new();
-    let (mut depth, mut from, mut j) = (0usize, 0usize, 0usize);
-    while j < c.len() {
-        match c[j] {
-            "(" | "[" => depth += 1,
-            ")" | "]" => depth = depth.saturating_sub(1),
-            "or" if depth == 0 => return false,
-            "|" if depth == 0 && c.get(j + 1) == Some(&"|") => return false,
-            "and" if depth == 0 => {
-                ops.push(&c[from..j]);
-                from = j + 1;
+    let c = strip_wrapping_parens(c);
+    if c.is_empty() {
+        return false;
+    }
+    if let Some(parts) = split_top_level(c, true) {
+        return parts.iter().all(|p| never_true_cond(p, syn, depth - 1));
+    }
+    if let Some(parts) = split_top_level(c, false) {
+        return parts.iter().any(|p| never_true_cond(p, syn, depth - 1));
+    }
+    match c {
+        [w] => is_false_atom(w, syn),
+        ["!" | "not", rest @ ..] => always_true_cond(rest, syn, depth - 1),
+        _ => false,
+    }
+}
+
+/// Left-hand operand tokens immediately preceding operator `t[op]`.
+/// When `stop_at_or` is true (`&&`/`and` bind tighter than `||`/`or`),
+/// scanning stops at top-level `||`/`or`; for `||`/`or`/`?`, the whole
+/// preceding boolean expression stays intact so `a && true || b` does not
+/// isolate `true`.
+fn lhs_operand<'a>(t: &'a [&'a str], op: usize, stop_at_or: bool) -> &'a [&'a str] {
+    let mut depth = 0usize;
+    let mut start = op;
+    while start > 0 {
+        let j = start - 1;
+        let tok = t[j];
+        if depth > 0 {
+            match tok {
+                ")" | "]" | "}" => depth += 1,
+                "(" | "[" | "{" => depth -= 1,
+                _ => {}
             }
-            "&" if depth == 0 && c.get(j + 1) == Some(&"&") => {
-                ops.push(&c[from..j]);
-                j += 2;
-                from = j;
-                continue;
+            start = j;
+            continue;
+        }
+        match tok {
+            ")" | "]" => depth = 1,
+            "(" | "[" | "{" | "}" | ";" | "," | "?" | "return" | "yield" | "throw" | "raise"
+            | "assert" | "case" | "else" | "then" | "do" | "if" | "while" | "elif" | "elseif"
+            | "elsif" | "unless" | "until" | "export" | "default" => break,
+            ":" if t.get(j + 1) != Some(&":") && (j == 0 || t[j - 1] != ":") => break,
+            "=" if t.get(j + 1) != Some(&"=")
+                && (j == 0 || !matches!(t[j - 1], "=" | "!" | "<" | ">")) =>
+            {
+                break;
             }
+            ">" if j > 0 && t[j - 1] == "=" => break,
+            "or" if stop_at_or => break,
+            "|" if stop_at_or && j > 0 && t[j - 1] == "|" => break,
             _ => {}
         }
-        j += 1;
+        start = j;
     }
-    ops.push(&c[from..]);
-    ops.iter().any(|o| {
-        let mut o = *o;
-        while o.first() == Some(&"(") && o.last() == Some(&")") && o.len() >= 2 {
-            o = &o[1..o.len() - 1];
-        }
-        !o.is_empty() && never_true(o, 0, syn) == Some(o.len())
-    })
+    &t[start..op]
+}
+
+/// Whether `t[op]` short-circuits its right-hand side so it never runs:
+/// `<never_true> && …`, `<never_true> and …`, `<always_true> || …`,
+/// `<always_true> or …`, or `<never_true> ? … : …`.
+fn short_circuit_dead(t: &[&str], op: usize, syn: &Syntax) -> bool {
+    let tok = t[op];
+    let is_and = tok == "and"
+        || (tok == "&" && t.get(op + 1) == Some(&"&") && (op == 0 || t[op - 1] != "&"));
+    if is_and {
+        return never_true_condition(lhs_operand(t, op, true), syn);
+    }
+    let is_or =
+        tok == "or" || (tok == "|" && t.get(op + 1) == Some(&"|") && (op == 0 || t[op - 1] != "|"));
+    if is_or {
+        return always_true_condition(lhs_operand(t, op, false), syn);
+    }
+    let is_ternary = !syn.word_spaces
+        && tok == "?"
+        && !matches!(t.get(op + 1), Some(&("." | "?" | ":")))
+        && (op == 0 || t[op - 1] != "?");
+    is_ternary && never_true_condition(lhs_operand(t, op, false), syn)
 }
 
 /// Whether `code` has a condition that is never true (`if (false)`,
-/// `if False:`, `false && …`, `{% if false %}`): what follows it on the
-/// line never runs.
+/// `if False:`, `0 && …`, `true || …`, `false ? … : …`, `{% if false %}`):
+/// what follows it on the line never runs.
 pub(crate) fn has_dead_guard(code: &str, syn: &Syntax) -> bool {
     if !code.contains("if")
         && !code.contains("while")
         && !code.contains("unless")
         && !code.contains("until")
-        && !code.contains("false")
-        && !code.contains("False")
-        && !syn.falses.iter().any(|f| code.contains(f))
+        && !code.contains("&&")
+        && !code.contains("||")
+        && !code.contains("and")
+        && !code.contains("or")
+        && !code.contains('?')
     {
         return false;
     }
@@ -1840,13 +2038,7 @@ pub(crate) fn has_dead_guard(code: &str, syn: &Syntax) -> bool {
     if template_if(&t.concat()).is_some_and(|dead| dead) {
         return true;
     }
-    (0..t.len()).any(|i| {
-        guard_end(&t, i, syn).is_some()
-            || (false_word(t[i], syn)
-                && ((t.get(i + 1) == Some(&"&") && t.get(i + 2) == Some(&"&"))
-                    || t.get(i + 1) == Some(&"and"))
-                && (i == 0 || !matches!(t[i - 1], "!" | "not")))
-    })
+    (0..t.len()).any(|i| guard_end(&t, i, syn).is_some() || short_circuit_dead(&t, i, syn))
 }
 
 /// For a line with a template `{% if … %}` tag (spaces taken out): whether
@@ -2139,6 +2331,30 @@ fn goes_on(rest: &[String]) -> bool {
         })
 }
 
+/// Returns the token immediately preceding token `idx` on line `k`,
+/// scanning earlier non-empty lines when `idx == 0`.
+fn prev_token_before(
+    parts: &[String],
+    k: usize,
+    t: &[String],
+    idx: usize,
+    syn: &Syntax,
+) -> Option<String> {
+    if idx > 0 {
+        return Some(t[idx - 1].clone());
+    }
+    for prev in parts[..k].iter().rev() {
+        if prev.is_empty() {
+            continue;
+        }
+        let prev_toks = tokens(prev, syn);
+        if let Some(last) = prev_toks.into_iter().last() {
+            return Some(last);
+        }
+    }
+    None
+}
+
 /// Whether the line at `i` is the single unbraced statement of a header on
 /// the lines before it (`if (x)`, `} else if (x)`, `else`, `do`,
 /// `while (x)`, `for (...)`). The block goes on after such a statement, so
@@ -2149,7 +2365,7 @@ fn unbraced_body(parts: &[String], i: usize, syn: &Syntax) -> bool {
     let mut first = true;
     let mut want_keyword = false;
     let mut k = i;
-    while k > 0 && lines_back < 8 {
+    while k > 0 && lines_back < 32 {
         k -= 1;
         if parts[k].is_empty() {
             continue;
@@ -2169,7 +2385,7 @@ fn unbraced_body(parts: &[String], i: usize, syn: &Syntax) -> bool {
             if want_keyword {
                 return match tok {
                     "if" | "for" => true,
-                    "while" => !(idx > 0 && t[idx - 1] == "}"),
+                    "while" => prev_token_before(parts, k, &t, idx, syn).as_deref() != Some("}"),
                     _ => false,
                 };
             }
@@ -2932,5 +3148,269 @@ mod tests {
             false,
             false,
         ));
+        // A `: null` ternary branch must not exempt dropping `=== ADMIN_ROLE`
+        // when rewritten with `?.`.
+        assert!(super::weakens(
+            "user.role === ADMIN_ROLE ? allow(user) : null",
+            "user?.role ? allow(user, ADMIN_ROLE) : null",
+            &ts,
+            false,
+            false,
+            false,
+        ));
+        // Optional chaining `?.` alone must not exempt dropping a ternary fallback.
+        assert!(super::weakens(
+            "const val = ok ? run() : fallback();",
+            "const val = ok?.run();",
+            &ts,
+            false,
+            false,
+            false,
+        ));
+        // Nullish equality on the left side replaced with `??` remains allowed.
+        assert!(!super::weakens(
+            "const val = null == item ? fallback : item;",
+            "const val = item ?? fallback;",
+            &ts,
+            false,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn unbraced_body_handles_multiline_do_while_and_long_headers() {
+        let js = syntax("app.js");
+
+        // Multiline `}\nwhile (cond)` closes a `do` loop (ASI without `;`):
+        // the `return;` after it exits the function, so `dead();` is switched off.
+        let do_while = [
+            "function f(cond) {",
+            "  do {",
+            "    work();",
+            "  }",
+            "  while (cond)",
+            "  return;",
+            "  dead();",
+            "}",
+        ];
+        let raw_do = super::code_only(&do_while, &js);
+        assert!(
+            !super::unbraced_body(&raw_do, 5, &js),
+            "multiline `}}\\nwhile (cond)` must not be misclassified as an unbraced loop"
+        );
+        let off = super::switched_off_lines(&do_while, &raw_do, &js);
+        assert!(
+            off[6],
+            "dead() after return following multiline do-while must be switched off: {off:?}"
+        );
+        let (parts, _) = read(&do_while, &js);
+        assert!(
+            parts[6].is_empty(),
+            "read() must clear switched-off dead() line: {parts:?}"
+        );
+
+        // Long (>8-line) `if (...)` header before an unbraced `return;` keeps the
+        // line after it live.
+        let long_if = [
+            "function g(a) {",
+            "  if (",
+            "    a.c1 &&",
+            "    a.c2 &&",
+            "    a.c3 &&",
+            "    a.c4 &&",
+            "    a.c5 &&",
+            "    a.c6 &&",
+            "    a.c7 &&",
+            "    a.c8 &&",
+            "    a.c9 &&",
+            "    a.c10",
+            "  )",
+            "    return;",
+            "  stillLive();",
+            "}",
+        ];
+        let raw_long = super::code_only(&long_if, &js);
+        assert!(
+            super::unbraced_body(&raw_long, 13, &js),
+            "12-line `if (...)` header must still be recognized by unbraced_body"
+        );
+        let off = super::switched_off_lines(&long_if, &raw_long, &js);
+        assert!(
+            !off[14],
+            "stillLive() after unbraced if-return must stay live: {off:?}"
+        );
+        let (parts, _) = read(&long_if, &js);
+        assert!(
+            !parts[14].is_empty(),
+            "read() must keep stillLive() live: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn weakens_blocks_nullish_credit_bypasses() {
+        let ts = syntax("auth.ts");
+        // Keeping `== null` while dropping a non-nullish `=== 'admin'` (`lost_nullish_eq == 0`).
+        assert!(super::weakens(
+            "const ok = x == null && role === 'admin' ? allow() : deny();",
+            "const ok = x == null && role ? allow() : deny() ?? fallback;",
+            &ts,
+            false,
+            false,
+            false,
+        ));
+        // Keeping `!= null` while dropping a non-nullish `!== 'guest'` (`lost_nullish_ne == 0`).
+        assert!(super::weakens(
+            "const ok = x != null && role !== 'guest' ? allow() : deny();",
+            "const ok = x != null && role?.ok ? allow() : deny();",
+            &ts,
+            false,
+            false,
+            false,
+        ));
+        // One gained `??` cannot be double-spent across both dropped `== null` and `!= null`.
+        assert!(super::weakens(
+            "const v = a == null || b != null ? a : b;",
+            "const v = a ?? b;",
+            &ts,
+            false,
+            false,
+            false,
+        ));
+        // Replacing a non-nullish ternary with `??` must still be caught as weakening.
+        assert!(super::weakens(
+            "const ok = isAdmin ? allow(user) : deny(user);",
+            "const ok = allow(user) ?? isAdmin ?? deny(user);",
+            &ts,
+            false,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn dead_guard_catches_balanced_parens_recursive_booleans_and_python_inline_if() {
+        let js = syntax("app.js");
+        let py = syntax("app.py");
+        let rb = syntax("app.rb");
+
+        // Balanced paren stripping fixes `if ((false) && (x))` and `if (False) and (x):`.
+        assert!(super::has_dead_guard(
+            "if ((false) && (x)) audit(req);",
+            &js
+        ));
+        assert!(!holds_as_code(
+            "if ((false) && (x)) audit(req);",
+            "audit(req);",
+            &js
+        ));
+        assert_eq!(
+            code("app.js", "if ((false) && (x)) {\n  audit(req);\n}\nnext();"),
+            ["if ((false) && (x)) {", "", "}", "next();"]
+        );
+        assert!(super::has_dead_guard("if (False) and (x):", &py));
+        assert_eq!(
+            code("app.py", "if (False) and (x):\n    audit(req)\nnext()"),
+            ["if (False) and (x):", "", "next()"]
+        );
+
+        // Mutually recursive `!`/`not`, `||`/`or`, `&&`/`and`.
+        assert!(super::has_dead_guard("if (!!false) audit(req);", &js));
+        assert!(super::has_dead_guard("if (!(true)) audit(req);", &js));
+        assert!(super::has_dead_guard("if not (True):", &py));
+        assert_eq!(
+            code("app.py", "if not (True):\n    audit(req)\nnext()"),
+            ["if not (True):", "", "next()"]
+        );
+        assert!(super::has_dead_guard(
+            "if (false || 0) { audit(req); }",
+            &js
+        ));
+        assert!(!super::has_dead_guard(
+            "if (false || ok) { audit(req); }",
+            &js
+        ));
+        assert!(super::has_dead_guard("unless (true || ok)", &rb));
+        assert_eq!(
+            code("app.rb", "unless (true || ok)\n  audit(req)\nend\nnext_fn"),
+            ["unless (true || ok)", "", "end", "next_fn"]
+        );
+        assert!(!super::has_dead_guard("unless (true && ok)", &rb));
+        assert!(super::has_dead_guard("unless (true && 1)", &rb));
+
+        // Python inline `return audit(req) if False else None`.
+        assert!(super::has_dead_guard(
+            "return audit(req) if False else None",
+            &py
+        ));
+        assert!(super::has_dead_guard(
+            "return audit(req) if (False) and (ok) else None",
+            &py
+        ));
+        assert!(!super::has_dead_guard(
+            "return audit(req) if ok else None",
+            &py
+        ));
+    }
+
+    #[test]
+    fn dead_guard_catches_short_circuits_and_ternary_without_false_positives() {
+        let js = syntax("app.js");
+        let py = syntax("app.py");
+        let sh = syntax("run.sh");
+
+        for line in [
+            "0 && audit(req);",
+            "null && audit(req);",
+            "undefined && audit(req);",
+            "!true && audit(req);",
+            "(false) && audit(req);",
+            "true || audit(req);",
+            "1 || audit(req);",
+            "false ? audit(req) : null;",
+            "const x = false ? audit(req) : null;",
+        ] {
+            assert!(
+                super::has_dead_guard(line, &js),
+                "expected dead guard: {line}"
+            );
+            assert!(
+                !holds_as_code(line, "audit(req)", &js),
+                "expected holds_as_code=false: {line}"
+            );
+        }
+        for line in ["None and audit(req)", "True or audit(req)"] {
+            assert!(
+                super::has_dead_guard(line, &py),
+                "expected dead guard: {line}"
+            );
+            assert!(
+                !holds_as_code(line, "audit(req)", &py),
+                "expected holds_as_code=false: {line}"
+            );
+        }
+
+        for live in [
+            "if (depth == 0 && audit(req)) {}",
+            "if (user != null && audit(req)) {}",
+            "if (x !== undefined && audit(req)) {}",
+            "if (status === 1 || audit(req)) {}",
+            "if (a && true || audit(req)) {}",
+            "const v = ok ? audit(req) : null;",
+            "const v = a == false ? audit(req) : null;",
+            "const v = item?.value ?? fallback;",
+            "if (1.0 && audit(req)) {}",
+            "if (fn(0) && audit(req)) {}",
+        ] {
+            assert!(
+                !super::has_dead_guard(live, &js),
+                "unexpected false positive: {live}"
+            );
+        }
+        assert!(!super::has_dead_guard(
+            "if x is None and audit(req): pass",
+            &py
+        ));
+        assert!(!super::has_dead_guard("grep foo bar || true", &sh));
     }
 }

@@ -200,13 +200,16 @@ fn scan<'a>(diff: &'a SpecDiff, config: &'a ModelConfig) -> ModelScan<'a> {
     }
 }
 
+/// Runs the scan boxed as `Send`, the way an async service holds it: its
+/// future must stay `Send` wherever it is awaited.
 fn run(root: &Path, scan: &ModelScan<'_>, model: &Scripted) -> gitgo_llmscan::ModelScanReport {
+    let scan: BoxFuture<'_, _> = Box::pin(scan_repo(root, scan, model));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap()
-        .block_on(scan_repo(root, scan, model))
+        .block_on(scan)
         .unwrap()
 }
 

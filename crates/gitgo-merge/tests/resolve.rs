@@ -1033,3 +1033,143 @@ fn finish_accepts_combined_single_line_resolution_and_rejects_silent_drops() {
         report.branches
     );
 }
+
+/// The real `utils/supabase/admin.ts` shape: an unbraced `throw` sits right
+/// before the conflicted mapping. The lines after it are live code, so the
+/// combined resolution must pass `resolve::finish` without `--accept-drops`,
+/// replacement and keep-branch resolutions are refused as `side: "main"` loss,
+/// and taking `main`'s side succeeds while reporting non-blocking
+/// `side: "branch"` loss.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end multi-scenario conflict resolution drop-refusal integration test"
+)]
+fn finish_combines_lines_after_unbraced_throw_and_refuses_drops() {
+    let mut t = seeded();
+    let prefix = "export function toSubRow(subscription: Stripe.Subscription, noCustomerError: boolean) {\n  if (noCustomerError)\n    throw new Error('no customer');\n  return {\n";
+    let suffix = "  };\n}\n";
+    let body = |start: &str, end: &str| {
+        format!(
+            "{prefix}    current_period_start: toDateTime({start}).toISOString(),\n    current_period_end: toDateTime({end}).toISOString(),\n{suffix}"
+        )
+    };
+    t.write(
+        "utils/supabase/admin.ts",
+        &body(
+            "subscription.current_period_start",
+            "subscription.current_period_end",
+        ),
+    );
+    t.commit("base subscription mapping");
+
+    t.branch("feat/throw-fallback");
+    t.write(
+        "utils/supabase/admin.ts",
+        &body(
+            "subscription.current_period_start ?? subscription.created",
+            "subscription.current_period_end ?? subscription.created",
+        ),
+    );
+    t.commit("branch: fallback to subscription.created");
+    t.branch("feat/throw-fallback-main");
+
+    t.checkout("main");
+    t.write(
+        "utils/supabase/admin.ts",
+        &body(
+            "subscription.items.data[0].current_period_start",
+            "subscription.items.data[0].current_period_end",
+        ),
+    );
+    t.commit("main: Stripe items.data[0] period fields");
+
+    let j = match resolve::prepare(&t.repo(), &policy(), "feat/throw-fallback", "test", false)
+        .unwrap()
+    {
+        Prepared::Job { job } => *job,
+        other => panic!("{other:?}"),
+    };
+    let path = j.work_dir().join("utils/supabase/admin.ts");
+    let finish = || {
+        resolve::finish(
+            &t.repo(),
+            &policy(),
+            "feat/throw-fallback",
+            &FinishOptions::default(),
+        )
+    };
+
+    // Replacing main's `current_period_start` with `current_period_end` drops
+    // main's field: refused.
+    std::fs::write(
+        &path,
+        body(
+            "subscription.items.data[0].current_period_end ?? subscription.created",
+            "subscription.items.data[0].current_period_end ?? subscription.created",
+        ),
+    )
+    .unwrap();
+    let msg = conflict_text(finish().unwrap_err());
+    assert!(msg.contains("drops work from main"), "{msg}");
+
+    // Keep-branch: main's items.data[0] is lost -> refused.
+    std::fs::write(
+        &path,
+        body(
+            "subscription.current_period_start ?? subscription.created",
+            "subscription.current_period_end ?? subscription.created",
+        ),
+    )
+    .unwrap();
+    let msg = conflict_text(finish().unwrap_err());
+    assert!(msg.contains("drops work from main"), "{msg}");
+
+    // Combined resolution passes without `--accept-drops` and loses nothing.
+    std::fs::write(
+        &path,
+        body(
+            "subscription.items.data[0].current_period_start ?? subscription.created",
+            "subscription.items.data[0].current_period_end ?? subscription.created",
+        ),
+    )
+    .unwrap();
+    let done = finish().expect("combined resolution must pass without accept_drops");
+    assert!(done.lost.is_empty(), "unexpected lost: {:?}", done.lost);
+
+    // Keep-target: taking main's lines reports branch fallback loss (not blocking).
+    let Prepared::Job { job: j2 } = resolve::prepare(
+        &t.repo(),
+        &policy(),
+        "feat/throw-fallback-main",
+        "test",
+        false,
+    )
+    .unwrap() else {
+        panic!("expected job");
+    };
+    std::fs::write(
+        j2.work_dir().join("utils/supabase/admin.ts"),
+        body(
+            "subscription.items.data[0].current_period_start",
+            "subscription.items.data[0].current_period_end",
+        ),
+    )
+    .unwrap();
+    let done_main = resolve::finish(
+        &t.repo(),
+        &policy(),
+        "feat/throw-fallback-main",
+        &FinishOptions::default(),
+    )
+    .expect("taking main's side reports branch loss rather than refusing");
+    assert!(
+        done_main
+            .lost
+            .iter()
+            .any(|l| l.side == "branch"
+                && l.sample.iter().any(|s| s.contains("subscription.created"))),
+        "{:?}",
+        done_main.lost
+    );
+}

@@ -4,10 +4,65 @@ use std::collections::HashSet;
 
 use crate::{Finding, Severity};
 
+/// Repository-specific SQL migration settings for [`scan_content_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InfraScanOptions {
+    /// Additional directory names or relative prefixes (besides `migrations`)
+    /// whose `.sql` files are checked as schema migrations.
+    pub migration_dirs: Vec<String>,
+    /// Additional SQL helper functions (matched case-insensitively as
+    /// `SELECT <helper>('table')`) recognized as enabling row-level security.
+    pub rls_helpers: Vec<String>,
+}
+
+fn matches_dir_segment(lower_path: &str, dir: &str) -> bool {
+    lower_path
+        .strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+        || lower_path.contains(&format!("/{dir}/"))
+}
+
+/// Normalize a configured migration directory path by splitting on `/`,
+/// stripping leading `.` segments, rejecting `..` or dot-only segments,
+/// collapsing empty segments, and rejoining with `/`.
+fn normalize_migration_dir(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let mut segments: Vec<String> = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.bytes().all(|b| b == b'.') {
+            return None;
+        }
+        segments.push(seg.to_ascii_lowercase());
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
+fn is_migration_path(lower_path: &str, extra_dirs: &[String]) -> bool {
+    if matches_dir_segment(lower_path, "migrations") {
+        return true;
+    }
+    extra_dirs.iter().any(|raw| {
+        normalize_migration_dir(raw).is_some_and(|norm| matches_dir_segment(lower_path, &norm))
+    })
+}
+
 /// Scan SQL migrations and infrastructure config files (`Dockerfile`,
 /// `Containerfile`, `*.service`, `Caddyfile`, `*.nft`) for operational and
 /// security hazards.
 pub fn scan_content(path: &str, content: &str) -> Vec<Finding> {
+    scan_content_with_options(path, content, &InfraScanOptions::default())
+}
+
+/// Scan SQL migrations and infrastructure config files using custom
+/// [`InfraScanOptions`].
+pub fn scan_content_with_options(
+    path: &str,
+    content: &str,
+    options: &InfraScanOptions,
+) -> Vec<Finding> {
     let norm = path.replace('\\', "/");
     let lower_path = norm.to_ascii_lowercase();
     let base = norm.rsplit('/').next().unwrap_or(&norm);
@@ -19,13 +74,8 @@ pub fn scan_content(path: &str, content: &str) -> Vec<Finding> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
     };
 
-    if ext_is("sql")
-        && (lower_path.contains("/migrations/")
-            || lower_path.starts_with("migrations/")
-            || lower_path.contains("/migrations-cloud/")
-            || lower_path.starts_with("migrations-cloud/"))
-    {
-        return scan_sql_migration(path, content);
+    if ext_is("sql") && is_migration_path(&lower_path, &options.migration_dirs) {
+        return scan_sql_migration(path, content, options);
     }
 
     if matches!(lower_base.as_str(), "dockerfile" | "containerfile")
@@ -293,11 +343,161 @@ fn strip_single_quoted_literals(s: &str) -> String {
 }
 
 fn normalize_sql_table(raw: &str) -> String {
-    raw.rsplit('.')
+    raw.trim()
+        .rsplit('.')
         .next()
         .unwrap_or(raw)
+        .trim()
         .trim_matches('"')
+        .trim()
         .to_owned()
+}
+
+fn normalize_rls_helper_name(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .trim_end_matches("()")
+        .trim_end()
+        .trim_end_matches('(')
+        .trim_end();
+    let parts: Vec<String> = stripped
+        .split('.')
+        .map(|seg| seg.trim().trim_matches('"').trim().to_ascii_lowercase())
+        .collect();
+    if parts.is_empty() || parts.len() > 2 || parts.iter().any(String::is_empty) {
+        return None;
+    }
+    Some(parts.join("."))
+}
+
+/// Given `s` starting with `'('`, return the slice strictly inside its matching
+/// balanced parentheses, respecting single-quoted SQL literals (`'...'` with `''`).
+fn extract_balanced_parens(s: &str) -> Option<&str> {
+    if !s.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut iter = s.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if in_quote {
+            if ch == '\'' {
+                if iter.peek().is_some_and(|(_, next)| *next == '\'') {
+                    iter.next();
+                } else {
+                    in_quote = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_quote = true,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[1..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse a standalone single-quoted SQL string literal (optionally followed by a
+/// simple PostgreSQL type cast like `::regclass` or `::text`). Rejects arbitrary
+/// expressions, concatenations, function calls, or non-string arguments.
+fn parse_sql_single_quoted_arg(arg: &str) -> Option<String> {
+    let rest = arg.trim().strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut iter = rest.char_indices().peekable();
+    let mut close_idx = None;
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '\'' {
+            if iter.peek().is_some_and(|(_, next)| *next == '\'') {
+                out.push('\'');
+                iter.next();
+            } else {
+                close_idx = Some(idx);
+                break;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    let close = close_idx?;
+    let tail = rest[close + 1..].trim();
+    if !tail.is_empty() {
+        let cast_type = tail.strip_prefix("::")?.trim();
+        let valid_cast = !cast_type.is_empty()
+            && cast_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'"'));
+        if !valid_cast {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn callee_matches_helper(callee_raw: &str, helpers: &[String]) -> bool {
+    let parts: Vec<&str> = callee_raw
+        .trim()
+        .split('.')
+        .map(|p| p.trim().trim_matches('"'))
+        .collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        })
+    {
+        return false;
+    }
+    let joined = parts.join(".");
+    let fn_only = parts[parts.len() - 1];
+    helpers.iter().any(|helper| {
+        if helper.contains('.') {
+            joined == *helper
+        } else {
+            fn_only == *helper
+        }
+    })
+}
+
+/// Extract normalized table names from `SELECT [schema.]<helper>('<table>'[, ...])`
+/// expressions strictly bounded inside each helper call's balanced parentheses.
+fn extract_rls_helper_tables(after_select: &str, helpers: &[String]) -> Vec<String> {
+    let mut tables = Vec::new();
+    if helpers.is_empty() {
+        return tables;
+    }
+    for item in split_top_level_commas(after_select) {
+        let expr = item.trim_start();
+        let Some(open_idx) = expr.find('(') else {
+            continue;
+        };
+        if !callee_matches_helper(&expr[..open_idx], helpers) {
+            continue;
+        }
+        let Some(args_inner) = extract_balanced_parens(&expr[open_idx..]) else {
+            continue;
+        };
+        let Some(first_arg) = split_top_level_commas(args_inner).into_iter().next() else {
+            continue;
+        };
+        if let Some(raw_tbl) = parse_sql_single_quoted_arg(first_arg) {
+            let tbl = normalize_sql_table(&raw_tbl);
+            if !tbl.is_empty() {
+                tables.push(tbl);
+            }
+        }
+    }
+    tables
 }
 
 /// Parses `ALTER TABLE [IF EXISTS] [ONLY] <table> <actions>` returning `(table_name, actions)`.
@@ -335,18 +535,21 @@ fn clause_has_column_default(clause: &str) -> bool {
     clippy::too_many_lines,
     reason = "checks destructive DDL, locking ADD COLUMN NOT NULL, and per-table org_id RLS"
 )]
-fn scan_sql_migration(path: &str, content: &str) -> Vec<Finding> {
+fn scan_sql_migration(path: &str, content: &str, options: &InfraScanOptions) -> Vec<Finding> {
     let mut findings = Vec::new();
     let stmts = sql_statements(content);
+    let helpers: Vec<String> = options
+        .rls_helpers
+        .iter()
+        .filter_map(|h| normalize_rls_helper_name(h))
+        .collect();
 
     // Collect every table that explicitly enables RLS in this migration.
     let mut rls_tables: HashSet<String> = HashSet::new();
     for (_, raw) in &stmts {
         let norm = collapse_ws_lower(raw);
-        if let Some(rest) = norm.strip_prefix("select gitgo_rls_enable(")
-            && let Some(tbl) = rest.split('\'').nth(1)
-        {
-            rls_tables.insert(normalize_sql_table(tbl));
+        if let Some(after_select) = norm.strip_prefix("select ") {
+            rls_tables.extend(extract_rls_helper_tables(after_select, &helpers));
         }
         if let Some((tbl, actions)) = parse_alter_table(&norm)
             && actions.contains("enable row level security")
@@ -425,7 +628,7 @@ fn scan_sql_migration(path: &str, content: &str) -> Vec<Finding> {
                         line: *line,
                         title: "Org-scoped column added without row-level security".to_owned(),
                         detail: format!(
-                            "Migration adds `org_id` to `{tbl}` without calling `gitgo_rls_enable('{tbl}')` or `ENABLE ROW LEVEL SECURITY`."
+                            "Migration adds `org_id` to `{tbl}` without enabling row-level security (`ENABLE ROW LEVEL SECURITY`)."
                         ),
                     });
                 }
@@ -459,7 +662,7 @@ fn scan_sql_migration(path: &str, content: &str) -> Vec<Finding> {
                 line: *line,
                 title: "Org-scoped table created without row-level security".to_owned(),
                 detail: format!(
-                    "Migration creates org-scoped table `{table_name}` without calling `gitgo_rls_enable('{table_name}')` or `ENABLE ROW LEVEL SECURITY`."
+                    "Migration creates org-scoped table `{table_name}` without enabling row-level security (`ENABLE ROW LEVEL SECURITY`)."
                 ),
             });
         }
@@ -1068,7 +1271,7 @@ mod tests {
     fn flags_unsafe_sql_migration_and_missing_per_table_rls() {
         let bad = "CREATE TABLE foo (id UUID PRIMARY KEY, org_id UUID NOT NULL);\n\
                    CREATE TABLE bar (id UUID PRIMARY KEY, org_id UUID NOT NULL);\n\
-                   SELECT gitgo_rls_enable('foo');\n\
+                   ALTER TABLE foo ENABLE ROW LEVEL SECURITY;\n\
                    ALTER TABLE bar ADD COLUMN is_default BOOLEAN NOT NULL;\n";
         let hits = scan_content("crates/x/migrations/0009_foo.sql", bad);
         assert!(
@@ -1076,18 +1279,145 @@ mod tests {
             "{hits:?}"
         );
         assert!(
-            hits.iter().any(|h| h.detail.contains("`bar`")),
+            hits.iter()
+                .any(|h| h.detail.contains("`bar`")
+                    && h.detail.contains("ENABLE ROW LEVEL SECURITY")),
             "second org table missing RLS must still be flagged: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|h| h.detail.contains("`foo`")),
+            "first org table enabled standard RLS: {hits:?}"
         );
 
         let good_multiline = "CREATE TABLE foo (id UUID PRIMARY KEY, org_id UUID NOT NULL);\n\
-                              SELECT gitgo_rls_enable('foo');\n\
+                              ALTER TABLE foo ENABLE ROW LEVEL SECURITY;\n\
                               ALTER TABLE foo ADD COLUMN x TEXT NOT NULL\n\
                                   CHECK (x IN ('a', 'b')) DEFAULT 'a';\n\
                               -- UTF-8 comment: café\n\
                               ALTER TABLE foo ADD COLUMN label TEXT NOT NULL DEFAULT 'café';\n";
         let hits = scan_content("crates/x/migrations/0009_foo.sql", good_multiline);
         assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn custom_migration_dirs_and_rls_helpers_are_opt_in() {
+        let sql = "CREATE TABLE foo (id UUID PRIMARY KEY, org_id UUID NOT NULL);\n\
+                   CREATE TABLE bar (id UUID PRIMARY KEY, org_id UUID NOT NULL);\n\
+                   SELECT enable_tenant_rls('foo');\n";
+
+        // Custom migration directory is ignored by default.
+        assert!(scan_content("db/migrations-extra/0001_tenant.sql", sql).is_empty());
+
+        // Without configuring the custom helper, both tables are flagged in `migrations/`.
+        let default_hits = scan_content("migrations/0001_tenant.sql", sql);
+        assert_eq!(default_hits.len(), 2, "{default_hits:?}");
+
+        // With `InfraScanOptions`, the custom directory is scanned and the custom helper
+        // satisfies RLS for `foo` while `bar` is still blocked.
+        let opts = InfraScanOptions {
+            migration_dirs: vec!["migrations-extra".to_owned()],
+            rls_helpers: vec!["enable_tenant_rls".to_owned()],
+        };
+        let custom_hits =
+            scan_content_with_options("db/migrations-extra/0001_tenant.sql", sql, &opts);
+        assert_eq!(custom_hits.len(), 1, "{custom_hits:?}");
+        assert!(custom_hits[0].detail.contains("`bar`"), "{custom_hits:?}");
+        assert!(
+            custom_hits[0].detail.contains("ENABLE ROW LEVEL SECURITY"),
+            "{custom_hits:?}"
+        );
+    }
+
+    #[test]
+    fn rls_helper_rejects_bypass_attempts_and_supports_multicall_schema_and_parens_config() {
+        let opts = InfraScanOptions {
+            migration_dirs: Vec::new(),
+            rls_helpers: vec!["enable_tenant_rls()".to_owned()],
+        };
+
+        // Bypass attempts must NOT mark `users` as RLS-protected.
+        for bypass_stmt in [
+            "SELECT enable_tenant_rls(), 'users';",
+            "SELECT enable_tenant_rls(123) WHERE note = 'users';",
+            "SELECT enable_tenant_rls(123, 'users');",
+            "SELECT enable_tenant_rls('a' || 'users');",
+            "SELECT fake_enable_tenant_rls('users');",
+        ] {
+            let sql = format!(
+                "CREATE TABLE users (id UUID PRIMARY KEY, org_id UUID NOT NULL);\n{bypass_stmt}\n"
+            );
+            let hits = scan_content_with_options("migrations/0001_bypass.sql", &sql, &opts);
+            assert_eq!(
+                hits.len(),
+                1,
+                "bypass should still be blocked for `{bypass_stmt}`: {hits:?}"
+            );
+            assert!(hits[0].detail.contains("`users`"), "{hits:?}");
+        }
+
+        // Valid multi-call, schema-qualified, padded whitespace, extra args, and type casts succeed.
+        let valid_sql = "\
+CREATE TABLE users (id UUID PRIMARY KEY, org_id UUID NOT NULL);
+CREATE TABLE orders (id UUID PRIMARY KEY, org_id UUID NOT NULL);
+CREATE TABLE invoices (id UUID PRIMARY KEY, org_id UUID NOT NULL);
+CREATE TABLE audit_logs (id UUID PRIMARY KEY, org_id UUID NOT NULL);
+SELECT public.enable_tenant_rls('  \"users\"  '), enable_tenant_rls('public.orders', true);
+SELECT \"public\".enable_tenant_rls('invoices'::regclass);
+";
+        let hits = scan_content_with_options("migrations/0002_valid.sql", valid_sql, &opts);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(
+            hits[0].detail.contains("`audit_logs`"),
+            "only unprotected table should be flagged: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn migration_dirs_normalization_handles_dot_slash_double_slash_and_ignores_traversal() {
+        let sql = "CREATE TABLE foo (id UUID PRIMARY KEY, org_id UUID NOT NULL);\n";
+
+        let valid_opts = InfraScanOptions {
+            migration_dirs: vec![
+                "./migrations-extra".to_owned(),
+                "db//custom_sql/".to_owned(),
+            ],
+            rls_helpers: Vec::new(),
+        };
+        assert_eq!(
+            scan_content_with_options("migrations-extra/0001.sql", sql, &valid_opts).len(),
+            1
+        );
+        assert_eq!(
+            scan_content_with_options("svc/migrations-extra/0001.sql", sql, &valid_opts).len(),
+            1
+        );
+        assert_eq!(
+            scan_content_with_options("db/custom_sql/0001.sql", sql, &valid_opts).len(),
+            1
+        );
+
+        let unsafe_opts = InfraScanOptions {
+            migration_dirs: vec![
+                ".".to_owned(),
+                "./".to_owned(),
+                "..".to_owned(),
+                "...".to_owned(),
+                "foo/../bar".to_owned(),
+                "///".to_owned(),
+            ],
+            rls_helpers: Vec::new(),
+        };
+        for path in [
+            "bar/0001.sql",
+            "foo/bar/0001.sql",
+            "sql/0001.sql",
+            "./0001.sql",
+        ] {
+            assert!(
+                scan_content_with_options(path, sql, &unsafe_opts).is_empty(),
+                "unsafe migration_dirs entry should be ignored for {path}"
+            );
+        }
     }
 
     #[test]

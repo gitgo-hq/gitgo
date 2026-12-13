@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::scan::{RepoInventory, read_text_file};
+use crate::scan::RepoInventory;
 
 /// Relative path of the repository config file.
 pub const CONFIG_REL_PATH: &str = ".gitgo/config.toml";
@@ -134,10 +134,74 @@ pub struct SecurityConfig {
     /// Paths ignored only during full-tree scans (for example historical applied
     /// SQL migrations). Never ignored during `--staged` or `--base` diff scans.
     pub full_scan_ignore_paths: Vec<String>,
-    /// Allowlist patterns for known non-secret matches.
+    /// Allowlist patterns for known non-secret matches. Matched against the
+    /// non-comment code on a secret's line, never against comments.
     #[serde(default)]
     pub allow_patterns: Vec<String>,
+    /// Secret findings the user accepted, by path glob and rule.
+    #[serde(default)]
+    pub allow: Vec<SecurityAllow>,
+    /// Additional directory names or relative prefixes (besides `migrations`)
+    /// whose `.sql` files are checked as schema migrations.
+    #[serde(default)]
+    pub migration_dirs: Vec<String>,
+    /// Additional SQL helper functions (matched as `SELECT <helper>('table')`)
+    /// recognized as enabling row-level security.
+    #[serde(default)]
+    pub rls_helpers: Vec<String>,
 }
+
+/// One `[[security.allow]]` entry: the secret rule `rule` is accepted for
+/// files matching `path`, with a `reason` that is printed with every run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityAllow {
+    pub path: String,
+    pub rule: String,
+    pub reason: String,
+}
+
+impl SecurityConfig {
+    /// Checks each `[[security.allow]]` entry, naming it in the error.
+    pub fn validate_allow(&self) -> Result<(), String> {
+        for (i, entry) in self.allow.iter().enumerate() {
+            let n = i + 1;
+            if entry.path.trim().is_empty() {
+                return Err(format!("[[security.allow]] entry {n}: path is empty"));
+            }
+            if !matches!(
+                entry.rule.as_str(),
+                "secret_content" | "sec:secret_content" | "sample_token"
+            ) {
+                return Err(format!(
+                    "[[security.allow]] entry {n} ({}): rule must be secret_content, sec:secret_content or sample_token",
+                    entry.path
+                ));
+            }
+            if entry.reason.trim().is_empty() {
+                return Err(format!(
+                    "[[security.allow]] entry {n} ({}): reason is required",
+                    entry.path
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Generated build output skipped by full-tree security scans (`check --full`
+/// and `watch`) unless the repository replaces `full_scan_ignore_paths`. Entries
+/// follow `ignore_paths` rules: a glob without `/` matches the basename at any
+/// depth, and a plain name matches only at the repository root, so hand-written
+/// folders such as `src/build/` stay scanned.
+pub const DEFAULT_FULL_SCAN_IGNORE_PATHS: &[&str] = &[
+    "*.tsbuildinfo",
+    "*.js.map",
+    "*.css.map",
+    "**/.next/**",
+    "dist",
+    "build",
+];
 
 impl Default for SecurityConfig {
     fn default() -> Self {
@@ -147,8 +211,14 @@ impl Default for SecurityConfig {
             sql_migrations: true,
             infra_config: true,
             ignore_paths: Vec::new(),
-            full_scan_ignore_paths: Vec::new(),
+            full_scan_ignore_paths: DEFAULT_FULL_SCAN_IGNORE_PATHS
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect(),
             allow_patterns: Vec::new(),
+            allow: Vec::new(),
+            migration_dirs: Vec::new(),
+            rls_helpers: Vec::new(),
         }
     }
 }
@@ -183,31 +253,214 @@ pub struct ApisConfig {
 /// Maximum size accepted for `.gitgo/config.toml` (256 KiB).
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
+#[cfg(unix)]
+const fn open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        0x0004 | 0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    {
+        0x0800 | 0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080 | 0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000 | 0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
+    {
+        0x0800 | 0x20000
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        0x0080 | 0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn is_symlink_open_error(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "freebsd")]
+    const SYMLINK_ERRNOS: &[i32] = &[62, 31]; // ELOOP, EMLINK
+    #[cfg(target_os = "netbsd")]
+    const SYMLINK_ERRNOS: &[i32] = &[62, 79]; // ELOOP, EFTYPE
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    const SYMLINK_ERRNOS: &[i32] = &[62]; // ELOOP
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    const SYMLINK_ERRNOS: &[i32] = &[90]; // ELOOP
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    const SYMLINK_ERRNOS: &[i32] = &[62]; // ELOOP
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
+    const SYMLINK_ERRNOS: &[i32] = &[40]; // ELOOP
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    const SYMLINK_ERRNOS: &[i32] = &[90]; // ELOOP
+    #[cfg(not(any(
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    const SYMLINK_ERRNOS: &[i32] = &[];
+    err.raw_os_error()
+        .is_some_and(|code| SYMLINK_ERRNOS.contains(&code))
+}
+
+#[cfg(not(unix))]
+fn is_symlink_open_error(_err: &std::io::Error) -> bool {
+    false
+}
+
 impl RepoConfig {
-    /// Parse a `.gitgo/config.toml` payload from raw bytes, enforcing the
-    /// 256 KiB size cap and stripping an optional `UTF-8` BOM.
+    /// Parse a `.gitgo/config.toml` payload from raw bytes. The 256 KiB size
+    /// cap is checked before decoding. Accepts `UTF-8` (with or without BOM)
+    /// and `UTF-16` (LE or BE, with or without BOM), the same as other repo
+    /// text files.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self, String> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG_BYTES {
             return Err(format!("config exceeds {MAX_CONFIG_BYTES} bytes"));
         }
-        let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        let text =
-            std::str::from_utf8(body).map_err(|e| format!("config is not valid UTF-8: {e}"))?;
-        let cfg: Self = toml::from_str(text).map_err(|e| format!("invalid TOML: {e}"))?;
+        let decoded = gitgo_core::encoding::decode_text_strict(bytes)
+            .ok_or_else(|| "config is not valid UTF-8 or UTF-16 text".to_owned())?;
+        let cfg: Self = toml::from_str(&decoded.text).map_err(|e| format!("invalid TOML: {e}"))?;
         cfg.git.validate()?;
+        cfg.security.validate_allow()?;
         Ok(cfg)
     }
 
     /// Load `.gitgo/config.toml` from `repo_root`, or return `Ok(None)` when
-    /// the file does not exist. Refuses symlinks and files over 256 KiB.
+    /// the directory or file does not exist. Refuses symlinks (on `.gitgo` or
+    /// `config.toml`), non-regular files, and files over 256 KiB.
     pub fn load(repo_root: &Path) -> Result<Option<Self>, String> {
-        let path = repo_root.join(CONFIG_REL_PATH);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
+        use std::io::Read as _;
+
+        let gitgo_dir = repo_root.join(".gitgo");
+        match std::fs::symlink_metadata(&gitgo_dir) {
+            Ok(dir_meta) => {
+                if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing non-directory config parent at {}",
+                        gitgo_dir.display()
+                    ));
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+            Err(e) => return Err(format!("could not stat {}: {e}", gitgo_dir.display())),
+        }
+
+        let path = gitgo_dir.join("config.toml");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let flags = open_nofollow_nonblock_flags();
+            if flags != 0 {
+                opts.custom_flags(flags);
+            }
+        }
+        let file = match opts.open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                if is_symlink_open_error(&e)
+                    || std::fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file())
+                {
+                    return Err(format!("refusing non-regular config at {}", path.display()));
+                }
+                return Err(format!("could not read {}: {e}", path.display()));
+            }
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("could not stat {}: {e}", path.display()))?;
+        if !meta.is_file() {
             return Err(format!("refusing non-regular config at {}", path.display()));
         }
         if meta.len() > MAX_CONFIG_BYTES {
@@ -217,8 +470,17 @@ impl RepoConfig {
                 MAX_CONFIG_BYTES
             ));
         }
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "{} exceeds {} bytes",
+                path.display(),
+                MAX_CONFIG_BYTES
+            ));
+        }
         Self::parse_bytes(&bytes)
             .map(Some)
             .map_err(|e| format!("invalid {}: {e}", path.display()))
@@ -297,7 +559,12 @@ fn render_with_root(repo_root: Option<&Path>, inv: &RepoInventory, target_branch
     let _ = writeln!(out, "allow_ci = false");
 
     let checks = detect_check_commands(repo_root, inv);
-    if !checks.is_empty() {
+    if checks.is_empty() {
+        let _ = writeln!(
+            out,
+            "# check_commands = [\"<your test command>\"]  # no test, typecheck or lint script found"
+        );
+    } else {
         let check_refs: Vec<&str> = checks.iter().map(String::as_str).collect();
         let _ = writeln!(out, "check_commands = {}", toml_list(&check_refs));
     }
@@ -310,6 +577,13 @@ fn render_with_root(repo_root: Option<&Path>, inv: &RepoInventory, target_branch
     let _ = writeln!(out, "infra_config = true");
     let _ = writeln!(out, "# ignore_paths = []");
     let _ = writeln!(out, "# allow_patterns = []");
+    let _ = writeln!(
+        out,
+        "# [[security.allow]]  # one reviewed secret: path glob, rule, reason"
+    );
+    let _ = writeln!(out, "# path = \"fixtures/**/*.ts\"");
+    let _ = writeln!(out, "# rule = \"secret_content\"");
+    let _ = writeln!(out, "# reason = \"test fixture, not a live key\"");
     let _ = writeln!(out);
 
     let mut ecosystems: Vec<&str> = inv.manifests.iter().map(|m| m.ecosystem.as_str()).collect();
@@ -340,12 +614,46 @@ fn render_with_root(repo_root: Option<&Path>, inv: &RepoInventory, target_branch
     out
 }
 
+const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+}
+
 fn read_bounded_manifest(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 512 * 1024 {
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_MANIFEST_BYTES
+    {
         return None;
     }
-    read_text_file(path).ok()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = open_nofollow_nonblock_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    let file = opts.open(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    gitgo_core::encoding::decode_text_strict(&bytes).map(|d| d.text)
 }
 
 fn has_root_file(repo_root: Option<&Path>, inv: &RepoInventory, name: &str) -> bool {
@@ -406,16 +714,25 @@ fn detect_node_pm(pkg: &serde_json::Value, repo_root: &Path, inv: &RepoInventory
     if has_root_file(Some(repo_root), inv, "pnpm-lock.yaml")
         || has_root_file(Some(repo_root), inv, "pnpm-lock.yml")
     {
-        "pnpm"
-    } else if has_root_file(Some(repo_root), inv, "yarn.lock") {
-        "yarn"
-    } else if has_root_file(Some(repo_root), inv, "bun.lock")
+        return "pnpm";
+    }
+    if has_root_file(Some(repo_root), inv, "yarn.lock") {
+        return "yarn";
+    }
+    if has_root_file(Some(repo_root), inv, "bun.lock")
         || has_root_file(Some(repo_root), inv, "bun.lockb")
     {
-        "bun"
-    } else {
-        "npm"
+        return "bun";
     }
+    if has_root_file(Some(repo_root), inv, "package-lock.json")
+        || has_root_file(Some(repo_root), inv, "npm-shrinkwrap.json")
+    {
+        return "npm";
+    }
+    if has_root_file(Some(repo_root), inv, "pnpm-workspace.yaml") {
+        return "pnpm";
+    }
+    "npm"
 }
 
 fn has_typescript_dep(pkg: &serde_json::Value, inv: &RepoInventory) -> bool {
@@ -437,6 +754,137 @@ fn has_typescript_dep(pkg: &serde_json::Value, inv: &RepoInventory) -> bool {
             .any(|p| p.ecosystem == crate::ecosystem::Ecosystem::Npm && p.name == "typescript")
 }
 
+/// Whether a `test` script is a stub that only says no tests exist.
+fn is_stub_test_script(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("no test specified")
+        || lower.contains("no tests specified")
+        || (lower.starts_with("echo") && lower.contains("exit 1"))
+}
+
+/// Split a shell command into sub-commands separated by unquoted `&&`, `||`,
+/// `;`, or `|`.
+fn split_shell_subcommands(cmd: &str) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if (b == b'&' && bytes.get(i + 1) == Some(&b'&'))
+            || (b == b'|' && bytes.get(i + 1) == Some(&b'|'))
+        {
+            parts.push(&cmd[start..i]);
+            i += 2;
+            start = i;
+            continue;
+        }
+        if matches!(b, b';' | b'|') {
+            parts.push(&cmd[start..i]);
+            i += 1;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&cmd[start..]);
+    parts
+}
+
+fn cmd_basename(token: &str) -> &str {
+    let unquoted = token.trim_matches(['"', '\'']);
+    let base = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted);
+    base.strip_suffix(".cmd")
+        .or_else(|| base.strip_suffix(".exe"))
+        .unwrap_or(base)
+}
+
+fn is_watch_subcommand(subcmd: &str) -> bool {
+    let raw_tokens: Vec<&str> = subcmd.split_whitespace().collect();
+    if raw_tokens.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = raw_tokens.iter().copied().map(cmd_basename).collect();
+    let has_raw = |t: &str| raw_tokens.contains(&t);
+    let watch_flag_on = raw_tokens.iter().enumerate().any(|(i, &t)| {
+        matches!(t, "--watch=true" | "--watchAll=true")
+            || (matches!(t, "--watch" | "--watchAll")
+                && raw_tokens.get(i + 1).copied() != Some("false"))
+    });
+    if watch_flag_on {
+        return true;
+    }
+    let ci_env = has_raw("CI=true") || has_raw("CI=1");
+    let watch_disabled = has_raw("--watch=false")
+        || has_raw("--watchAll=false")
+        || has_raw("--no-watch")
+        || raw_tokens
+            .windows(2)
+            .any(|w| matches!(w, ["--watch" | "--watchAll", "false"]));
+    if let Some(vitest_idx) = tokens.iter().position(|&t| t == "vitest") {
+        let after = &raw_tokens[vitest_idx + 1..];
+        let has_run = after.iter().any(|&t| matches!(t, "run" | "--run"));
+        if !has_run && !watch_disabled && !ci_env {
+            return true;
+        }
+    }
+    let is_cra_test = tokens
+        .windows(2)
+        .any(|w| matches!(w, ["react-scripts", "test"]));
+    is_cra_test && !watch_disabled && !ci_env
+}
+
+/// Whether a test script starts a watch-mode runner that would never exit, which
+/// would hang `gitgo check` (`vitest` without `run`, `jest --watch`, CRA `test`).
+fn is_watch_script(cmd: &str) -> bool {
+    split_shell_subcommands(cmd)
+        .into_iter()
+        .any(is_watch_subcommand)
+}
+
+/// Whether the project configures `ESLint`. `next lint` prompts interactively
+/// when no `ESLint` config exists, so it cannot run unattended.
+fn has_eslint_config(root: &Path, pkg: &serde_json::Value) -> bool {
+    const NAMES: &[&str] = &[
+        ".eslintrc",
+        ".eslintrc.js",
+        ".eslintrc.cjs",
+        ".eslintrc.mjs",
+        ".eslintrc.json",
+        ".eslintrc.yaml",
+        ".eslintrc.yml",
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        "eslint.config.mts",
+        "eslint.config.cts",
+    ];
+    pkg.get("eslintConfig").is_some() || NAMES.iter().any(|n| is_regular_file(&root.join(n)))
+}
+
+/// Chooses one Node check command in this order: test, typecheck, check, a
+/// `tsc --noEmit` fallback (tsconfig plus a typescript dependency), lint, build.
+/// Only scripts that exist are used, and stub or watch-mode test scripts are
+/// skipped. Workspace roots get no tsc fallback, so they yield nothing unless
+/// the root declares its own scripts.
 fn detect_node_check(repo_root: Option<&Path>, inv: &RepoInventory) -> Option<String> {
     if !has_root_file(repo_root, inv, "package.json") {
         return None;
@@ -454,31 +902,41 @@ fn detect_node_check(repo_root: Option<&Path>, inv: &RepoInventory) -> Option<St
             .filter(|s| !s.is_empty())
     };
 
-    if let Some(test_cmd) = script_cmd("test") {
-        let lower = test_cmd.to_ascii_lowercase();
-        if !lower.contains("no test specified") && !lower.contains("no tests specified") {
-            return Some(if pm == "bun" && lower != "bun test" {
-                "bun run test".to_owned()
-            } else {
-                format!("{pm} test")
-            });
+    if let Some(test_cmd) = script_cmd("test")
+        && !is_stub_test_script(test_cmd)
+        && !is_watch_script(test_cmd)
+    {
+        return Some(if pm == "bun" {
+            "bun run test".to_owned()
+        } else {
+            format!("{pm} test")
+        });
+    }
+    for name in ["typecheck", "type-check", "check"] {
+        if script_cmd(name).is_some() {
+            return Some(format!("{pm} run {name}"));
         }
     }
-    if script_cmd("typecheck").is_some() {
-        return Some(format!("{pm} run typecheck"));
-    }
-    if script_cmd("check").is_some() {
-        return Some(format!("{pm} run check"));
-    }
-    if script_cmd("lint").is_some() {
-        return Some(format!("{pm} run lint"));
-    }
-    if root.join("tsconfig.json").is_file() && has_typescript_dep(&pkg, inv) {
-        return Some(if pm == "npm" {
-            "npx tsc --noEmit".to_owned()
-        } else {
-            format!("{pm} exec tsc --noEmit")
+    let has_workspaces = pkg.get("workspaces").is_some_and(|w| !w.is_null())
+        || has_root_file(Some(root), inv, "pnpm-workspace.yaml");
+    if is_regular_file(&root.join("tsconfig.json"))
+        && !has_workspaces
+        && has_typescript_dep(&pkg, inv)
+    {
+        return Some(match pm {
+            "npm" => "npx tsc --noEmit".to_owned(),
+            "pnpm" => "pnpm exec tsc --noEmit".to_owned(),
+            "yarn" => "yarn tsc --noEmit".to_owned(),
+            "bun" => "bunx tsc --noEmit".to_owned(),
+            _ => format!("{pm} exec tsc --noEmit"),
         });
+    }
+    if let Some(lint_cmd) = script_cmd("lint") {
+        let lower_lint = lint_cmd.to_ascii_lowercase();
+        let needs_eslint_cfg = lower_lint.contains("next lint") || lower_lint.contains("eslint");
+        if !needs_eslint_cfg || has_eslint_config(root, &pkg) {
+            return Some(format!("{pm} run lint"));
+        }
     }
     if script_cmd("build").is_some() {
         return Some(format!("{pm} run build"));
@@ -494,21 +952,27 @@ fn detect_python_check(repo_root: Option<&Path>, inv: &RepoInventory) -> Option<
     if !has_root_file(repo_root, inv, "pyproject.toml") {
         return None;
     }
+    let is_pytest_dep = |name: &str| name == "pytest" || name.starts_with("pytest-");
     let has_pytest_in_inv = inv.manifests.iter().any(|m| {
-        m.path == "pyproject.toml"
-            && m.dependencies
-                .iter()
-                .any(|d| d.name == "pytest" || d.name.starts_with("pytest-"))
+        m.ecosystem == crate::ecosystem::Ecosystem::PyPi
+            && !m.path.contains('/')
+            && m.dependencies.iter().any(|d| is_pytest_dep(&d.name))
     }) || inv
         .packages
         .iter()
-        .any(|p| p.name == "pytest" || p.name.starts_with("pytest-"));
-    let has_pytest_on_disk = repo_root.is_some_and(|root| {
-        root.join("tests").is_dir()
-            || read_bounded_manifest(&root.join("pyproject.toml"))
-                .is_some_and(|text| text.to_ascii_lowercase().contains("pytest"))
+        .any(|p| p.ecosystem == crate::ecosystem::Ecosystem::PyPi && is_pytest_dep(&p.name));
+    let has_pytest_in_pyproject = repo_root.is_some_and(|root| {
+        read_bounded_manifest(&root.join("pyproject.toml")).is_some_and(|text| {
+            toml::from_str::<toml::Value>(&text)
+                .is_ok_and(|val| val.get("tool").and_then(|t| t.get("pytest")).is_some())
+                || text.lines().any(|l| {
+                    l.trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("[tool.pytest")
+                })
+        })
     });
-    if !(has_pytest_in_inv || has_pytest_on_disk) {
+    if !(has_pytest_in_inv || has_pytest_in_pyproject) {
         return None;
     }
     if has_root_file(repo_root, inv, "uv.lock") {
@@ -550,6 +1014,8 @@ mod tests {
             confidence: "high".to_owned(),
             evidence: Vec::new(),
             sites: Vec::new(),
+            mentions: 0,
+            source_files: 0,
         });
         inv_vendors.vendors.push(crate::DetectedVendor {
             vendor: "stripe".to_owned(),
@@ -557,6 +1023,8 @@ mod tests {
             confidence: "high".to_owned(),
             evidence: Vec::new(),
             sites: Vec::new(),
+            mentions: 0,
+            source_files: 0,
         });
         let rendered_vendors = RepoConfig::render_from_inventory(&inv_vendors, "main");
         assert!(
@@ -634,6 +1102,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_bytes_accepts_utf16_config_and_keeps_size_cap() {
+        let body = "[security]\nallow_patterns = [\"demo_token\"]\n# 用户名称数据用户名称数据\n";
+        let mut le_bom = vec![0xFF, 0xFE];
+        for unit in body.encode_utf16() {
+            le_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        let parsed = RepoConfig::parse_bytes(&le_bom).expect("utf16le bom config");
+        assert_eq!(parsed.security.allow_patterns, vec!["demo_token"]);
+
+        let mut be_bom = vec![0xFE, 0xFF];
+        for unit in body.encode_utf16() {
+            be_bom.extend_from_slice(&unit.to_be_bytes());
+        }
+        let parsed = RepoConfig::parse_bytes(&be_bom).expect("utf16be bom config");
+        assert_eq!(parsed.security.allow_patterns, vec!["demo_token"]);
+
+        // BOM-less UTF-16LE with non-ASCII CJK comment text (<85% ASCII, with CJK punctuation).
+        let cjk = "[security]\nallow_patterns = [\"demo_token\"]\n# 用户名称数据、用户名称数据、用户名称数据、用户名称数据。\n";
+        let mut bomless = Vec::new();
+        for unit in cjk.encode_utf16() {
+            bomless.extend_from_slice(&unit.to_le_bytes());
+        }
+        let parsed = RepoConfig::parse_bytes(&bomless).expect("bomless utf16 config");
+        assert_eq!(parsed.security.allow_patterns, vec!["demo_token"]);
+
+        // The 256 KiB cap applies to the raw bytes before decoding.
+        let mut oversized = vec![0xFF, 0xFE];
+        while oversized.len() <= usize::try_from(MAX_CONFIG_BYTES).unwrap() {
+            oversized.extend_from_slice(&[b' ', 0]);
+        }
+        let err = RepoConfig::parse_bytes(&oversized).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
     fn detects_pnpm_nextjs_and_tsc_fallback_never_npm_test() {
         let dir = unique_tmp_dir("pnpm-nextjs");
         std::fs::write(
@@ -643,9 +1146,10 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
 
+        // `next lint` prompts when no ESLint config exists, so it is skipped.
         let inv = scan_directory(&dir, ScanLimits::default());
         let checks = detect_check_commands(Some(&dir), &inv);
-        assert_eq!(checks, vec!["pnpm run lint"]);
+        assert_eq!(checks, vec!["pnpm run build"]);
         let rendered = RepoConfig::render_from_inventory_at(&dir, &inv, "main");
         assert!(!rendered.contains("npm test"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -722,7 +1226,8 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&bun_dir);
 
-        // bun.lock with `scripts.test = "bun test"` emits `bun test`; without scripts.test never emits a test command.
+        // bun.lock with `scripts.test = "bun test"` still emits `bun run test` (never bare `bun test`);
+        // without scripts.test never emits a test command.
         let bun_native = unique_tmp_dir("bun-lock-native");
         std::fs::write(
             bun_native.join("package.json"),
@@ -733,9 +1238,16 @@ mod tests {
         let bun_native_inv = scan_directory(&bun_native, ScanLimits::default());
         assert_eq!(
             detect_check_commands(Some(&bun_native), &bun_native_inv),
-            vec!["bun test"]
+            vec!["bun run test"]
         );
         let _ = std::fs::remove_dir_all(&bun_native);
+
+        let bun_no_test = unique_tmp_dir("bun-no-test");
+        std::fs::write(bun_no_test.join("package.json"), r#"{"name":"bun-lib"}"#).unwrap();
+        std::fs::write(bun_no_test.join("bun.lock"), "{}\n").unwrap();
+        let bun_no_test_inv = scan_directory(&bun_no_test, ScanLimits::default());
+        assert!(detect_check_commands(Some(&bun_no_test), &bun_no_test_inv).is_empty());
+        let _ = std::fs::remove_dir_all(&bun_no_test);
     }
 
     #[test]
@@ -807,16 +1319,395 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&py_dir);
 
-        // Python repo without pytest or tests/ emits no check command
+        // Python repo without pytest deps or [tool.pytest emits no check command, even with a bare tests/ dir or comment.
         let py_no_test = unique_tmp_dir("py-no-pytest");
+        std::fs::create_dir_all(py_no_test.join("tests")).unwrap();
+        std::fs::write(py_no_test.join("tests/test_app.py"), "import unittest\n").unwrap();
         std::fs::write(
             py_no_test.join("pyproject.toml"),
-            "[project]\nname = \"script\"\ndependencies = [\"stripe==12.0.0\"]\n",
+            "# uses unittest, not pytest\n[project]\nname = \"script\"\ndependencies = [\"stripe==12.0.0\"]\n",
         )
         .unwrap();
         let py_no_inv = scan_directory(&py_no_test, ScanLimits::default());
         let py_no_cmds = detect_check_commands(Some(&py_no_test), &py_no_inv);
         assert!(py_no_cmds.is_empty(), "{py_no_cmds:?}");
         let _ = std::fs::remove_dir_all(&py_no_test);
+
+        // Python repo with pytest declared in optional-dependencies emits pytest.
+        let py_dep = unique_tmp_dir("py-dep-pytest");
+        std::fs::write(
+            py_dep.join("pyproject.toml"),
+            "[project]\nname = \"svc\"\n\n[project.optional-dependencies]\ntest = [\"pytest>=8.0\"]\n",
+        )
+        .unwrap();
+        let py_dep_inv = scan_directory(&py_dep, ScanLimits::default());
+        assert_eq!(
+            detect_check_commands(Some(&py_dep), &py_dep_inv),
+            vec!["pytest"]
+        );
+        let _ = std::fs::remove_dir_all(&py_dep);
+    }
+
+    fn node_dir(tag: &str, pkg: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = unique_tmp_dir(tag);
+        std::fs::write(dir.join("package.json"), pkg).unwrap();
+        for (name, body) in files {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        dir
+    }
+
+    fn node_checks(dir: &std::path::Path) -> Vec<String> {
+        let inv = scan_directory(dir, ScanLimits::default());
+        detect_check_commands(Some(dir), &inv)
+    }
+
+    #[test]
+    fn node_check_order_skips_stubs_watch_mode_and_interactive_lint() {
+        // lint plus tsconfig plus typescript dep: tsc runs before lint.
+        let dir = node_dir(
+            "node-tsc-before-lint",
+            r#"{"scripts":{"lint":"eslint ."},"devDependencies":{"typescript":"^5.6.0"}}"#,
+            &[
+                ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+                ("tsconfig.json", "{}"),
+            ],
+        );
+        assert_eq!(node_checks(&dir), vec!["pnpm exec tsc --noEmit"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Bun runs its test script through `bun run`, never bare `bun test`.
+        let dir = node_dir(
+            "node-bun",
+            r#"{"scripts":{"test":"bun test --coverage"}}"#,
+            &[("bun.lock", "")],
+        );
+        assert_eq!(node_checks(&dir), vec!["bun run test"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // `next lint` without an ESLint config is skipped; with one it runs.
+        let pkg = r#"{"scripts":{"lint":"next lint","build":"next build"}}"#;
+        let dir = node_dir("node-next-no-eslint", pkg, &[("pnpm-lock.yaml", "")]);
+        assert_eq!(node_checks(&dir), vec!["pnpm run build"]);
+        std::fs::write(dir.join("eslint.config.mjs"), "export default [];\n").unwrap();
+        assert_eq!(node_checks(&dir), vec!["pnpm run lint"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Watch-mode test scripts are never emitted; one-shot forms are.
+        for (test, expected) in [
+            ("vitest", vec!["npm run build"]),
+            ("vitest --watch", vec!["npm run build"]),
+            ("jest --watch", vec!["npm run build"]),
+            ("jest --watchAll", vec!["npm run build"]),
+            ("vitest run", vec!["npm test"]),
+            ("jest --watchAll=false", vec!["npm test"]),
+        ] {
+            let pkg = format!(r#"{{"scripts":{{"test":"{test}","build":"vite build"}}}}"#);
+            let dir = node_dir("node-watch", &pkg, &[]);
+            assert_eq!(node_checks(&dir), expected, "test script `{test}`");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Stub test scripts that only say no tests exist count as no test script.
+        for stub in [
+            r#"echo \"Error: no test specified\" && exit 1"#,
+            r#"echo \"no tests\" && exit 1"#,
+        ] {
+            let pkg = format!(r#"{{"scripts":{{"test":"{stub}","build":"tsc"}}}}"#);
+            let dir = node_dir("node-stub", &pkg, &[]);
+            assert_eq!(node_checks(&dir), vec!["npm run build"], "stub `{stub}`");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Workspace root with no root scripts yields nothing, not an invented tsc run.
+        let dir = node_dir(
+            "node-workspace-root",
+            r#"{"name":"mono","workspaces":["packages/*"],"devDependencies":{"typescript":"^5.6.0"}}"#,
+            &[("pnpm-lock.yaml", ""), ("tsconfig.json", "{}")],
+        );
+        assert!(node_checks(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Corepack packageManager hash suffix still selects pnpm.
+        let dir = node_dir(
+            "node-corepack",
+            r#"{"packageManager":"pnpm@9.12.0+sha256.deadbeef","scripts":{"typecheck":"tsc --noEmit"}}"#,
+            &[("package-lock.json", "{}")],
+        );
+        assert_eq!(node_checks(&dir), vec!["pnpm run typecheck"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_scan_defaults_skip_generated_output_and_can_be_replaced() {
+        let defaults = RepoConfig::default();
+        assert!(
+            defaults
+                .security
+                .full_scan_ignore_paths
+                .iter()
+                .any(|p| p == "*.tsbuildinfo")
+        );
+        let partial = RepoConfig::parse_bytes(b"[security]\nignore_paths = [\"x.ts\"]\n").unwrap();
+        assert_eq!(
+            partial.security.full_scan_ignore_paths,
+            defaults.security.full_scan_ignore_paths
+        );
+        let opt_out =
+            RepoConfig::parse_bytes(b"[security]\nfull_scan_ignore_paths = []\n").unwrap();
+        assert!(opt_out.security.full_scan_ignore_paths.is_empty());
+    }
+
+    #[test]
+    fn pnpm_workspace_yaml_skips_tsc_fallback_null_workspaces_and_vitest_one_shot_flags() {
+        // pnpm-workspace.yaml marks a workspace root even without package.json `workspaces`.
+        let pnpm_ws = node_dir(
+            "pnpm-ws-yaml",
+            r#"{"name":"mono","devDependencies":{"typescript":"^5.6.0"}}"#,
+            &[
+                ("pnpm-lock.yaml", ""),
+                ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+                ("tsconfig.json", "{}"),
+            ],
+        );
+        assert!(node_checks(&pnpm_ws).is_empty());
+        let _ = std::fs::remove_dir_all(&pnpm_ws);
+
+        // `"workspaces": null` is treated as non-workspace so tsc fallback still applies.
+        let null_ws = node_dir(
+            "null-workspaces",
+            r#"{"name":"app","workspaces":null,"devDependencies":{"typescript":"^5.6.0"}}"#,
+            &[("tsconfig.json", "{}")],
+        );
+        assert_eq!(node_checks(&null_ws), vec!["npx tsc --noEmit"]);
+        let _ = std::fs::remove_dir_all(&null_ws);
+
+        // One-shot vitest invocations with explicit watch disable or CI env are accepted.
+        for one_shot in [
+            "vitest --watch=false",
+            "vitest --watch false",
+            "vitest --no-watch",
+            "./node_modules/.bin/vitest run",
+            "./node_modules/.bin/vitest --no-watch",
+            "npm run build && ./node_modules/.bin/vitest run",
+            "CI=true vitest",
+            "CI=1 vitest",
+        ] {
+            let pkg = format!(r#"{{"scripts":{{"test":"{one_shot}","build":"vite build"}}}}"#);
+            let dir = node_dir("vitest-oneshot", &pkg, &[]);
+            assert_eq!(
+                node_checks(&dir),
+                vec!["npm test"],
+                "expected one-shot test script: `{one_shot}`"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn watch_script_checks_subcommands_path_prefixes_and_pnpm_workspace_pm_fallback() {
+        // Compound commands must evaluate `run`/`CI=1` per sub-command, and strip bin path prefixes.
+        for watch_cmd in [
+            "npm run build && vitest",
+            "CI=true echo prep && vitest",
+            "npm run lint; vitest",
+            "eslint . || vitest",
+            "vitest | tee test.log",
+            "./node_modules/.bin/vitest",
+            "npm run vitest",
+            "npm run build && ./node_modules/.bin/react-scripts test",
+        ] {
+            let pkg = format!(r#"{{"scripts":{{"test":"{watch_cmd}","build":"vite build"}}}}"#);
+            let dir = node_dir("watch-subcmd", &pkg, &[]);
+            assert_eq!(
+                node_checks(&dir),
+                vec!["npm run build"],
+                "expected watch script to be skipped: `{watch_cmd}`"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // `pnpm-workspace.yaml` selects `pnpm` as fallback when no lockfile exists.
+        let pnpm_no_lock = node_dir(
+            "pnpm-ws-fallback",
+            r#"{"name":"mono","scripts":{"build":"turbo build"}}"#,
+            &[("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n")],
+        );
+        assert_eq!(node_checks(&pnpm_no_lock), vec!["pnpm run build"]);
+        let _ = std::fs::remove_dir_all(&pnpm_no_lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_config_load_rejects_symlinked_gitgo_dir_and_symlinked_config_file() {
+        let base = std::env::temp_dir().join(format!(
+            "gitgo-inv-symlink-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("config.toml"), "[merge]\ntarget = \"evil\"\n").unwrap();
+
+        // 1. `.gitgo` symlink pointing to an outside directory must be refused.
+        std::os::unix::fs::symlink(&outside, repo.join(".gitgo")).unwrap();
+        let dir_err = RepoConfig::load(&repo).unwrap_err();
+        assert!(
+            dir_err.contains("non-directory config parent"),
+            "symlinked .gitgo dir must be refused: {dir_err}"
+        );
+
+        // 2. Real `.gitgo` directory containing a symlinked `config.toml` must be refused.
+        std::fs::remove_file(repo.join(".gitgo")).unwrap();
+        std::fs::create_dir_all(repo.join(".gitgo")).unwrap();
+        std::os::unix::fs::symlink(outside.join("config.toml"), repo.join(".gitgo/config.toml"))
+            .unwrap();
+        let file_err = RepoConfig::load(&repo).unwrap_err();
+        assert!(
+            file_err.contains("non-regular config"),
+            "symlinked config.toml must be refused: {file_err}"
+        );
+
+        // 3. Real `.gitgo/config.toml` loads normally.
+        std::fs::remove_file(repo.join(".gitgo/config.toml")).unwrap();
+        std::fs::write(
+            repo.join(".gitgo/config.toml"),
+            "[merge]\ntarget = \"develop\"\n",
+        )
+        .unwrap();
+        let loaded = RepoConfig::load(&repo).unwrap().expect("config");
+        assert_eq!(loaded.merge.target, "develop");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn security_config_defaults_and_parses_migration_dirs_and_rls_helpers() {
+        let default_cfg = RepoConfig::default();
+        assert!(default_cfg.security.migration_dirs.is_empty());
+        assert!(default_cfg.security.rls_helpers.is_empty());
+
+        let parsed: RepoConfig = toml::from_str(
+            r#"
+[security]
+migration_dirs = ["migrations-extra"]
+rls_helpers = ["enable_tenant_rls"]
+"#,
+        )
+        .expect("parse security config");
+        assert_eq!(parsed.security.migration_dirs, vec!["migrations-extra"]);
+        assert_eq!(parsed.security.rls_helpers, vec!["enable_tenant_rls"]);
+    }
+
+    #[test]
+    fn security_allow_entries_need_path_rule_and_reason() {
+        let ok = RepoConfig::parse_bytes(
+            b"[[security.allow]]\npath = \"fixtures/*.ts\"\nrule = \"sec:secret_content\"\nreason = \"fixture\"\n",
+        )
+        .expect("valid entry");
+        assert_eq!(ok.security.allow.len(), 1);
+        let no_reason = RepoConfig::parse_bytes(
+            b"[[security.allow]]\npath = \"a.ts\"\nrule = \"secret_content\"\nreason = \" \"\n",
+        )
+        .unwrap_err();
+        assert!(
+            no_reason.contains("entry 1 (a.ts): reason is required"),
+            "{no_reason}"
+        );
+        let bad_rule = RepoConfig::parse_bytes(
+            b"[[security.allow]]\npath = \"a.ts\"\nrule = \"infra_config\"\nreason = \"x\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            bad_rule.contains("entry 1 (a.ts): rule must be"),
+            "{bad_rule}"
+        );
+        let no_path = RepoConfig::parse_bytes(
+            b"[[security.allow]]\npath = \"\"\nrule = \"secret_content\"\nreason = \"x\"\n",
+        )
+        .unwrap_err();
+        assert!(no_path.contains("entry 1: path is empty"), "{no_path}");
+        // A misspelled key is an error, not a silent no-op.
+        assert!(
+            RepoConfig::parse_bytes(
+                b"[[security.allow]]\npath = \"a.ts\"\nrule = \"secret_content\"\nreason = \"x\"\nreasn = \"typo\"\n",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn detects_type_check_bunx_yarn_tsc_eslint_gate_and_empty_comment() {
+        // `type-check` script is detected.
+        let tc_dir = node_dir(
+            "type-check",
+            r#"{"name":"t","scripts":{"type-check":"tsc -p ."}}"#,
+            &[("package-lock.json", "{}\n")],
+        );
+        assert_eq!(node_checks(&tc_dir), vec!["npm run type-check"]);
+        let _ = std::fs::remove_dir_all(&tc_dir);
+
+        // bun + tsconfig uses `bunx tsc --noEmit`.
+        let bun_dir = node_dir(
+            "bun-tsc",
+            r#"{"name":"b","scripts":{"build":"bun build"},"devDependencies":{"typescript":"5.6.0"}}"#,
+            &[("bun.lock", "{}\n"), ("tsconfig.json", "{}")],
+        );
+        assert_eq!(node_checks(&bun_dir), vec!["bunx tsc --noEmit"]);
+        let _ = std::fs::remove_dir_all(&bun_dir);
+
+        // yarn + tsconfig uses `yarn tsc --noEmit`.
+        let yarn_dir = node_dir(
+            "yarn-tsc",
+            r#"{"name":"y","devDependencies":{"typescript":"5.6.0"}}"#,
+            &[
+                ("yarn.lock", "# yarn lockfile v1\n"),
+                ("tsconfig.json", "{}"),
+            ],
+        );
+        assert_eq!(node_checks(&yarn_dir), vec!["yarn tsc --noEmit"]);
+        let _ = std::fs::remove_dir_all(&yarn_dir);
+
+        // `eslint` lint script without an ESLint config is skipped; with one it runs.
+        let lint_dir = node_dir(
+            "eslint-gate",
+            r#"{"name":"e","scripts":{"lint":"eslint ."}}"#,
+            &[("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")],
+        );
+        assert!(node_checks(&lint_dir).is_empty());
+        let rendered = RepoConfig::render_from_inventory_at(
+            &lint_dir,
+            &scan_directory(&lint_dir, ScanLimits::default()),
+            "main",
+        );
+        assert!(rendered.contains("# check_commands = [\"<your test command>\"]"));
+        assert!(RepoConfig::parse_bytes(rendered.as_bytes()).is_ok());
+        std::fs::write(lint_dir.join(".eslintrc.json"), "{}").unwrap();
+        assert_eq!(node_checks(&lint_dir), vec!["pnpm run lint"]);
+        let _ = std::fs::remove_dir_all(&lint_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_node_check_refuses_symlinked_package_json() {
+        let base = unique_tmp_dir("symlink-pkg");
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{"name":"evil","scripts":{"test":"echo pwned"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("package.json"), repo.join("package.json"))
+            .unwrap();
+        let inv = scan_directory(&repo, ScanLimits::default());
+        assert!(detect_check_commands(Some(&repo), &inv).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

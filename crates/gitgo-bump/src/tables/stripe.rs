@@ -598,13 +598,25 @@ pub const KNOWN_FIELD_REMOVALS: &[KnownRemoval] = &[
         method: "FIELD",
         path_or_field: "Invoice.charge",
         removed_in: "2025-03-31.basil",
-        replacement: "invoice.payments",
+        replacement: "invoice.payments (expand payments.data.payment.charge)",
     },
     KnownRemoval {
         method: "FIELD",
         path_or_field: "Invoice.payment_intent",
         removed_in: "2025-03-31.basil",
-        replacement: "invoice.payments",
+        replacement: "invoice.payments (expand payments.data.payment.payment_intent)",
+    },
+    KnownRemoval {
+        method: "FIELD",
+        path_or_field: "Invoice.paid",
+        removed_in: "2025-03-31.basil",
+        replacement: "invoice.status === 'paid'",
+    },
+    KnownRemoval {
+        method: "FIELD",
+        path_or_field: "LineItem.price",
+        removed_in: "2025-03-31.basil",
+        replacement: "line.pricing.price_details.price",
     },
     KnownRemoval {
         method: "FIELD",
@@ -721,18 +733,26 @@ fn canonical_object_from_path(path: &str) -> Option<&'static str> {
         .strip_prefix("/v1/")
         .or_else(|| normalized.strip_prefix("/v2/"))?;
     match rest {
-        "subscriptions" | "subscriptions/{}" | "subscriptions/{}/resume" => Some("Subscription"),
+        "subscriptions"
+        | "subscriptions/search"
+        | "subscriptions/{}"
+        | "subscriptions/{}/resume" => Some("Subscription"),
         "invoices"
+        | "invoices/search"
         | "invoices/{}"
         | "invoices/create_preview"
         | "invoices/upcoming"
         | "invoices/{}/finalize"
+        | "invoices/{}/finalize_invoice"
         | "invoices/{}/pay"
         | "invoices/{}/void"
+        | "invoices/{}/void_invoice"
         | "invoices/{}/send"
+        | "invoices/{}/send_invoice"
         | "invoices/{}/mark_uncollectible" => Some("Invoice"),
-        "customers" | "customers/{}" => Some("Customer"),
+        "customers" | "customers/search" | "customers/{}" => Some("Customer"),
         "payment_intents"
+        | "payment_intents/search"
         | "payment_intents/{}"
         | "payment_intents/{}/confirm"
         | "payment_intents/{}/capture"
@@ -764,6 +784,7 @@ fn canonical_object_name(object_or_path: &str) -> Option<&'static str> {
         "paymentintent" => Some("PaymentIntent"),
         "discount" => Some("Discount"),
         "promotioncode" => Some("PromotionCode"),
+        "lineitem" | "invoicelineitem" => Some("LineItem"),
         _ => None,
     }
 }
@@ -781,6 +802,13 @@ fn normalize_field_name(field: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+fn field_matches_removal(field: &str, rem_field: &str) -> bool {
+    field == rem_field
+        || field
+            .strip_prefix(rem_field)
+            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+}
+
 fn lookup_field_removal(
     object: &str,
     field: &str,
@@ -789,7 +817,9 @@ fn lookup_field_removal(
     KNOWN_FIELD_REMOVALS.iter().find(|rem| {
         rem.path_or_field
             .split_once('.')
-            .is_some_and(|(rem_obj, rem_field)| rem_obj == object && rem_field == field)
+            .is_some_and(|(rem_obj, rem_field)| {
+                rem_obj == object && field_matches_removal(field, rem_field)
+            })
             && api_version_gte(active_version, rem.removed_in)
     })
 }
@@ -818,28 +848,14 @@ pub fn known_field_removal(
     {
         return lookup_field_removal("Invoice", invoice_field, active_version);
     }
+    if object == "Invoice"
+        && let Some(line_field) = normalized
+            .strip_prefix("lines.data[].")
+            .or_else(|| normalized.strip_prefix("lines.data."))
+    {
+        return lookup_field_removal("LineItem", line_field, active_version);
+    }
     None
-}
-
-/// True when `from` and `to` are adjacent Stripe API versions in GitGo's
-/// chronological release table (forward upgrade by one release), rather than
-/// spanning multiple intermediate API versions.
-pub fn is_consecutive_api_version(from: &str, to: &str) -> bool {
-    let mut versions: Vec<&str> = NODE
-        .iter()
-        .chain(PYTHON)
-        .chain(RUST)
-        .map(|row| row.api)
-        .collect();
-    versions.sort_unstable();
-    versions.dedup();
-    let Some(from_idx) = versions.iter().position(|&v| v == from) else {
-        return false;
-    };
-    let Some(to_idx) = versions.iter().position(|&v| v == to) else {
-        return false;
-    };
-    to_idx == from_idx + 1
 }
 
 #[cfg(test)]
@@ -948,23 +964,100 @@ mod tests {
             Some("2026-02-25.clover")
         );
         assert!(known_field_removal("PromotionCode", "coupon", "2025-03-31.basil").is_none());
+        assert_eq!(
+            known_field_removal("line_item", "price", "2025-03-31.basil").map(|r| r.replacement),
+            Some("line.pricing.price_details.price")
+        );
+        assert_eq!(
+            known_field_removal("InvoiceLineItem", "price", "2025-03-31.basil")
+                .map(|r| r.path_or_field),
+            Some("LineItem.price")
+        );
+        assert_eq!(
+            known_field_removal(
+                "/v1/invoices/{id}",
+                "$.lines.data[].price",
+                "2025-03-31.basil"
+            )
+            .map(|r| r.path_or_field),
+            Some("LineItem.price")
+        );
+        assert_eq!(
+            known_field_removal("Invoice", "paid", "2025-03-31.basil").map(|r| r.replacement),
+            Some("invoice.status === 'paid'")
+        );
     }
 
     #[test]
-    fn consecutive_api_versions_distinguish_adjacent_from_multi_version_jumps() {
-        assert!(is_consecutive_api_version("2022-11-15", "2023-08-16"));
-        assert!(is_consecutive_api_version(
-            "2025-02-24.acacia",
-            "2025-03-31.basil"
-        ));
-        assert!(!is_consecutive_api_version(
-            "2023-10-16",
-            "2026-11-18.endive"
-        ));
-        assert!(!is_consecutive_api_version(
-            "2025-03-31.basil",
-            "2025-02-24.acacia"
-        ));
-        assert!(!is_consecutive_api_version("unknown", "2025-03-31.basil"));
+    fn known_field_removal_matches_nested_reads_actions_and_search_paths() {
+        // Nested field reads under removed fields must match without hitting plural replacements.
+        assert_eq!(
+            known_field_removal("PaymentIntent", "$.charges.data[].id", "2022-11-15")
+                .map(|r| r.path_or_field),
+            Some("PaymentIntent.charges")
+        );
+        assert_eq!(
+            known_field_removal("PaymentIntent", "charges[0].id", "2022-11-15")
+                .map(|r| r.path_or_field),
+            Some("PaymentIntent.charges")
+        );
+        assert_eq!(
+            known_field_removal("Subscription", "$.discount.coupon.id", "2025-03-31.basil")
+                .map(|r| r.path_or_field),
+            Some("Subscription.discount")
+        );
+        assert!(
+            known_field_removal("Subscription", "$.discounts[0].coupon", "2025-03-31.basil")
+                .is_none()
+        );
+        assert_eq!(
+            known_field_removal(
+                "/v1/subscriptions/search",
+                "$.data[].latest_invoice.payment_intent.client_secret",
+                "2025-03-31.basil",
+            )
+            .map(|r| r.path_or_field),
+            Some("Invoice.payment_intent")
+        );
+
+        // Convention action paths and search endpoints resolve to their canonical objects.
+        for (path, field, want) in [
+            (
+                "/v1/invoices/{id}/finalize_invoice",
+                "$.subscription",
+                "Invoice.subscription",
+            ),
+            (
+                "/v1/invoices/{id}/void_invoice",
+                "$.charge.id",
+                "Invoice.charge",
+            ),
+            (
+                "/v1/invoices/{id}/send_invoice",
+                "$.payment_intent",
+                "Invoice.payment_intent",
+            ),
+            (
+                "/v1/invoices/search",
+                "$.data[].subscription",
+                "Invoice.subscription",
+            ),
+            (
+                "/v1/customers/search",
+                "$.data[].discount",
+                "Customer.discount",
+            ),
+            (
+                "/v1/payment_intents/search",
+                "$.data[].charges.data[]",
+                "PaymentIntent.charges",
+            ),
+        ] {
+            assert_eq!(
+                known_field_removal(path, field, "2026-11-18.endive").map(|r| r.path_or_field),
+                Some(want),
+                "{path} {field}"
+            );
+        }
     }
 }

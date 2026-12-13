@@ -32,7 +32,8 @@ mod version;
 pub mod wording;
 
 pub use detect::{
-    Detection, FileChange, PinChange, SdkChange, SourceKind, detect, is_candidate, upgrades,
+    Detection, FileChange, NullApiVersion, PinChange, SdkChange, SourceKind, detect, is_candidate,
+    upgrades,
 };
 pub use resolve::{ApiRef, CodePin, VersionChange, reaches, resolve, uses_sdk};
 pub use tables::{

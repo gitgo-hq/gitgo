@@ -489,11 +489,27 @@ pub fn take(repo: &Repo, opts: &SnapshotOptions) -> Result<Snapshot, Error> {
     let mut vetted: Vec<(usize, &'static str, Vec<u8>)> = Vec::new();
     for (i, (path, tracked, _)) in todo.iter().enumerate() {
         let only = if *tracked { "" } else { ONLY_COPY };
+        // Re-check ancestor symlinks right before `symlink_metadata` / `read_link`
+        // to close the window between listing time and stat/read_link.
+        if beyond_link(path) {
+            left_out.push(format!(
+                "{path} (not saved: a parent directory is a link{})",
+                sep(only)
+            ));
+            continue;
+        }
         let Ok(m) = fs::symlink_metadata(full(path)) else {
             continue;
         };
         if m.file_type().is_symlink() {
             // A link is saved as its target, which is a name, not content.
+            if beyond_link(path) {
+                left_out.push(format!(
+                    "{path} (not saved: a parent directory is a link{})",
+                    sep(only)
+                ));
+                continue;
+            }
             match fs::read_link(full(path)) {
                 Ok(t) => vetted.push((i, "120000", os_bytes(t.as_os_str()))),
                 Err(_) => left_out.push(format!("{path} (could not be read{})", sep(only))),
@@ -524,6 +540,15 @@ pub fn take(repo: &Repo, opts: &SnapshotOptions) -> Result<Snapshot, Error> {
             continue;
         }
         total += len;
+        // The ancestor check ran at listing time; a parent directory may
+        // have become a link since. Check again right before the open.
+        if beyond_link(path) {
+            left_out.push(format!(
+                "{path} (not read for credentials: a parent directory is a link{})",
+                sep(only)
+            ));
+            continue;
+        }
         let bytes = match read_once(&full(path), READ_MAX.min(opts.max_file_bytes)) {
             Checked::Checked(b) => b,
             Checked::NotChecked(why) => {
@@ -1467,27 +1492,135 @@ pub fn take_all(repo: &Repo, opts: &SnapshotOptions) -> Result<Vec<WorktreeSnaps
 /// One working tree's folder and the repository opened there.
 pub type OpenedWorktree = (PathBuf, Result<Repo, Error>);
 
+/// Maximum number of worktrees opened by [`worktrees`] / [`take_all`].
+const MAX_SNAPSHOT_WORKTREES: usize = 64;
+
 /// The working trees [`take_all`] snapshots (the main one and each linked
-/// worktree on disk, the train's own check worktrees left out), each opened
-/// with `repo`'s identity.
+/// worktree on disk, the train's own check worktrees left out), each verified
+/// to belong to `repo` (`common_dir` back-pointer + `config_check`) and opened
+/// with `repo`'s identity. Refuses leaf symlinks and unrelated repositories.
 pub fn worktrees(repo: &Repo) -> Result<Vec<OpenedWorktree>, Error> {
-    Ok(crate::train::worktrees(repo)?
-        .into_iter()
-        .filter(|w| !w.bare && !w.prunable && !w.is_check() && w.path.exists())
-        .map(|w| {
-            let r = Repo::open(&w.path).map(|r| r.with_identity(repo.identity().clone()));
-            (w.path, r)
-        })
-        .collect())
+    let mut out = Vec::new();
+    let mut inspected = 0usize;
+    for w in crate::train::worktrees(repo)? {
+        if w.bare || w.prunable || w.is_check() {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&w.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && w.locked.is_none() => {
+                continue;
+            }
+            Err(e) => {
+                out.push((
+                    w.path.clone(),
+                    Err(Error::Invalid(format!(
+                        "worktree {} cannot be inspected: {e}",
+                        w.path.display()
+                    ))),
+                ));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            out.push((
+                w.path.clone(),
+                Err(Error::Invalid(format!(
+                    "refusing to snapshot worktree {}: path is a symlink",
+                    w.path.display()
+                ))),
+            ));
+            continue;
+        }
+        if !meta.file_type().is_dir() {
+            out.push((
+                w.path.clone(),
+                Err(Error::Invalid(format!(
+                    "refusing to snapshot worktree {}: path is not a directory",
+                    w.path.display()
+                ))),
+            ));
+            continue;
+        }
+        if inspected >= MAX_SNAPSHOT_WORKTREES {
+            out.push((
+                w.path.clone(),
+                Err(Error::Invalid(format!(
+                    "worktree {} skipped: snapshot worktree limit ({MAX_SNAPSHOT_WORKTREES}) reached",
+                    w.path.display()
+                ))),
+            ));
+            continue;
+        }
+        inspected += 1;
+        let opened = repo
+            .worktree(&w.path)
+            .map_err(|why| Error::Invalid(format!("{}: {why}", w.path.display())))
+            .and_then(|wt| match wt.config_check(&Opts::default()) {
+                Checked::Checked(None) => Ok(wt.with_identity(repo.identity().clone())),
+                Checked::Checked(Some(why)) | Checked::NotChecked(why) => {
+                    Err(Error::Invalid(format!("{}: {why}", w.path.display())))
+                }
+            });
+        out.push((w.path, opened));
+    }
+    Ok(out)
+}
+
+type SnapshotCommit = (Oid, i64, Vec<String>, String);
+
+/// Inspects the direct parent commits in `parent_oids` without walking their
+/// ancestors (`--no-walk`) and returns the first parent (checking from last to
+/// first, since snapshots append `prev_snapshot` after `HEAD`) whose subject
+/// starts with `"snapshot:"` and is not yet in `visited`.
+fn find_prev_snapshot_parent(
+    repo: &Repo,
+    parent_oids: &[String],
+    visited: &std::collections::HashSet<String>,
+) -> Result<Option<SnapshotCommit>, Error> {
+    let candidates: Vec<&str> = parent_oids
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !visited.contains(*p) && Oid::parse(p).is_ok())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(candidates.len() + 4);
+    args.extend(["log", "--no-walk", "--format=%H%x00%ct%x00%P%x00%s"]);
+    args.extend(candidates.iter().copied());
+    args.push("--");
+    let raw = repo.ok(&args)?;
+    let mut by_oid: std::collections::HashMap<String, SnapshotCommit> =
+        std::collections::HashMap::new();
+    for rec in String::from_utf8_lossy(&raw).lines() {
+        let mut cols = rec.splitn(4, '\0');
+        let (Some(h), Some(ct), Some(ps), Some(subj)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if let Ok(oid) = Oid::parse(h) {
+            let parents: Vec<String> = ps.split_whitespace().map(str::to_owned).collect();
+            by_oid.insert(
+                h.to_owned(),
+                (oid, ct.parse().unwrap_or(0), parents, subj.to_owned()),
+            );
+        }
+    }
+    for p in parent_oids.iter().rev() {
+        if let Some(entry) = by_oid.get(p)
+            && entry.3.starts_with("snapshot:")
+        {
+            return Ok(Some(entry.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// Every snapshot commit reachable along each `refs/gitgo/snapshots/*` parent
 /// chain, latest first per ref (stopping at the first non-`snapshot:` parent
 /// commit, capped at `max_per_ref` entries per ref).
-#[allow(
-    clippy::too_many_lines,
-    reason = "walks each snapshot ref's parent chain stopping at non-snapshot commits"
-)]
 pub fn list_chain(repo: &Repo, max_per_ref: usize) -> Result<Vec<SnapshotEntry>, Error> {
     let limit = max_per_ref.max(1);
     let out = repo.ok(&[
@@ -1505,89 +1638,37 @@ pub fn list_chain(repo: &Repo, max_per_ref: usize) -> Result<Vec<SnapshotEntry>,
         };
         let tip = Oid::parse(tip_s)?;
         let committed = ts_s.parse().unwrap_or(0);
-        let tip_parents: Vec<&str> = parents_s.split_whitespace().collect();
-        if tip_parents.is_empty() || limit == 1 {
-            entries.push(SnapshotEntry {
-                refname: refname.to_owned(),
-                commit: tip,
-                timestamp: committed,
-                subject: subject.to_owned(),
-            });
-            continue;
-        }
-        // Snapshot commits record `[head, prev_snapshot]` as parents (or just
-        // `[prev_snapshot]` on an unborn branch). Excluding `tip_parents[0]`
-        // when there are 2+ parents skips normal branch history in one
-        // `git log`; we then walk only `snapshot:` parents.
-        let walk_cap = limit.saturating_mul(3).max(limit + 2).to_string();
-        let mut args: Vec<String> = vec![
-            "log".into(),
-            "-n".into(),
-            walk_cap,
-            "--format=%H%x00%ct%x00%P%x00%s".into(),
-            tip.as_str().into(),
-        ];
-        if tip_parents.len() >= 2 {
-            args.push(format!("^{}", tip_parents[0]));
-        }
-        args.push("--".into());
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let raw = repo.ok(&arg_refs)?;
-        let mut by_oid: std::collections::HashMap<String, (Oid, i64, Vec<String>, String)> =
-            std::collections::HashMap::new();
-        for rec in String::from_utf8_lossy(&raw).lines() {
-            let mut cols = rec.splitn(4, '\0');
-            let (Some(h), Some(ct), Some(ps), Some(subj)) =
-                (cols.next(), cols.next(), cols.next(), cols.next())
-            else {
-                continue;
-            };
-            if let Ok(oid) = Oid::parse(h) {
-                let parents: Vec<String> = ps.split_whitespace().map(str::to_owned).collect();
-                by_oid.insert(
-                    h.to_owned(),
-                    (oid, ct.parse().unwrap_or(0), parents, subj.to_owned()),
-                );
-            }
-        }
-        let mut cur = tip.as_str().to_owned();
+        let mut cur_parents: Vec<String> =
+            parents_s.split_whitespace().map(str::to_owned).collect();
         let mut visited = std::collections::HashSet::new();
-        let mut count = 0usize;
-        while count < limit && visited.insert(cur.clone()) {
-            let Some((oid, ts, parents, subj)) = by_oid.get(&cur) else {
-                if count == 0 {
-                    entries.push(SnapshotEntry {
-                        refname: refname.to_owned(),
-                        commit: tip.clone(),
-                        timestamp: committed,
-                        subject: subject.to_owned(),
-                    });
-                }
+        visited.insert(tip.as_str().to_owned());
+        entries.push(SnapshotEntry {
+            refname: refname.to_owned(),
+            commit: tip,
+            timestamp: committed,
+            subject: subject.to_owned(),
+        });
+        let mut count = 1usize;
+        // Walk only direct snapshot parents via `--no-walk` so switching `HEAD`
+        // across unrelated branches with deep histories never floods the walk
+        // or truncates the snapshot chain early.
+        while count < limit && !cur_parents.is_empty() {
+            let Some((oid, ts, parents, subj)) =
+                find_prev_snapshot_parent(repo, &cur_parents, &visited)?
+            else {
                 break;
             };
-            if count > 0 && !subj.starts_with("snapshot:") {
+            if !visited.insert(oid.as_str().to_owned()) {
                 break;
             }
             entries.push(SnapshotEntry {
                 refname: refname.to_owned(),
-                commit: oid.clone(),
-                timestamp: *ts,
-                subject: subj.clone(),
+                commit: oid,
+                timestamp: ts,
+                subject: subj,
             });
             count += 1;
-            let next_snap = parents
-                .iter()
-                .rev()
-                .find(|p| {
-                    by_oid
-                        .get(*p)
-                        .is_some_and(|(_, _, _, s)| s.starts_with("snapshot:"))
-                })
-                .cloned();
-            match next_snap {
-                Some(next) => cur = next,
-                None => break,
-            }
+            cur_parents = parents;
         }
     }
     Ok(entries)
@@ -1599,6 +1680,30 @@ pub fn list(repo: &Repo) -> Result<Vec<(String, Oid, i64)>, Error> {
         .into_iter()
         .map(|e| (e.refname, e.commit, e.timestamp))
         .collect())
+}
+
+/// Candidate snapshot ref names for a worktree on `branch` (or detached at
+/// `path`), including the clash-fallback `renamed/<slug>` ref.
+pub fn expected_refs_for_worktree(branch: Option<&str>, path: &str) -> Vec<String> {
+    if let Some(b) = branch {
+        vec![
+            format!("{PREFIX}heads/{b}"),
+            format!("{PREFIX}renamed/{}", slug(b)),
+        ]
+    } else {
+        let mut refs = vec![
+            format!("{PREFIX}detached/{}", slug(path)),
+            format!("{PREFIX}renamed/{}", slug(path)),
+        ];
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let canon_str = canon.to_string_lossy();
+            if canon_str != path {
+                refs.push(format!("{PREFIX}detached/{}", slug(&canon_str)));
+                refs.push(format!("{PREFIX}renamed/{}", slug(&canon_str)));
+            }
+        }
+        refs
+    }
 }
 
 /// The snapshot ref of the working tree `repo` runs in.
@@ -2076,6 +2181,81 @@ mod tests {
         assert_eq!(listed.len(), 3);
         assert_eq!(listed[0].1, third);
         assert_eq!(listed[2].1, first);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_chain_does_not_truncate_when_head_switches_branches_with_deep_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-snapshot-chain-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "initial commit"]);
+
+        // Create a side branch with 25 commits (far more than `limit * 3` for limit = 3).
+        git(&["checkout", "-q", "-b", "side"]);
+        for i in 1..=25 {
+            std::fs::write(dir.join("side.txt"), format!("side {i}\n")).unwrap();
+            git(&["add", "side.txt"]);
+            git(&["commit", "-q", "-m", &format!("side commit {i}")]);
+        }
+
+        // Detached HEAD shares a single `detached/<slug>` snapshot ref across
+        // switches between `main` and `side`.
+        let repo = Repo::open(&dir).unwrap();
+        let opts = super::SnapshotOptions::default();
+
+        git(&["checkout", "-q", "--detach", "main"]);
+        std::fs::write(dir.join("a.txt"), "snap 1\n").unwrap();
+        let super::Snapshot::Saved { commit: s1, .. } = super::take(&repo, &opts).unwrap() else {
+            panic!("expected s1 saved");
+        };
+
+        git(&["checkout", "-q", "-f", "--detach", "side"]);
+        std::fs::write(dir.join("side.txt"), "snap 2\n").unwrap();
+        let super::Snapshot::Saved { commit: s2, .. } = super::take(&repo, &opts).unwrap() else {
+            panic!("expected s2 saved");
+        };
+
+        git(&["checkout", "-q", "-f", "--detach", "main"]);
+        std::fs::write(dir.join("a.txt"), "snap 3\n").unwrap();
+        let super::Snapshot::Saved { commit: s3, .. } = super::take(&repo, &opts).unwrap() else {
+            panic!("expected s3 saved");
+        };
+
+        let chain = super::list_chain(&repo, 3).unwrap();
+        assert_eq!(
+            chain.len(),
+            3,
+            "chain truncated across branch switch: {chain:?}"
+        );
+        assert_eq!(chain[0].commit, s3);
+        assert_eq!(chain[1].commit, s2);
+        assert_eq!(chain[2].commit, s1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

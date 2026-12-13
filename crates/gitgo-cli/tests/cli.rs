@@ -2172,3 +2172,120 @@ fn check_full_shows_declared_deps_when_manifest_has_no_lockfile() {
         "expected declared count hint when no lockfile exists: {text}"
     );
 }
+
+#[test]
+fn usages_strict_fails_on_a_file_read_with_replaced_bytes_but_scan_keeps_it() {
+    let dir = repo();
+    // Latin-1 `é` is invalid UTF-8: the file is read with replacement
+    // characters, so `usages --strict` will not count it as read.
+    let mut bytes = b"// caf\xe9\n".to_vec();
+    bytes.extend_from_slice(CHECKOUT_TS.as_bytes());
+    std::fs::write(Path::new(dir.path()).join("src/latin.ts"), bytes).expect("write");
+
+    let output = gitgo(&["usages", dir.path()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = gitgo(&["usages", dir.path(), "--strict"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(
+        stderr(&output),
+        "gitgo: --strict: 1 path was read with invalid bytes replaced\n"
+    );
+
+    // `scan --strict` matches `usages --strict`: lossy files fail with exit 2.
+    let output = gitgo(&["scan", dir.path(), "--from", OLD, "--to", NEW, "--strict"]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "scan --strict must fail on a lossy file (parity with usages --strict): {output:?}"
+    );
+    assert_eq!(
+        stderr(&output),
+        "gitgo: --strict: 1 path was read with invalid bytes replaced\n"
+    );
+}
+
+#[test]
+fn auth_status_reports_an_mcp_key_and_checks_it_only_when_asked() {
+    let home = TempDir::new("auth-mcp-key-home");
+    home.write(
+        ".claude.json",
+        r#"{"mcpServers":{"gitgo":{"command":"gitgo","env":{"GITGO_API_KEY":"gg_live_mcpkey000000000000","GITGO_API_URL":"http://localhost:9"}}}}"#,
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec!["auth", "status", "--json"];
+        args.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_gitgo"))
+            .args(&args)
+            .env("HOME", home.path())
+            .env_remove("GITGO_API_KEY")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .expect("run gitgo auth status")
+    };
+
+    // Default: the key is found and reported, never sent. Shell is unconfigured so exit 1.
+    let out = run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        !stdout(&out).contains("gg_live_mcpkey"),
+        "key must stay masked"
+    );
+    let v = json(&out);
+    assert_eq!(v["configured"], false);
+    assert_eq!(v["connected"], false);
+    assert_eq!(v["verified"], false);
+    assert_eq!(v["mcp_configured"], true);
+    assert_eq!(v["mcp_source"], "Claude Code MCP config");
+    assert_eq!(v["source"], "agent_config");
+    assert_eq!(v["mcp_api_url"], "http://localhost:9");
+    assert_eq!(v["error"], Value::Null);
+
+    // Opt-in: the live check runs against the configured URL, which refuses
+    // connections here, so the gate fails with exit 1 and verified false.
+    let out = run(&["--verify-agent-key"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(json(&out)["verified"], false);
+    assert!(
+        !stdout(&out).contains("gg_live_mcpkey"),
+        "key must stay masked"
+    );
+
+    // --offline never calls the network, even with the opt-in flag; shell stays unconfigured (exit 1).
+    let out = run(&["--offline", "--verify-agent-key"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(json(&out)["verified"], false);
+
+    // A shell key beats the agent key: the shell key is reported as the source,
+    // while `mcp_source` stays consistent with `mcp_configured: true`.
+    let out = Command::new(env!("CARGO_BIN_EXE_gitgo"))
+        .args(["auth", "status", "--offline", "--json"])
+        .env("HOME", home.path())
+        .env("GITGO_API_KEY", "gg_live_envkey0000000000000")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("run gitgo auth status");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json(&out);
+    assert_eq!(v["configured"], true);
+    assert_eq!(v["source"], "env");
+    assert_eq!(v["mcp_source"], "Claude Code MCP config");
+    assert_eq!(v["mcp_configured"], true);
+
+    // A config URL that fails validation is shown sanitized, never checked,
+    // fails --verify-agent-key with exit 1, and does not fall back to the default URL.
+    home.write(
+        ".claude.json",
+        r#"{"mcpServers":{"gitgo":{"command":"gitgo","env":{"GITGO_API_KEY":"gg_live_mcpkey000000000000","GITGO_API_URL":"http://remote.example.test"}}}}"#,
+    );
+    let out = run(&["--verify-agent-key"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let v = json(&out);
+    assert_eq!(v["api_url"], "http://remote.example.test");
+    assert_eq!(v["verified"], false);
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("MCP config URL is invalid, not checked")),
+        "{v}"
+    );
+}

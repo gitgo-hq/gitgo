@@ -15,6 +15,7 @@
 //!   conflict in a checkout into a silent concatenation).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -764,12 +765,12 @@ fn check_working_tree(
         head_oids.into_iter().zip(bodies).collect()
     };
     for (path, is_utf8, new) in &readable {
-        let head_entry = if *is_utf8 {
-            head_entries.get(path).filter(|e| e.mode.starts_with("100"))
-        } else {
-            None
-        };
         if gitmodules_name(path) {
+            let head_entry = if *is_utf8 {
+                head_entries.get(path).filter(|e| e.mode.starts_with("100"))
+            } else {
+                None
+            };
             gitmodules_working_tree_check(
                 repo,
                 path,
@@ -778,11 +779,68 @@ fn check_working_tree(
                 &mut problems,
             )?;
         }
-        let old = head_entry
-            .and_then(|e| head_blobs.get(&e.oid))
-            .and_then(Option::as_deref)
-            .unwrap_or(&[]);
-        line_checks(policy, path, new, old, &mut problems);
+    }
+    let workers = crate::map_worktrees::worker_count(readable.len());
+    if workers <= 1 {
+        for (path, is_utf8, new) in &readable {
+            let head_entry = if *is_utf8 {
+                head_entries.get(path).filter(|e| e.mode.starts_with("100"))
+            } else {
+                None
+            };
+            let old = head_entry
+                .and_then(|e| head_blobs.get(&e.oid))
+                .and_then(Option::as_deref)
+                .unwrap_or(&[]);
+            line_checks(policy, path, new, old, &mut problems);
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let mut indexed: Vec<(usize, Vec<Problem>)> = Vec::with_capacity(readable.len());
+        std::thread::scope(|s| {
+            let readable = &readable;
+            let head_entries = &head_entries;
+            let head_blobs = &head_blobs;
+            let next = &next;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= readable.len() {
+                                break;
+                            }
+                            let (ref path, is_utf8, ref new) = readable[idx];
+                            let head_entry = if is_utf8 {
+                                head_entries.get(path).filter(|e| e.mode.starts_with("100"))
+                            } else {
+                                None
+                            };
+                            let old = head_entry
+                                .and_then(|e| head_blobs.get(&e.oid))
+                                .and_then(Option::as_deref)
+                                .unwrap_or(&[]);
+                            let mut file_problems = Vec::new();
+                            line_checks(policy, path, new, old, &mut file_problems);
+                            if !file_problems.is_empty() {
+                                local.push((idx, file_problems));
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    indexed.extend(part);
+                }
+            }
+        });
+        indexed.sort_by_key(|(idx, _)| *idx);
+        for (_, mut file_problems) in indexed {
+            problems.append(&mut file_problems);
+        }
     }
     if nm > 0 {
         problems.push(Problem::block(

@@ -21,17 +21,29 @@ if command -v gitgo >/dev/null 2>&1 && [ -z "${GITGO_VERSION:-}" ] && [ -z "${AC
 fi
 
 version="${GITGO_VERSION:-${ACTION_REF:-}}"
+action_repo="${ACTION_REPO:-gitgo-hq/gitgo}"
+if ! [[ "$action_repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "$action_repo" == "."/* ]] || [[ "$action_repo" == ".."/* ]] || [[ "$action_repo" == *"/." ]] || [[ "$action_repo" == *"/.." ]]; then
+  echo "::error title=GitGo::ACTION_REPO '${action_repo}' is not a valid GitHub repository (expected owner/repo)."
+  exit 1
+fi
+# Pre-release and build parts take only what semver allows (dot-separated
+# [0-9A-Za-z-] words): no `/`, `..`, `?`, `#`, or whitespace, which would lead
+# the download URL to another repository or path.
+word='[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*'
+suffix="(-$word)?(\+$word)?"
+semver_re="^[0-9]+\\.[0-9]+\\.[0-9]+${suffix}$"
+release_tag_re="^v[0-9]+\\.[0-9]+\\.[0-9]+${suffix}$"
+input_version_re="^v[0-9]+(\\.[0-9]+\\.[0-9]+${suffix})?$"
+is_release_version() {
+  [ "$1" = latest ] || [[ "$1" =~ $release_tag_re ]]
+}
+
 # `version` set by the user names a release, so it is never built from the
 # action's own source instead: 1.1.0 means v1.1.0, `latest` is the newest
 # release, and anything else that isn't a release tag stops here.
 if [ -n "${GITGO_VERSION:-}" ]; then
-  # Pre-release and build parts take only what semver allows (dot-separated
-  # [0-9A-Za-z-] words): no `/` or `..`, which would lead the download URL
-  # to another repository.
-  word='[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*'
-  suffix="(-$word)?(\+$word)?"
-  if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$suffix$ ]]; then version="v$version"; fi
-  if [ "$version" != latest ] && ! [[ "$version" =~ ^v[0-9]+(\.[0-9]+\.[0-9]+$suffix)?$ ]]; then
+  if [[ "$version" =~ $semver_re ]]; then version="v$version"; fi
+  if [ "$version" != latest ] && ! [[ "$version" =~ $input_version_re ]]; then
     echo "::error title=GitGo::version '${GITGO_VERSION}' is not a gitgo release. Use a release tag such as v1.1.0, a major tag such as v1, or latest."
     exit 1
   fi
@@ -43,12 +55,16 @@ if [[ "$version" =~ ^v[0-9]+$ ]]; then
     own="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "${GITHUB_ACTION_PATH}/Cargo.toml" | head -n 1)"
     if [ -n "$own" ]; then
       version="v$own"
+      if ! is_release_version "$version"; then
+        echo "::error title=GitGo::Cargo.toml version '${own}' is not a valid gitgo release."
+        exit 1
+      fi
     fi
   else
     # `version` names a major tag without a local Cargo.toml (a branch, a
     # commit, `uses: ./`, or the release-only action repository): resolve the
     # vN.x.y release tag on the same commit.
-    remote="https://github.com/${ACTION_REPO:-gitgo-hq/gitgo}.git"
+    remote="https://github.com/${action_repo}.git"
     # From /, so the workspace's checkout credentials are not sent; no prompt.
     if ! tags="$(cd / && GIT_TERMINAL_PROMPT=0 git ls-remote --tags "$remote" 2>&1)"; then
       echo "::error title=GitGo::could not read the tags of ${remote} to find which release ${version} points at ($(printf '%s\n' "$tags" | grep -v '^[[:space:]]*$' | tail -n 1)). Set version to a release tag such as v1.1.0."
@@ -60,9 +76,19 @@ if [[ "$version" =~ ^v[0-9]+$ ]]; then
       END {
         at = (major in peeled) ? peeled[major] : direct[major]
         if (at == "") exit
+        n_final = 0; n_pre = 0
         for (t in direct) {
           sha = (t in peeled) ? peeled[t] : direct[t]
-          if (sha == at && index(t, major ".") == 1 && t ~ /^v[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$/) print t
+          if (sha == at && index(t, major ".") == 1 && t ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/) {
+            core = t; sub(/\+.*$/, "", core)
+            if (core ~ /-/) pre[++n_pre] = t
+            else final[++n_final] = t
+          }
+        }
+        if (n_final > 0) {
+          for (i = 1; i <= n_final; i++) print final[i]
+        } else {
+          for (i = 1; i <= n_pre; i++) print pre[i]
         }
       }' | sort -V | tail -n 1)"
     if [ -z "$release" ]; then
@@ -71,6 +97,10 @@ if [[ "$version" =~ ^v[0-9]+$ ]]; then
     fi
     version="$release"
   fi
+fi
+if [ -n "${GITGO_VERSION:-}" ] && ! is_release_version "$version"; then
+  echo "::error title=GitGo::version '${GITGO_VERSION}' resolved to '${version}', which is not a valid gitgo release."
+  exit 1
 fi
 
 case "${RUNNER_OS:-}-${RUNNER_ARCH:-}" in
@@ -95,7 +125,11 @@ if [ "${RUNNER_OS:-}" = Linux ] && compgen -G '/lib/ld-musl-*' >/dev/null; then
   fix="Run the job on a glibc image, such as ubuntu-latest or a Debian-based image."
 fi
 
-tmp="${RUNNER_TEMP:-/tmp}"
+if [ -n "${RUNNER_TEMP:-}" ]; then
+  tmp="$RUNNER_TEMP"
+else
+  tmp="$(mktemp -d)"
+fi
 bin_dir="$tmp/gitgo-bin"
 mkdir -p "$bin_dir"
 
@@ -108,10 +142,27 @@ sha256() {
 # asset doesn't exist (so the caller can build instead); exits on a checksum
 # mismatch, which is never retried with a build.
 download() {
-  local base="https://github.com/${ACTION_REPO:-gitgo-hq/gitgo}/releases/download"
-  # Test hook: the action's tests serve releases from a local folder. Only a
-  # file:// URL is taken, so a job's env can't send the download to another host.
-  case "${GITGO_RELEASE_BASE:-}" in file://*) base="$GITGO_RELEASE_BASE" ;; esac
+  # Unconditional semver check right before constructing any download URL,
+  # regardless of whether version came from GITGO_VERSION, ACTION_REF,
+  # Cargo.toml, or git ls-remote.
+  if ! is_release_version "$version"; then
+    echo "::error title=GitGo::version '${version}' is not a valid gitgo release."
+    exit 1
+  fi
+  local base="https://github.com/${action_repo}/releases/download"
+  local curl_proto=(--proto '=https' --proto-redir '=https')
+  if [ -n "${GITGO_RELEASE_BASE:-}" ]; then
+    # Test hook: the action's tests serve releases from a local folder, and only
+    # when explicitly enabled via GITGO_ALLOW_FILE_RELEASE_BASE=1. Production
+    # runs reject file:// or any non-default GITGO_RELEASE_BASE.
+    if [ "${GITGO_ALLOW_FILE_RELEASE_BASE:-}" = 1 ] && [[ "$GITGO_RELEASE_BASE" == file://* ]]; then
+      base="$GITGO_RELEASE_BASE"
+      curl_proto=(--proto '=file' --proto-redir '=file')
+    else
+      echo "::error title=GitGo::GITGO_RELEASE_BASE '${GITGO_RELEASE_BASE}' is not allowed."
+      exit 1
+    fi
+  fi
   local name="gitgo-${target}.tar.gz"
   local url="$base/${version}/$name"
   # GitHub serves the newest release's assets at releases/latest/download/.
@@ -120,8 +171,8 @@ download() {
   # Relative archive names: GNU tar on Windows reads `D:\...` as a remote host.
   (
     cd "$tmp"
-    curl -fsSL --retry 3 -o "$name" "$url" || exit 3
-    curl -fsSL --retry 3 -o "$name.sha256" "$url.sha256" || exit 3
+    curl -fsSL "${curl_proto[@]}" --connect-timeout 30 --max-time 300 --retry 3 -o "$name" "$url" || exit 3
+    curl -fsSL "${curl_proto[@]}" --connect-timeout 30 --max-time 300 --retry 3 -o "$name.sha256" "$url.sha256" || exit 3
     expected="$(cut -d' ' -f1 < "$name.sha256" | tr -d '\r\n')"
     actual="$(sha256 "$name")"
     if [ -z "$expected" ] || [ "${#expected}" -ne 64 ] || [ "$expected" != "$actual" ]; then
@@ -151,7 +202,7 @@ build() {
   cp "$tmp/gitgo-root/bin/"gitgo* "$bin_dir/"
 }
 
-if [[ -n "$target" && ( "$version" = latest || "$version" =~ ^v[0-9]+(\.[0-9]+){0,2}([-+].*)?$ ) ]]; then
+if [ -n "$target" ] && is_release_version "$version"; then
   if ! download; then
     if [ -n "${GITGO_VERSION:-}" ]; then
       echo "::error title=GitGo::no gitgo release binary at ${version} for ${target}. Check that release ${version} exists, or remove version to use the action's own release."

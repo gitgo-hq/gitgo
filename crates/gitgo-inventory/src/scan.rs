@@ -4,7 +4,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -101,7 +102,7 @@ pub fn scan_directory(root: &Path, limits: ScanLimits) -> RepoInventory {
     let mut covered_lockfile_dirs: BTreeSet<(String, Ecosystem)> = BTreeSet::new();
     let mut vendor_scanner = VendorScanner::new();
     let mut unread: BTreeSet<String> = BTreeSet::new();
-    let mut source_samples = 0usize;
+    let mut source_candidates: Vec<(String, PathBuf, &'static str)> = Vec::new();
     // Track priority of detected license so root LICENSE / root manifest always
     // beats nested subdirectory licenses regardless of filesystem walk order:
     // 0 = none, 1 = nested manifest, 2 = nested LICENSE, 3 = root manifest, 4 = root LICENSE.
@@ -133,14 +134,17 @@ pub fn scan_directory(root: &Path, limits: ScanLimits) -> RepoInventory {
         .build();
 
     for entry in walker.flatten() {
-        if inv.files >= limits.max_files {
-            break;
-        }
         let Some(ft) = entry.file_type() else {
             continue;
         };
         if !ft.is_file() || ft.is_symlink() {
             continue;
+        }
+        if inv.files >= limits.max_files {
+            inv.packages_truncated = true;
+            inv.errors
+                .push(format!("scan stopped at {} files limit", limits.max_files));
+            break;
         }
         let path = entry.path();
         let Ok(rel_path) = path.strip_prefix(root) else {
@@ -172,22 +176,18 @@ pub fn scan_directory(root: &Path, limits: ScanLimits) -> RepoInventory {
             }
         }
 
-        // Language stats + streaming vendor host scan
+        // Language stats + collect bounded source samples for parallel vendor scan
         if let Some(lang) = detect_language(&rel) {
             let entry = lang_map.entry(lang).or_insert((0, 0, 0));
             entry.0 += 1;
             entry.1 = entry.1.saturating_add(len);
             if limits.scan_source_files
-                && source_samples < limits.max_source_samples
+                && source_candidates.len() < limits.max_source_samples
                 && len <= limits.max_source_sample_bytes
-                && let Ok(text) = read_text_file(path)
+                && is_vendor_scannable_language(lang)
+                && !is_non_prod(&rel)
             {
-                source_samples += 1;
-                entry.2 = entry.2.saturating_add(text.lines().count());
-                if !is_non_prod(&rel) {
-                    let prod = strip_rust_cfg_test(&rel, &text);
-                    vendor_scanner.scan_source(&rel, &prod);
-                }
+                source_candidates.push((rel.clone(), path.to_path_buf(), lang));
             }
         }
 
@@ -272,13 +272,74 @@ pub fn scan_directory(root: &Path, limits: ScanLimits) -> RepoInventory {
         }
     }
 
+    if !source_candidates.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(source_candidates.len());
+        let mut scanned: Vec<(usize, &'static str, usize, VendorScanner)> =
+            Vec::with_capacity(source_candidates.len());
+        if workers <= 1 {
+            for (idx, (rel, path, lang)) in source_candidates.iter().enumerate() {
+                if let Ok(text) = read_text_file(path) {
+                    let lines = text.lines().count();
+                    let prod = strip_rust_cfg_test(rel, &text);
+                    let mut local = VendorScanner::new();
+                    local.scan_source(rel, &prod);
+                    scanned.push((idx, *lang, lines, local));
+                }
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let candidates = &source_candidates;
+                let next = &next;
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        s.spawn(move || {
+                            let mut local_out = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= candidates.len() {
+                                    break;
+                                }
+                                let (ref rel, ref path, lang) = candidates[idx];
+                                if let Ok(text) = read_text_file(path) {
+                                    let lines = text.lines().count();
+                                    let prod = strip_rust_cfg_test(rel, &text);
+                                    let mut local = VendorScanner::new();
+                                    local.scan_source(rel, &prod);
+                                    local_out.push((idx, lang, lines, local));
+                                }
+                            }
+                            local_out
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        scanned.extend(part);
+                    }
+                }
+            });
+            scanned.sort_by_key(|(idx, _, _, _)| *idx);
+        }
+        for (_, lang, lines, local) in scanned {
+            if let Some(entry) = lang_map.get_mut(lang) {
+                entry.2 = entry.2.saturating_add(lines);
+            }
+            vendor_scanner.merge(local);
+        }
+    }
+
     // Capture exact `==` (or bare Poetry exact) pins declared in `pyproject.toml`
-    // when no PyPI lockfile already covers that directory.
+    // when no PyPI lockfile already covers that directory or an ancestor directory.
     for m in &inv.manifests {
         if m.lockfile || basename(&m.path) != "pyproject.toml" {
             continue;
         }
-        if covered_lockfile_dirs.contains(&(parent_dir(&m.path).to_owned(), m.ecosystem)) {
+        if is_dir_covered_by_lockfile(parent_dir(&m.path), m.ecosystem, &covered_lockfile_dirs) {
             continue;
         }
         let lock_path = LockPath::from(m.path.as_str());
@@ -397,16 +458,32 @@ fn detect_language(rel: &str) -> Option<&'static str> {
     })
 }
 
+fn is_vendor_scannable_language(lang: &str) -> bool {
+    !matches!(lang, "SQL" | "Shell" | "CSS" | "HTML")
+}
+
 fn is_non_prod(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     lower.contains("/tests/")
         || lower.starts_with("tests/")
         || lower.contains("/test/")
         || lower.starts_with("test/")
+        || lower.contains("/__tests__/")
+        || lower.starts_with("__tests__/")
+        || lower.contains("/__mocks__/")
+        || lower.starts_with("__mocks__/")
+        || lower.contains("/docs/")
+        || lower.starts_with("docs/")
         || lower.contains("/fixtures/")
+        || lower.starts_with("fixtures/")
         || lower.contains("/examples/")
+        || lower.starts_with("examples/")
         || lower.contains(".test.")
         || lower.contains(".spec.")
+        || lower.contains(".stories.")
+        || lower.ends_with(".d.ts")
+        || lower.ends_with(".d.mts")
+        || lower.ends_with(".d.cts")
         || lower.ends_with("_test.rs")
         || lower.ends_with("_tests.rs")
         || lower.ends_with("/tests.rs")
@@ -751,87 +828,38 @@ fn parent_dir(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
+fn is_dir_covered_by_lockfile(
+    dir: &str,
+    ecosystem: Ecosystem,
+    covered: &BTreeSet<(String, Ecosystem)>,
+) -> bool {
+    let mut cur = dir;
+    loop {
+        if covered.contains(&(cur.to_owned(), ecosystem)) {
+            return true;
+        }
+        if cur.is_empty() {
+            return false;
+        }
+        cur = parent_dir(cur);
+    }
+}
+
 /// Read a text file supporting `UTF-8`, `UTF-8` BOM, `UTF-16LE` (BOM or
 /// BOM-less), and `UTF-16BE` (BOM or BOM-less), rejecting genuine binary files
 /// containing NUL bytes with [`std::io::ErrorKind::InvalidData`].
 pub(crate) fn read_text_file(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
-    decode_text_bytes(&bytes).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid text encoding")
-    })
-}
-
-fn is_ascii_text_byte(b: u8) -> bool {
-    (0x20..=0x7E).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r')
-}
-
-fn detect_utf16_le(bytes: &[u8]) -> Option<bool> {
-    if bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-        return Some(true);
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        return Some(false);
-    }
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.len() < 4 {
-        return None;
-    }
-    let sample_len = bytes.len().min(4096) & !1;
-    let pairs = sample_len / 2;
-    let mut le_ascii = 0usize;
-    let mut be_ascii = 0usize;
-    for &pair in bytes[..sample_len].as_chunks::<2>().0 {
-        if pair[0] == 0 && pair[1] == 0 {
-            return None;
-        }
-        if pair[1] == 0 && is_ascii_text_byte(pair[0]) {
-            le_ascii += 1;
-        } else if pair[0] == 0 && is_ascii_text_byte(pair[1]) {
-            be_ascii += 1;
-        }
-    }
-    if le_ascii * 100 >= pairs * 85 {
-        Some(true)
-    } else if be_ascii * 100 >= pairs * 85 {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
-    if let Some(is_le) = detect_utf16_le(bytes) {
-        let body = if is_le {
-            bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes)
-        } else {
-            bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes)
-        };
-        let (chunks, remainder) = body.as_chunks::<2>();
-        if !remainder.is_empty() {
-            return None;
-        }
-        let units = chunks.iter().map(|&p| {
-            if is_le {
-                u16::from_le_bytes(p)
-            } else {
-                u16::from_be_bytes(p)
-            }
-        });
-        let mut out = String::with_capacity(body.len() / 2);
-        for ch in char::decode_utf16(units) {
-            out.push(ch.ok()?);
-        }
-        return Some(out);
-    }
-    if bytes.contains(&0) {
-        return None;
-    }
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    std::str::from_utf8(body).ok().map(str::to_owned)
+    gitgo_core::encoding::decode_text_strict(&bytes)
+        .map(|decoded| decoded.text)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid text encoding")
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ScanLimits, scan_directory};
+    use super::{ScanLimits, read_text_file, scan_directory};
 
     fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1000,5 +1028,166 @@ pub const PROD_URL: &str = "https://api.stripe.com/v1/charges";
             !stripped.contains("api.twilio.com"),
             "test-only vendor URL must be stripped: {stripped}"
         );
+    }
+
+    #[test]
+    fn max_files_limit_sets_packages_truncated_and_records_error() {
+        let dir = unique_tmp_dir("max-files-trunc");
+        for i in 0..4 {
+            std::fs::write(dir.join(format!("a{i}.ts")), "export const x = 1;\n").unwrap();
+        }
+        let limited = scan_directory(
+            &dir,
+            ScanLimits {
+                max_files: 2,
+                ..ScanLimits::default()
+            },
+        );
+        assert_eq!(limited.files, 2);
+        assert!(limited.packages_truncated);
+        assert!(
+            limited
+                .errors
+                .iter()
+                .any(|e| e == "scan stopped at 2 files limit"),
+            "{:?}",
+            limited.errors
+        );
+
+        // Visiting exactly `max_files` files (plus an empty subdir) does not truncate.
+        std::fs::create_dir_all(dir.join("zzz_empty_dir")).unwrap();
+        let exact = scan_directory(
+            &dir,
+            ScanLimits {
+                max_files: 4,
+                ..ScanLimits::default()
+            },
+        );
+        assert_eq!(exact.files, 4);
+        assert!(!exact.packages_truncated);
+        assert!(exact.errors.is_empty(), "{:?}", exact.errors);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ancestor_lockfile_prevents_monorepo_member_pyproject_pin_duplication() {
+        let dir = unique_tmp_dir("uv-monorepo");
+        std::fs::write(
+            dir.join("uv.lock"),
+            "version = 1\n\n[[package]]\nname = \"stripe\"\nversion = \"12.1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("packages/api")).unwrap();
+        std::fs::write(
+            dir.join("packages/api/pyproject.toml"),
+            "[project]\nname = \"api\"\ndependencies = [\"stripe==12.0.0\"]\n",
+        )
+        .unwrap();
+
+        let inv = scan_directory(&dir, ScanLimits::default());
+        assert_eq!(inv.packages.len(), 1, "{:?}", inv.packages);
+        assert_eq!(inv.packages[0].version, "12.1.0");
+        assert_eq!(inv.packages[0].path.as_str(), "uv.lock");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_prod_and_markup_files_do_not_consume_source_sample_budget() {
+        let dir = unique_tmp_dir("budget-waste");
+        std::fs::create_dir_all(dir.join("__tests__")).unwrap();
+        std::fs::create_dir_all(dir.join("__mocks__")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        // Alphabetically BEFORE `src/z_prod.ts`, write files that must not
+        // consume the 1-file source scan budget or trigger vendor links.
+        std::fs::write(dir.join("a_style.css"), "body { color: red; }\n").unwrap();
+        std::fs::write(
+            dir.join("a_page.html"),
+            "<html>https://api.twilio.com</html>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a_schema.sql"),
+            "SELECT 'https://api.openai.com';\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("a_run.sh"), "curl https://api.resend.com\n").unwrap();
+        std::fs::write(
+            dir.join("__tests__/billing.ts"),
+            "import Stripe from \"stripe\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("__mocks__/stripe.ts"),
+            "export const url = 'https://api.stripe.com';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("docs/guide.ts"),
+            "export const url = 'https://api.anthropic.com';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/Button.stories.tsx"),
+            "export const url = 'https://api.linear.app';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/ambient.d.ts"),
+            "import type Stripe from \"stripe\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/z_prod.ts"),
+            "import { S3Client } from \"@aws-sdk/client-s3\";\n",
+        )
+        .unwrap();
+
+        let inv = scan_directory(
+            &dir,
+            ScanLimits {
+                max_source_samples: 1,
+                ..ScanLimits::default()
+            },
+        );
+
+        // Language file/byte counts stay accurate for CSS/HTML/SQL/Shell.
+        for lang in ["CSS", "HTML", "SQL", "Shell"] {
+            let stat = inv
+                .languages
+                .iter()
+                .find(|l| l.name == lang)
+                .unwrap_or_else(|| panic!("missing {lang} in {:?}", inv.languages));
+            assert_eq!(stat.files, 1);
+            assert!(stat.bytes > 0);
+            assert_eq!(stat.lines, 0);
+        }
+
+        // The 1-file sample budget reached `src/z_prod.ts` and ignored all non-prod files.
+        let slugs: Vec<&str> = inv.vendors.iter().map(|v| v.vendor.as_str()).collect();
+        assert_eq!(slugs, vec!["aws"], "{:?}", inv.vendors);
+        assert_eq!(inv.vendors[0].sites.len(), 1);
+        assert_eq!(inv.vendors[0].sites[0].path, "src/z_prod.ts");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_bomless_utf16_with_cjk_text_and_rejects_non_utf8_bytes() {
+        let dir = unique_tmp_dir("bomless-cjk");
+        let body = r#"{"name":"web","description":"用户名称数据、用户名称数据、用户名称数据、用户名称数据。","dependencies":{"stripe":"17.0.0"}}"#;
+        let bytes = encode_utf16(body, true, false);
+        let path = dir.join("package.json");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_text_file(&path).unwrap(), body);
+
+        // Single-byte CP1252 text is still not decoded as text.
+        let cp1252 = dir.join("legacy.ts");
+        std::fs::write(&cp1252, [b'c', b'a', b'f', 0xE9, b'\n']).unwrap();
+        assert!(read_text_file(&cp1252).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

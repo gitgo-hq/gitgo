@@ -73,6 +73,8 @@ done
 gitgo bump --base origin/main --specs specs
 ```
 
+A changed call to a Stripe API version whose description is not in `--specs` or the default cache (`~/.cache/gitgo/specs`) is not checked. The check reports one notice per API version without downloading anything. `gitgo check --api --specs DIR` takes the same directory. `gitgo bump --require-checked` exits 3 instead when a moved or used version was not checked, and its first output line names the descriptions to get.
+
 ## Check your own API before you publish it
 
 If the repository publishes an OpenAPI file, compare it without scanning code:

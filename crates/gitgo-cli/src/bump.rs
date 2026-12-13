@@ -6,7 +6,7 @@
 //! descriptions a check needs and where to download them; the check reads
 //! them from `--specs DIR`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -70,6 +70,11 @@ pub(crate) struct BumpArgs {
     /// file name under `--specs`. Then exit.
     #[arg(long)]
     list_specs: bool,
+    /// Exit 3 when an API description a moved or used vendor version needs
+    /// is missing, so its API impact was not checked. The first output line
+    /// says which. Without it, a missing description is not an exit code.
+    #[arg(long)]
+    require_checked: bool,
     #[arg(long, value_enum, default_value_t = BumpFormat::Text)]
     format: BumpFormat,
     /// Shorthand for `--format json`.
@@ -515,6 +520,46 @@ fn spec_file(vendor: Vendor, api: &str) -> String {
     format!("{}/{api}.json", vendor.as_str())
 }
 
+/// Strictly validates a vendor/version path component so spec cache lookups
+/// can never traverse outside `--specs` or the cache directory (rejecting
+/// empty strings, `..`, `/`, `\`, NUL, leading/trailing dots, and any other
+/// unsafe characters).
+fn is_safe_spec_component(component: &str) -> bool {
+    !component.is_empty()
+        && !component.starts_with('.')
+        && !component.ends_with('.')
+        && !component.contains("..")
+        && !component.contains('/')
+        && !component.contains('\\')
+        && !component.contains('\0')
+        && component
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The description of `api` the check reads: under `specs`, else in the
+/// default cache, the places conformance reads too. Refuses unsafe version
+/// components and symlinked vendor directories or spec files.
+fn spec_file_for(specs: Option<&Path>, vendor: Vendor, api: &str) -> Option<PathBuf> {
+    if !is_safe_spec_component(vendor.as_str()) || !is_safe_spec_component(api) {
+        return None;
+    }
+    let rel = spec_file(vendor, api);
+    [specs.map(Path::to_path_buf), default_specs_cache_dir()]
+        .into_iter()
+        .flatten()
+        .find_map(|dir| {
+            let vendor_dir = dir.join(vendor.as_str());
+            let dir_meta = std::fs::symlink_metadata(&vendor_dir).ok()?;
+            if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                return None;
+            }
+            let path = dir.join(&rel);
+            let file_meta = std::fs::symlink_metadata(&path).ok()?;
+            (!file_meta.file_type().is_symlink() && file_meta.file_type().is_file()).then_some(path)
+        })
+}
+
 enum Checked {
     Unchanged,
     Compared {
@@ -547,35 +592,57 @@ fn compare(
     look: Look,
 ) -> Result<Checked, CliError> {
     let vendor = change.vendor;
-    let Some(dir) = &args.specs else {
-        return Ok(Checked::NotCompared(
-            "run with `--specs DIR` to compare; `--list-specs` prints what to download.".into(),
-        ));
-    };
     let mut docs = Vec::new();
+    // Why a pass would not be one: a description stands in for another version.
+    let mut stand_in = None;
     for api in [from, to] {
-        let file = dir.join(spec_file(vendor, api));
-        if !file.is_file() {
+        if !is_safe_spec_component(api) {
+            return Ok(Checked::NotCompared(format!(
+                "invalid {vendor} API version `{api}`: refusing unsafe spec path."
+            )));
+        }
+        let Some(file) = spec_file_for(args.specs.as_deref(), vendor, api) else {
+            let Some(dir) = &args.specs else {
+                if vendor == Vendor::Stripe
+                    && let Some(missing) = [from, to]
+                        .into_iter()
+                        .find(|ver| stripe_spec_url(ver).is_none())
+                {
+                    return Ok(Checked::NotCompared(format!(
+                        "GitGo has no bundled description of Stripe API version `{missing}` (nothing in code was checked; provide an OpenAPI spec at `--specs DIR/{}` to compare).",
+                        spec_file(vendor, missing)
+                    )));
+                }
+                return Ok(Checked::NotCompared(
+                    "run with `--specs DIR` to compare; `--list-specs` prints what to download."
+                        .into(),
+                ));
+            };
             let source = match vendor {
                 Vendor::Stripe => stripe_spec_url(api),
                 Vendor::Shopify => None,
             };
+            let expected = dir.join(spec_file(vendor, api));
             return Ok(Checked::NotCompared(match source {
                 Some(url) => format!(
-                    "no description of {vendor} API version `{api}` at `{}` (download it from {url}).",
-                    file.display()
+                    "no description of {vendor} API version `{api}` at `{}` (download it from {url}); nothing in code was checked.",
+                    expected.display()
                 ),
                 None => match vendor {
                     Vendor::Shopify => "GitGo cannot compare Shopify API versions yet.".to_owned(),
                     Vendor::Stripe => {
-                        format!("GitGo has no description of Stripe API version `{api}`.")
+                        format!(
+                            "GitGo has no bundled description of Stripe API version `{api}` (nothing in code was checked; provide an OpenAPI spec at `{}` via `--specs`).",
+                            expected.display()
+                        )
                     }
                 },
             }));
-        }
+        };
         let doc = read_spec(&file)?;
         // Stripe's descriptions state their version; one saved under another
-        // version's name diffs the wrong pair.
+        // version's name diffs the wrong pair. What that pair finds is
+        // reported, but finding nothing is not a pass: it used to be one.
         let described = doc.api_version();
         if vendor == Vendor::Stripe && !described.is_empty() && described != api {
             eprintln!(
@@ -584,6 +651,14 @@ fn compare(
                 clean(described),
                 clean(api)
             );
+            let fetch = stripe_spec_url(api).map_or_else(
+                || format!(" GitGo has no description of `{api}`."),
+                |url| format!(" Download `{api}` from {url}."),
+            );
+            stand_in.get_or_insert(format!(
+                "`{}` describes Stripe API version `{described}`, not `{api}`.{fetch}",
+                file.display()
+            ));
         }
         docs.push(doc);
     }
@@ -598,10 +673,20 @@ fn compare(
         include_info: false,
         ..DiffOptions::default()
     };
-    let mut diff = diff_documents(old, new, &options).map_err(|source| CliError::Spec {
-        path: format!("{vendor} {from} -> {to}"),
-        source,
-    })?;
+    // Code reads past an expanded id (`sub.discounts[].coupon` after
+    // `expand: ['discounts']`), so changes inside expandable fields are
+    // compared too. Some older pairs of descriptions are then past the
+    // diff's work limit; those are compared without them.
+    let expanded = DiffOptions {
+        follow_expansions: look != Look::SdkMethods,
+        ..options
+    };
+    let mut diff = diff_documents(old, new, &expanded)
+        .or_else(|_| diff_documents(old, new, &options))
+        .map_err(|source| CliError::Spec {
+            path: format!("{vendor} {from} -> {to}"),
+            source,
+        })?;
     if look == Look::SdkMethods {
         diff.changes
             .retain(|c| matches!(c.kind, ChangeKind::OperationRemoved));
@@ -659,6 +744,9 @@ fn compare(
                     wording::removed_from_sdk(&impact.change, vendor, to, older);
             }
         }
+    }
+    if let (true, Some(reason)) = (impacts.is_empty(), stand_in) {
+        return Ok(Checked::NotCompared(reason));
     }
     Ok(Checked::Compared { diff, impacts })
 }
@@ -804,19 +892,32 @@ fn json(
             }));
         }
     }
-    findings.extend(conformance.iter().map(|finding| FindingJson {
-        file: finding.path.clone(),
-        line: u64::try_from(finding.line).unwrap_or(u64::MAX),
-        column: 1,
-        severity: if finding.blocking {
-            Severity::Breaking
-        } else {
-            Severity::Risky
-        },
-        rule_id: finding.rule_code.clone(),
-        vendor: finding.vendor.clone(),
-        message: format!("{} — {}", finding.title, finding.detail),
-    }));
+    findings.extend(
+        conformance
+            .iter()
+            .filter(|finding| !is_not_checked(finding))
+            .map(|finding| FindingJson {
+                file: finding.path.clone(),
+                line: u64::try_from(finding.line).unwrap_or(u64::MAX),
+                column: 1,
+                severity: if finding.blocking {
+                    Severity::Breaking
+                } else {
+                    Severity::Risky
+                },
+                rule_id: finding.rule_code.clone(),
+                vendor: finding.vendor.clone(),
+                message: format!("{} — {}", finding.title, finding.detail),
+            }),
+    );
+    // Calls not compared are not findings; they say what the check did not cover.
+    let mut warnings = warnings.to_vec();
+    warnings.extend(
+        conformance
+            .iter()
+            .filter(|finding| is_not_checked(finding))
+            .map(|finding| format!("{} — {}", finding.title, finding.detail)),
+    );
     let body = BumpJson {
         conclusion: rendered.conclusion,
         title: &rendered.title,
@@ -824,13 +925,17 @@ fn json(
         changes,
         findings,
         not_compared_files: Some(skipped.total()).filter(|n| *n > 0),
-        warnings: warnings.to_vec(),
+        warnings,
     };
     let mut text = serde_json::to_string_pretty(&body)?;
     text.push('\n');
     Ok(text)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "linear text formatter for bump title, neutral banner, evidence, notes, and impacts"
+)]
 fn text(
     results: &[(VersionChange, Checked)],
     conformance: &[ApiConformanceFinding],
@@ -838,6 +943,11 @@ fn text(
     unpinned: &[UnpinnedClient],
 ) -> String {
     let mut out = format!("{}\n", clean(&rendered.title));
+    if rendered.conclusion == Conclusion::Neutral {
+        out.push_str(
+            "warning: not checked — one or more API/SDK checks could not be completed (exit 0 does not mean code was verified)\n",
+        );
+    }
     for (change, checked) in results {
         if change.moves() {
             let _ = writeln!(
@@ -866,9 +976,24 @@ fn text(
             );
         }
         for pin in &change.pin_changes {
+            let also = if pin.also_in.is_empty() {
+                String::new()
+            } else {
+                const SHOWN: usize = 3;
+                let mut names: Vec<String> = pin
+                    .also_in
+                    .iter()
+                    .take(SHOWN)
+                    .map(|p| clean(p).into_owned())
+                    .collect();
+                if pin.also_in.len() > SHOWN {
+                    names.push("…".to_owned());
+                }
+                format!(" (+{} more: {})", pin.also_in.len(), names.join(", "))
+            };
             let _ = writeln!(
                 out,
-                "  pinned {} -> {} in {}",
+                "  pinned {} -> {} in {}{also}",
                 if pin.from.is_empty() {
                     "none".to_owned()
                 } else {
@@ -904,6 +1029,11 @@ fn text(
         }
         for line in unpinned_lines(change, unpinned, str::to_owned) {
             let _ = writeln!(out, "  {}", clean(&line));
+        }
+        for note in &change.notes {
+            if !note.text.contains("creates a client without apiVersion:") {
+                let _ = writeln!(out, "  note: {}", clean(&note.text));
+            }
         }
         match checked {
             Checked::Unchanged => out.push_str("  requests keep their API version\n"),
@@ -942,7 +1072,9 @@ fn write_conformance_text(out: &mut String, conformance: &[ApiConformanceFinding
     }
     out.push_str("\nAPI conformance (changed files)\n");
     for finding in conformance {
-        let severity = if finding.blocking {
+        let severity = if is_not_checked(finding) {
+            "NOT CHECKED"
+        } else if finding.blocking {
             "BREAKING"
         } else {
             "RISKY"
@@ -1142,18 +1274,55 @@ fn unpinned_lines(
 }
 
 /// `text` as a Markdown code span: a path from the repository renders as
-/// itself, not as a link, mention or HTML.
+/// itself, not as a link, mention or HTML. Backticks and control characters
+/// are dropped, pipes escaped for tables, and text containing backslashes
+/// falls back to [`markdown_cell`] so `\|` cannot break out of a table cell.
 fn markdown_code(text: &str) -> String {
-    let text: String = text
+    let clean: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
         .chars()
         .filter(|c| *c != '`' && !c.is_control())
         .collect();
-    format!("`{text}`")
+    if clean.is_empty() {
+        return "` `".to_owned();
+    }
+    if clean.contains('\\') {
+        return markdown_cell(&clean);
+    }
+    format!("`{}`", clean.replace('|', "\\|"))
 }
 
-/// `vendor version url file` for every description the check needs.
-fn list_specs(resolved: &[VersionChange]) -> String {
+/// `vendor version url file` for every description the check needs: the
+/// versions the moves name, pinned/SDK versions, and the Stripe versions
+/// changed call sites use.
+fn list_specs(
+    resolved: &[VersionChange],
+    pinned: &[CodePin],
+    head_sdks: &[SdkChange],
+    call_site_versions: &BTreeSet<String>,
+) -> String {
     let mut needed = BTreeSet::new();
+    for api in call_site_versions {
+        needed.insert((Vendor::Stripe, api.clone()));
+    }
+    // The version each code pin names is checked even when no SDK moved.
+    for pin in pinned.iter().filter(|p| p.vendor == Vendor::Stripe) {
+        needed.insert((pin.vendor, pin.value.clone()));
+    }
+    // Installed Stripe SDK manifests/lockfiles decide active versions for
+    // conformance checks even when the SDK did not change in this diff.
+    for sdk in head_sdks.iter().filter(|s| s.vendor == Vendor::Stripe) {
+        if let Some(version) = sdk.to_version {
+            if let DefaultApi::Pinned { api, .. } = stripe_default_api(sdk.sdk, version) {
+                needed.insert((Vendor::Stripe, api.to_owned()));
+            }
+            if let Some(api) = built_for(sdk.sdk, version) {
+                needed.insert((Vendor::Stripe, api.to_owned()));
+            }
+        }
+    }
     for change in resolved {
         if let (true, Some((from, to))) = (change.moves(), change.versions()) {
             needed.insert((change.vendor, from.to_owned()));
@@ -1326,6 +1495,13 @@ fn not_covered(
     warnings
 }
 
+/// Metadata attached to a grouped `api:not_checked` finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotCheckedMeta {
+    pub(crate) calls: usize,
+    pub(crate) unknown_version: bool,
+}
+
 /// A removed operation or response field detected against the repository's
 /// active vendor API version, even when the SDK version itself did not change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1337,6 +1513,7 @@ pub(crate) struct ApiConformanceFinding {
     pub(crate) title: String,
     pub(crate) detail: String,
     pub(crate) blocking: bool,
+    pub(crate) not_checked: Option<NotCheckedMeta>,
 }
 
 /// Check source files in `repo_dir` against the repository's active Stripe API
@@ -1350,23 +1527,117 @@ pub(crate) fn check_api_conformance(
     specs_dir: Option<&Path>,
     only_files: Option<&HashSet<String>>,
 ) -> Result<Vec<ApiConformanceFinding>, CliError> {
-    check_api_conformance_with_options(repo_dir, base_ref, specs_dir, only_files, false)
+    Ok(conformance_run(repo_dir, base_ref, specs_dir, only_files, false)?.findings)
 }
 
-fn check_api_conformance_with_options(
+/// What the conformance pass found, and what it could not check.
+#[derive(Debug, Default)]
+struct ConformanceRun {
+    findings: Vec<ApiConformanceFinding>,
+    /// Changed Stripe call sites checked against the catalog or a loaded
+    /// description.
+    checked_sites: usize,
+    /// Stripe API versions the changed call sites use (request and SDK).
+    versions: BTreeSet<String>,
+    /// Versions with no description loaded, and the call sites waiting on them.
+    unloaded_versions: BTreeSet<String>,
+    unloaded_sites: usize,
+    /// Changed Stripe call sites with no resolvable API version.
+    unknown_version_sites: usize,
+    /// Changed Stripe call sites that map to no API operation: not compared.
+    unmapped_sites: usize,
+}
+
+impl ConformanceRun {
+    /// The check run title for a check whose versions did not move, when
+    /// this pass checked or could not check something: says which.
+    fn unchanged_title(&self, blocking: usize) -> Option<String> {
+        let issues = || {
+            format!(
+                "{} in changed files",
+                plural(
+                    self.findings.len(),
+                    "breaking API conformance issue",
+                    "breaking API conformance issues"
+                )
+            )
+        };
+        let joined = |set: &BTreeSet<String>| {
+            set.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if blocking > 0 {
+            return Some(issues());
+        }
+        if !self.unloaded_versions.is_empty() {
+            return Some(format!(
+                "{} not checked: description for Stripe API {} not loaded",
+                plural(
+                    self.unloaded_sites,
+                    "changed call site",
+                    "changed call sites"
+                ),
+                joined(&self.unloaded_versions)
+            ));
+        }
+        if self.unmapped_sites > 0 {
+            let checked = if self.checked_sites > 0 {
+                format!(
+                    "{} checked against Stripe API {}; ",
+                    plural(
+                        self.checked_sites,
+                        "changed call site",
+                        "changed call sites"
+                    ),
+                    joined(&self.versions)
+                )
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "No API version change; {checked}{} not checked: no API operation found for them",
+                plural(
+                    self.unmapped_sites,
+                    "changed call site",
+                    "changed call sites"
+                )
+            ));
+        }
+        if self.checked_sites > 0 {
+            return Some(format!(
+                "No API version change; {} checked against Stripe API {}",
+                plural(
+                    self.checked_sites,
+                    "changed call site",
+                    "changed call sites"
+                ),
+                joined(&self.versions)
+            ));
+        }
+        (!self.findings.is_empty()).then(issues)
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "orchestrates active-version resolution, call/typed conformance, and stale lockfile checks"
+)]
+fn conformance_run(
     repo_dir: &Path,
     base_ref: Option<&str>,
     specs_dir: Option<&Path>,
     only_files: Option<&HashSet<String>>,
     include_tests: bool,
-) -> Result<Vec<ApiConformanceFinding>, CliError> {
+) -> Result<ConformanceRun, CliError> {
     let owned_filter = match (only_files, base_ref) {
         (Some(_), _) | (None, None) => None,
         (None, Some(base)) => Some(conformance_changed_files(repo_dir, base)?),
     };
     let target_files = only_files.or(owned_filter.as_ref());
     if target_files.is_some_and(HashSet::is_empty) {
-        return Ok(Vec::new());
+        return Ok(ConformanceRun::default());
     }
 
     let (sdks, roots) = read_head_sdk_manifests(repo_dir);
@@ -1384,9 +1655,6 @@ fn check_api_conformance_with_options(
         .filter_map(CodePin::from_usage)
         .filter(|p| p.vendor == Vendor::Stripe)
         .collect();
-    if pins.is_empty() && sdks.is_empty() {
-        return Ok(Vec::new());
-    }
     let unpinned: Vec<UnpinnedClient> = report
         .usages
         .iter()
@@ -1400,14 +1668,26 @@ fn check_api_conformance_with_options(
         target_files,
         specs_dir,
     };
+    let has_targeted_stripe = report.usages.iter().any(|usage| state.targets(usage));
+    if !has_targeted_stripe && pins.is_empty() && sdks.is_empty() {
+        return Ok(ConformanceRun::default());
+    }
 
     let mut spec_cache: HashMap<String, Option<OperationIndex>> = HashMap::new();
-    let mut findings = Vec::new();
+    let mut run = ConformanceRun::default();
+    let mut unchecked: UncheckedCalls = BTreeMap::new();
     for usage in &report.usages {
         if !state.targets(usage) {
             continue;
         }
         let Some((wire_ver, sdk_ver)) = state.versions_for(&usage.span.file) else {
+            if usage.kind == UsageKind::Call {
+                run.unknown_version_sites += 1;
+                unchecked
+                    .entry(None)
+                    .or_default()
+                    .push(UncheckedCall::of(usage));
+            }
             continue;
         };
         let is_raw = usage.sdk_path == "rawRequest" || usage.sdk_path.starts_with("fetch ");
@@ -1419,29 +1699,151 @@ fn check_api_conformance_with_options(
         let active_index = spec_cache
             .entry(op_ver.to_owned())
             .or_insert_with(|| load_active_stripe_index(op_ver, specs_dir));
-        check_stripe_usage_conformance(
+        if usage.kind == UsageKind::Call {
+            run.versions.insert(wire_ver.clone());
+            run.versions.insert(op_ver.to_owned());
+        }
+        let outcome = check_stripe_usage_conformance(
             usage,
             &wire_ver,
             op_ver,
             active_index.as_ref(),
-            &mut findings,
+            &mut run.findings,
+            &mut unchecked,
         );
+        if usage.kind != UsageKind::Call {
+            continue;
+        }
+        match outcome {
+            CallCheck::Checked => run.checked_sites += 1,
+            CallCheck::Unmapped => run.unmapped_sites += 1,
+            CallCheck::NotLoaded => {
+                run.unloaded_sites += 1;
+                run.unloaded_versions.insert(op_ver.to_owned());
+            }
+        }
     }
-    check_typed_conformance(
-        repo_dir,
-        &state,
-        &mut spec_cache,
-        include_tests,
-        &mut findings,
-    )?;
+    if !pins.is_empty() || !sdks.is_empty() {
+        check_typed_conformance(
+            repo_dir,
+            &state,
+            &mut spec_cache,
+            include_tests,
+            &mut run.findings,
+        )?;
+    }
+    run.findings.extend(stale_lockfile_findings(&sdks));
+    push_unchecked_findings(unchecked, &mut run.findings);
 
-    findings.sort_by(|a, b| {
+    run.findings.sort_by(|a, b| {
         (&a.path, a.line, &a.rule_code, &a.title).cmp(&(&b.path, b.line, &b.rule_code, &b.title))
     });
-    findings.dedup_by(|a, b| {
+    run.findings.dedup_by(|a, b| {
         a.path == b.path && a.line == b.line && a.rule_code == b.rule_code && a.title == b.title
     });
-    Ok(findings)
+    Ok(run)
+}
+
+/// The manifest entry that names the same package as `lock`, in the same
+/// directory, with a version.
+fn manifest_pin_for<'a>(sdks: &'a [SdkChange], lock: &SdkChange) -> Option<&'a SdkChange> {
+    sdks.iter().find(|m| {
+        m.vendor == Vendor::Stripe
+            && m.source == SourceKind::Manifest
+            && m.sdk.ecosystem() == lock.sdk.ecosystem()
+            && m.package == lock.package
+            && dir_of(&m.path) == dir_of(&lock.path)
+            && m.to_version.is_some()
+    })
+}
+
+/// A lockfile that installs another version than its manifest requires: a
+/// warning, since the install would fix it. Removal checks use the manifest.
+fn stale_lockfile_findings(sdks: &[SdkChange]) -> Vec<ApiConformanceFinding> {
+    sdks.iter()
+        .filter(|lock| lock.vendor == Vendor::Stripe && lock.source == SourceKind::Lockfile)
+        .filter_map(|lock| {
+            let manifest = manifest_pin_for(sdks, lock)?;
+            let (wanted, installed) = (manifest.to_version?, lock.to_version?);
+            (wanted != installed).then(|| ApiConformanceFinding {
+                path: lock.path.clone(),
+                line: lock
+                    .line
+                    .map_or(1, |line| usize::try_from(line).unwrap_or(1)),
+                vendor: "stripe".to_owned(),
+                rule_code: "api:stale_lockfile".to_owned(),
+                title: format!(
+                    "{} says stripe {wanted} and the lockfile says {installed}",
+                    manifest.path
+                ),
+                detail: format!(
+                    "Run the install to bring the lockfile in line with the manifest. Removal \
+                     checks use {wanted}."
+                ),
+                blocking: false,
+                not_checked: None,
+            })
+        })
+        .collect()
+}
+
+/// Emit one grouped `api:not_checked` finding per active Stripe API version
+/// (or `None` when no version could be resolved).
+fn push_unchecked_findings(unchecked: UncheckedCalls, findings: &mut Vec<ApiConformanceFinding>) {
+    for (version, mut calls) in unchecked {
+        calls.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        let names: Vec<String> = calls.iter().map(|c| c.name.clone()).collect();
+        let (title, detail) = wording::calls_not_checked(version.as_deref(), &names);
+        let first = &calls[0];
+        findings.push(ApiConformanceFinding {
+            path: first.path.clone(),
+            line: first.line,
+            vendor: "stripe".to_owned(),
+            rule_code: NOT_CHECKED_RULE.to_owned(),
+            title,
+            detail,
+            blocking: false,
+            not_checked: Some(NotCheckedMeta {
+                calls: calls.len(),
+                unknown_version: version.is_none(),
+            }),
+        });
+    }
+}
+
+/// The rule code of a call GitGo could not compare with the API.
+pub(crate) const NOT_CHECKED_RULE: &str = "api:not_checked";
+
+/// A call that could not be compared, with the call's location and the
+/// name a reader knows it by.
+#[derive(Debug, Clone)]
+struct UncheckedCall {
+    path: String,
+    line: usize,
+    name: String,
+}
+
+impl UncheckedCall {
+    fn of(usage: &ApiUsage) -> Self {
+        let name = match &usage.operation {
+            Some(op) => format!("{} {}", op.method, op.path),
+            None => usage.sdk_path.clone(),
+        };
+        Self {
+            path: usage.span.file.clone(),
+            line: conformance_line(usage),
+            name,
+        }
+    }
+}
+
+/// Unchecked calls per Stripe API version; `None` when no version was read.
+type UncheckedCalls = BTreeMap<Option<String>, Vec<UncheckedCall>>;
+
+fn conformance_line(usage: &ApiUsage) -> usize {
+    usize::try_from(usage.span.start.line)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
 }
 
 struct ConformanceContext<'a> {
@@ -1463,6 +1865,37 @@ impl ConformanceContext<'_> {
 
     fn versions_for(&self, file: &str) -> Option<(String, String)> {
         active_stripe_versions_for_file(file, self.pins, self.unpinned, self.sdks, self.roots)
+    }
+}
+
+fn synthetic_stripe_field_index() -> OperationIndex {
+    let doc = gitgo_spec::Document::from_value(serde_json::json!({
+        "openapi": "3.0.0",
+        "info": { "title": "Stripe API", "version": "synthetic" },
+        "paths": {
+            "/v1/subscriptions/{id}": {
+                "get": { "responses": { "200": { "description": "ok" } } }
+            },
+            "/v1/invoices/{id}": {
+                "get": { "responses": { "200": { "description": "ok" } } }
+            },
+            "/v1/customers/{id}": {
+                "get": { "responses": { "200": { "description": "ok" } } }
+            },
+            "/v1/payment_intents/{id}": {
+                "get": { "responses": { "200": { "description": "ok" } } }
+            },
+            "/v1/discounts/{id}": {
+                "get": { "responses": { "200": { "description": "ok" } } }
+            },
+            "/v1/promotion_codes/{id}": {
+                "get": { "responses": { "200": { "description": "ok" } } }
+            }
+        }
+    }));
+    match doc {
+        Ok(doc) => OperationIndex::from_document(&doc),
+        Err(_) => OperationIndex::new(),
     }
 }
 
@@ -1489,7 +1922,7 @@ fn check_typed_conformance(
         have_spec = true;
     }
     if !have_spec {
-        return Ok(());
+        combined = synthetic_stripe_field_index();
     }
     let typed_report = scan(
         repo_dir,
@@ -1510,10 +1943,21 @@ fn check_typed_conformance(
             continue;
         }
         if let Some((wire_ver, _)) = state.versions_for(&usage.span.file) {
-            check_stripe_field_conformance(usage, &wire_ver, findings);
+            check_stripe_field_conformance(usage, &wire_ver, None, findings);
         }
     }
     Ok(())
+}
+
+/// How one changed Stripe call site was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallCheck {
+    /// Compared with the catalog or a loaded description, or not a call.
+    Checked,
+    /// No description of the active version is loaded.
+    NotLoaded,
+    /// The call maps to no API operation, so nothing was compared.
+    Unmapped,
 }
 
 fn check_stripe_usage_conformance(
@@ -1522,7 +1966,9 @@ fn check_stripe_usage_conformance(
     op_ver: &str,
     active_index: Option<&OperationIndex>,
     findings: &mut Vec<ApiConformanceFinding>,
-) {
+    unchecked: &mut UncheckedCalls,
+) -> CallCheck {
+    let mut outcome = CallCheck::Checked;
     if usage.kind == UsageKind::Call {
         let is_raw = usage.sdk_path == "rawRequest" || usage.sdk_path.starts_with("fetch ");
         let mut candidates: Vec<OperationRef> = Vec::new();
@@ -1536,92 +1982,142 @@ fn check_stripe_usage_conformance(
                 }
             }
         }
-        let line = usize::try_from(usage.span.start.line)
-            .unwrap_or(usize::MAX)
-            .saturating_add(1);
+        let line = conformance_line(usage);
         let mut matched_catalog = false;
         for op in &candidates {
             if let Some(rem) = known_operation_removal(op.method.as_str(), &op.path, op_ver) {
+                let name = format!("{} {}", op.method, op.path);
+                let (title, detail) =
+                    wording::call_removed(&name, rem.removed_in, rem.replacement, op_ver, wire_ver);
                 findings.push(ApiConformanceFinding {
                     path: usage.span.file.clone(),
                     line,
                     vendor: "stripe".to_owned(),
                     rule_code: "api:removed_operation".to_owned(),
-                    title: format!(
-                        "{} {} was removed in Stripe API {}",
-                        op.method, op.path, rem.removed_in
-                    ),
-                    detail: format!(
-                        "Active Stripe API version is {op_ver}. Replace with {}.",
-                        rem.replacement
-                    ),
+                    title,
+                    detail,
                     blocking: true,
+                    not_checked: None,
                 });
                 matched_catalog = true;
                 break;
             }
         }
-        if !matched_catalog && let Some(index) = active_index {
-            if is_raw {
-                if let Some(op) = &usage.operation
-                    && index.template(op.method, &op.path).is_none()
-                {
-                    findings.push(ApiConformanceFinding {
-                        path: usage.span.file.clone(),
-                        line,
-                        vendor: "stripe".to_owned(),
-                        rule_code: "api:removed_operation".to_owned(),
-                        title: format!("{} {} is not in Stripe API {op_ver}", op.method, op.path),
-                        detail: format!(
-                            "Active Stripe API version is {op_ver}. Operation is not defined in \
-                             this Stripe API version."
-                        ),
-                        blocking: true,
-                    });
+        if !matched_catalog {
+            outcome = match active_index {
+                Some(index) if is_raw => match &usage.operation {
+                    Some(op) if index.template(op.method, &op.path).is_none() => {
+                        let name = format!("{} {}", op.method, op.path);
+                        let (title, detail) =
+                            wording::call_not_in_api(&name, None, op_ver, wire_ver);
+                        findings.push(ApiConformanceFinding {
+                            path: usage.span.file.clone(),
+                            line,
+                            vendor: "stripe".to_owned(),
+                            rule_code: "api:removed_operation".to_owned(),
+                            title,
+                            detail,
+                            blocking: true,
+                            not_checked: None,
+                        });
+                        CallCheck::Checked
+                    }
+                    Some(_) => CallCheck::Checked,
+                    None => CallCheck::Unmapped,
+                },
+                Some(index) => match OperationIndex::stripe_convention(&usage.sdk_path) {
+                    _ if index.resolve_stripe(&usage.sdk_path).is_some() => CallCheck::Checked,
+                    Some(op) => {
+                        let name = format!("{} {}", op.method, op.path);
+                        let (title, detail) = wording::call_not_in_api(
+                            &name,
+                            Some(&usage.sdk_path),
+                            op_ver,
+                            wire_ver,
+                        );
+                        findings.push(ApiConformanceFinding {
+                            path: usage.span.file.clone(),
+                            line,
+                            vendor: "stripe".to_owned(),
+                            rule_code: "api:removed_operation".to_owned(),
+                            title,
+                            detail,
+                            blocking: true,
+                            not_checked: None,
+                        });
+                        CallCheck::Checked
+                    }
+                    None => CallCheck::Unmapped,
+                },
+                // No spec for this version: the call is not compared, and
+                // that must show as not checked, never as a pass.
+                None => {
+                    unchecked
+                        .entry(Some(op_ver.to_owned()))
+                        .or_default()
+                        .push(UncheckedCall::of(usage));
+                    CallCheck::NotLoaded
                 }
-            } else if index.resolve_stripe(&usage.sdk_path).is_none()
-                && let Some(op) = OperationIndex::stripe_convention(&usage.sdk_path)
-            {
-                findings.push(ApiConformanceFinding {
-                    path: usage.span.file.clone(),
-                    line,
-                    vendor: "stripe".to_owned(),
-                    rule_code: "api:removed_operation".to_owned(),
-                    title: format!("{} {} is not in Stripe API {op_ver}", op.method, op.path),
-                    detail: format!(
-                        "Active Stripe API version is {op_ver}. Call `{}` is not defined in \
-                         this Stripe API version.",
-                        usage.sdk_path
-                    ),
-                    blocking: true,
-                });
-            }
+            };
         }
     }
-    check_stripe_field_conformance(usage, wire_ver, findings);
+    check_stripe_field_conformance(usage, wire_ver, active_index, findings);
+    outcome
 }
 
 fn check_stripe_field_conformance(
     usage: &ApiUsage,
     wire_ver: &str,
+    active_index: Option<&OperationIndex>,
     findings: &mut Vec<ApiConformanceFinding>,
 ) {
     if usage.response_fields.is_empty() {
         return;
     }
-    let object_or_path = match usage.kind {
-        UsageKind::TypedValue => Some(usage.sdk_path.as_str()),
-        UsageKind::Call | UsageKind::WebhookHandler => {
-            usage.operation.as_ref().map(|op| op.path.as_str())
+    let mut targets: Vec<String> = Vec::new();
+    let mut push_unique = |target: String| {
+        if !targets.contains(&target) {
+            targets.push(target);
         }
-        UsageKind::ClientInit | UsageKind::VersionPin => None,
     };
-    let Some(object_or_path) = object_or_path else {
+    match usage.kind {
+        UsageKind::TypedValue => push_unique(usage.sdk_path.clone()),
+        UsageKind::WebhookHandler => {
+            if let Some(op) = &usage.operation {
+                push_unique(op.path.clone());
+            }
+        }
+        UsageKind::Call => {
+            if let Some(op) = &usage.operation {
+                push_unique(op.path.clone());
+            }
+            let is_raw = usage.sdk_path == "rawRequest" || usage.sdk_path.starts_with("fetch ");
+            if !is_raw {
+                if let Some(op) = active_index.and_then(|idx| idx.resolve_stripe(&usage.sdk_path)) {
+                    push_unique(op.path);
+                }
+                for op in OperationIndex::stripe_convention_candidates(&usage.sdk_path) {
+                    push_unique(op.path);
+                }
+            }
+        }
+        UsageKind::ClientInit | UsageKind::VersionPin => {}
+    }
+    if targets.is_empty() {
         return;
-    };
+    }
     for field in &usage.response_fields {
         let field_path = field.path.to_string();
-        if let Some(rem) = known_field_removal(object_or_path, &field_path, wire_ver) {
+        if let Some(rem) = targets
+            .iter()
+            .find_map(|target| known_field_removal(target, &field_path, wire_ver))
+        {
+            let (title, detail) = wording::field_removed(
+                rem.path_or_field,
+                rem.removed_in,
+                rem.replacement,
+                wire_ver,
+            );
             findings.push(ApiConformanceFinding {
                 path: field.span.file.clone(),
                 line: usize::try_from(field.span.start.line)
@@ -1629,15 +2125,10 @@ fn check_stripe_field_conformance(
                     .saturating_add(1),
                 vendor: "stripe".to_owned(),
                 rule_code: "api:removed_field".to_owned(),
-                title: format!(
-                    "{} was removed in Stripe API {}",
-                    rem.path_or_field, rem.removed_in
-                ),
-                detail: format!(
-                    "Active Stripe API version is {wire_ver}. Replace with {}.",
-                    rem.replacement
-                ),
+                title,
+                detail,
                 blocking: true,
+                not_checked: None,
             });
         }
     }
@@ -1658,6 +2149,7 @@ fn conformance_changed_files(repo_dir: &Path, base_ref: &str) -> Result<HashSet<
             "diff",
             "--relative",
             "--name-only",
+            "--diff-filter=ACMRTUXB",
             "-z",
             "--no-ext-diff",
             "--no-textconv",
@@ -1789,23 +2281,67 @@ fn package_of_path<'r>(file: &str, roots: &'r [String]) -> &'r str {
         .map_or("", String::as_str)
 }
 
+fn dir_depth(dir: &str) -> usize {
+    if dir.is_empty() {
+        0
+    } else {
+        dir.bytes().filter(|&b| b == b'/').count() + 1
+    }
+}
+
+fn is_test_manifest_path(path: &str) -> bool {
+    path.to_ascii_lowercase().split('/').any(|seg| {
+        matches!(
+            seg,
+            "test" | "tests" | "__tests__" | "fixture" | "fixtures" | "testdata" | "examples"
+        )
+    })
+}
+
 fn stripe_sdk_for_file(
     sdks: &[SdkChange],
     file: &str,
 ) -> (Option<&'static str>, Option<&'static str>) {
     let ecosystem = Ecosystem::of_code(file);
     let file_dir = dir_of(file);
+    let matching = |s: &&SdkChange| {
+        s.vendor == Vendor::Stripe && s.sdk.ecosystem() == ecosystem && s.to_version.is_some()
+    };
     let chosen = sdks
         .iter()
-        .filter(|s| {
-            s.vendor == Vendor::Stripe
-                && s.sdk.ecosystem() == ecosystem
-                && s.to_version.is_some()
-                && (ecosystem != Ecosystem::Npm || covers_dir(dir_of(&s.path), file_dir))
-        })
-        .max_by_key(|s| (dir_of(&s.path).len(), s.source == SourceKind::Lockfile));
+        .filter(&matching)
+        .filter(|s| covers_dir(dir_of(&s.path), file_dir))
+        .max_by_key(|s| (dir_of(&s.path).len(), s.source == SourceKind::Lockfile))
+        .or_else(|| {
+            sdks.iter()
+                .filter(&matching)
+                .filter(|s| !is_test_manifest_path(&s.path))
+                .min_by(|a, b| {
+                    let a_dir = dir_of(&a.path);
+                    let b_dir = dir_of(&b.path);
+                    (
+                        dir_depth(a_dir),
+                        a_dir.len(),
+                        a.source != SourceKind::Lockfile,
+                        a.path.as_str(),
+                    )
+                        .cmp(&(
+                            dir_depth(b_dir),
+                            b_dir.len(),
+                            b.source != SourceKind::Lockfile,
+                            b.path.as_str(),
+                        ))
+                })
+        });
     let Some(sdk) = chosen else {
         return (None, None);
+    };
+    // The manifest's version decides when the lockfile installs another one
+    // (a stale lockfile): removal checks use what the manifest requires.
+    let sdk = if sdk.source == SourceKind::Lockfile {
+        manifest_pin_for(sdks, sdk).unwrap_or(sdk)
+    } else {
+        sdk
     };
     let Some(version) = sdk.to_version else {
         return (None, None);
@@ -1866,19 +2402,37 @@ fn default_specs_cache_dir() -> Option<PathBuf> {
 }
 
 fn load_active_stripe_index(version: &str, specs_dir: Option<&Path>) -> Option<OperationIndex> {
-    let rel = spec_file(Vendor::Stripe, version);
-    let candidates = [
-        specs_dir.map(|dir| dir.join(&rel)),
-        default_specs_cache_dir().map(|dir| dir.join(&rel)),
-    ];
-    for path in candidates.into_iter().flatten() {
-        if path.is_file()
-            && let Ok(doc) = read_spec(&path)
-        {
-            return Some(OperationIndex::from_document(&doc));
+    let path = spec_file_for(specs_dir, Vendor::Stripe, version)?;
+    let doc = read_spec(&path).ok()?;
+    Some(OperationIndex::from_document(&doc))
+}
+
+/// Conformance rows rendered in the Markdown table before "And N more."
+const MAX_CONFORMANCE_ROWS: usize = 50;
+/// Maximum Markdown summary size (GitHub caps check run bodies at 65,536 chars).
+const MAX_MARKDOWN_SUMMARY_BYTES: usize = 60_000;
+
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
         }
     }
-    None
+    out
+}
+
+fn markdown_location(link_base: Option<&str>, path: &str, line: usize) -> String {
+    let label = markdown_code(&format!("{path}:{line}"));
+    match link_base {
+        Some(base) => {
+            let sep = if base.ends_with('/') { "" } else { "/" };
+            format!("[{label}]({base}{sep}{}#L{line})", encode_path(path))
+        }
+        None => label,
+    }
 }
 
 fn markdown_cell(text: &str) -> String {
@@ -1892,48 +2446,164 @@ fn markdown_cell(text: &str) -> String {
         .replace('|', "\\|")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('@', "@\u{200b}")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+}
+
+fn clip_summary(summary: &mut String) {
+    const NOTICE: &str = "\n\n(Cut to fit GitHub's limit. The check run lists every finding.)\n";
+    if summary.len() <= MAX_MARKDOWN_SUMMARY_BYTES {
+        return;
+    }
+    let mut cut = MAX_MARKDOWN_SUMMARY_BYTES.saturating_sub(NOTICE.len());
+    while cut > 0 && !summary.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    summary.truncate(cut);
+    summary.push_str(NOTICE);
+}
+
+fn is_not_checked(finding: &ApiConformanceFinding) -> bool {
+    finding.rule_code == NOT_CHECKED_RULE
+}
+
+fn not_checked_meta(finding: &ApiConformanceFinding) -> NotCheckedMeta {
+    if let Some(meta) = finding.not_checked {
+        return meta;
+    }
+    let calls = finding
+        .title
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.parse::<usize>().ok())
+        .unwrap_or(1);
+    NotCheckedMeta {
+        calls,
+        unknown_version: finding.title.contains("version unknown"),
+    }
+}
+
+fn write_unchecked_summary(section: &mut String, unchecked: &[&ApiConformanceFinding]) {
+    if unchecked.is_empty() {
+        return;
+    }
+    let mut total_calls = 0usize;
+    let mut has_missing_spec = false;
+    let mut has_unknown_version = false;
+    for finding in unchecked {
+        let meta = not_checked_meta(finding);
+        total_calls = total_calls.saturating_add(meta.calls);
+        if meta.unknown_version {
+            has_unknown_version = true;
+        } else {
+            has_missing_spec = true;
+        }
+    }
+    let reason = match (has_unknown_version, has_missing_spec) {
+        (true, false) => "the active API version is unknown",
+        (false, true) => "the API version's spec is missing",
+        _ => "the active API version is unknown or its spec is missing",
+    };
+    let _ = writeln!(
+        section,
+        "**{}** not checked: {reason}, so these calls were not compared.\n",
+        plural(total_calls, "call", "calls")
+    );
 }
 
 fn apply_conformance(
-    conformance: &[ApiConformanceFinding],
+    run: &ConformanceRun,
     fail_on: FailOn,
+    link_base: Option<&str>,
     rendered: &mut report::Rendered,
 ) {
+    let conformance = &run.findings;
     if conformance.is_empty() {
+        if run.unmapped_sites > 0 {
+            if rendered.conclusion == Conclusion::Success {
+                rendered.conclusion = Conclusion::Neutral;
+            }
+            if rendered.title == "API versions unchanged"
+                && let Some(title) = run.unchanged_title(0)
+            {
+                rendered.title = title;
+            }
+        }
         return;
     }
-    let blocking = conformance.iter().filter(|f| f.blocking).count();
-    if blocking > 0 && fail_on != FailOn::Never {
+    let prev_conclusion = rendered.conclusion;
+    let (unchecked, issues): (Vec<&ApiConformanceFinding>, Vec<&ApiConformanceFinding>) =
+        conformance.iter().partition(|f| is_not_checked(f));
+    let blocking = issues.iter().filter(|f| f.blocking).count();
+    let risky = issues.len() - blocking;
+    let conformance_fails = match fail_on {
+        FailOn::Breaking => blocking > 0,
+        FailOn::Risky => !issues.is_empty(),
+        FailOn::Never => false,
+    };
+    if conformance_fails {
         rendered.conclusion = Conclusion::Failure;
+    } else if !unchecked.is_empty() && prev_conclusion == Conclusion::Success {
+        // Not compared is not a pass.
+        rendered.conclusion = Conclusion::Neutral;
     }
-    if rendered.title == "API versions unchanged"
-        || rendered.title == "No breaking API changes reach this branch"
-    {
-        rendered.title = format!(
-            "{} in changed files",
-            plural(
-                conformance.len(),
-                "breaking API conformance issue",
-                "breaking API conformance issues"
+    let is_neutral_unchecked = prev_conclusion == Conclusion::Neutral
+        && (rendered.title.ends_with("not checked") || rendered.title.ends_with("partly checked"));
+    let passing_title = rendered.title == "API versions unchanged"
+        || rendered.title == "No breaking API changes reach this branch";
+    if !issues.is_empty() && (passing_title || (conformance_fails && is_neutral_unchecked)) {
+        rendered.title = if blocking > 0 {
+            format!(
+                "{} in changed files",
+                plural(
+                    blocking,
+                    "breaking API conformance issue",
+                    "breaking API conformance issues"
+                )
             )
-        );
+        } else {
+            format!(
+                "{} in changed files",
+                plural(
+                    risky,
+                    "risky API conformance issue",
+                    "risky API conformance issues"
+                )
+            )
+        };
+    } else if issues.is_empty() && passing_title {
+        // Nothing was compared, so the title must not say the API is unchanged.
+        "API version not checked for new calls".clone_into(&mut rendered.title);
     }
     let mut section = String::from("### API conformance\n\n");
-    let _ = writeln!(
-        section,
-        "**{}** found in changed files against the active API version:\n",
-        plural(conformance.len(), "issue", "issues")
-    );
+    if !issues.is_empty() {
+        let _ = writeln!(
+            section,
+            "**{}** found in changed files against the active API version:\n",
+            plural(issues.len(), "issue", "issues")
+        );
+    }
+    write_unchecked_summary(&mut section, &unchecked);
     section.push_str("| Severity | Where | Issue |\n|---|---|---|\n");
-    for finding in conformance {
-        let severity = if finding.blocking {
+    for finding in conformance.iter().take(MAX_CONFORMANCE_ROWS) {
+        let severity = if is_not_checked(finding) {
+            "Not checked"
+        } else if finding.blocking {
             "Breaking"
         } else {
             "Risky"
         };
-        let loc = markdown_code(&format!("{}:{}", finding.path, finding.line));
+        let loc = markdown_location(link_base, &finding.path, finding.line);
         let msg = markdown_cell(&format!("{} — {}", finding.title, finding.detail));
         let _ = writeln!(section, "| {severity} | {loc} | {msg} |");
+    }
+    if conformance.len() > MAX_CONFORMANCE_ROWS {
+        let _ = writeln!(
+            section,
+            "\nAnd {} more.",
+            conformance.len() - MAX_CONFORMANCE_ROWS
+        );
     }
     section.push('\n');
     if let Some(pos) = rendered.summary.rfind("<sub>Checked at") {
@@ -1941,13 +2611,53 @@ fn apply_conformance(
     } else {
         rendered.summary.push_str(&section);
     }
+    clip_summary(&mut rendered.summary);
+}
+
+fn dedup_conformance_against_results(
+    conformance: &mut Vec<ApiConformanceFinding>,
+    results: &[(VersionChange, Checked)],
+) {
+    let reported_sites: HashSet<(String, usize, Severity)> = results
+        .iter()
+        .filter_map(|(_, checked)| match checked {
+            Checked::Compared { impacts, .. } => Some(
+                impacts
+                    .iter()
+                    .filter(|i| i.change.severity >= Severity::Risky)
+                    .map(|i| {
+                        let focus = i.focus();
+                        (
+                            focus.file.clone(),
+                            usize::try_from(focus.start.line)
+                                .unwrap_or(usize::MAX)
+                                .saturating_add(1),
+                            i.change.severity,
+                        )
+                    }),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    conformance.retain(|f| {
+        if is_not_checked(f) {
+            return true;
+        }
+        let sev = if f.blocking {
+            Severity::Breaking
+        } else {
+            Severity::Risky
+        };
+        !reported_sites.contains(&(f.path.clone(), f.line, sev))
+    });
 }
 
 fn conformance_for_bump(
     args: &BumpArgs,
     changed: &[ChangedPath],
     results: &[(VersionChange, Checked)],
-) -> Result<Vec<ApiConformanceFinding>, CliError> {
+) -> Result<ConformanceRun, CliError> {
     let changed_code: HashSet<String> = changed
         .iter()
         .filter_map(|(_, new)| new.as_ref())
@@ -1955,37 +2665,76 @@ fn conformance_for_bump(
         .cloned()
         .collect();
     if changed_code.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ConformanceRun::default());
     }
-    let mut conformance = if args.include_tests {
-        check_api_conformance_with_options(
-            &args.path,
-            None,
-            args.specs.as_deref(),
-            Some(&changed_code),
-            true,
-        )?
-    } else {
-        check_api_conformance(&args.path, None, args.specs.as_deref(), Some(&changed_code))?
-    };
-    let reported_sites: HashSet<(String, usize)> = results
-        .iter()
-        .filter_map(|(_, checked)| match checked {
-            Checked::Compared { impacts, .. } => Some(impacts.iter().map(|i| {
-                let focus = i.focus();
-                (
-                    focus.file.clone(),
-                    usize::try_from(focus.start.line)
-                        .unwrap_or(usize::MAX)
-                        .saturating_add(1),
-                )
-            })),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    conformance.retain(|f| !reported_sites.contains(&(f.path.clone(), f.line)));
-    Ok(conformance)
+    let mut run = conformance_run(
+        &args.path,
+        None,
+        args.specs.as_deref(),
+        Some(&changed_code),
+        args.include_tests,
+    )?;
+    dedup_conformance_against_results(&mut run.findings, results);
+    Ok(run)
+}
+
+/// The API descriptions a check could not compare: the moved or used
+/// versions with none found, and the call sites with none loaded, as
+/// `vendor version` names. Empty when every version was checked.
+fn not_checked_versions(
+    results: &[(VersionChange, Checked)],
+    conformance: &ConformanceRun,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (change, checked) in results {
+        if !matches!(checked, Checked::NotCompared(_))
+            || !(change.moves() || change.sdk_methods_change())
+        {
+            continue;
+        }
+        let versions: Vec<String> = [change.from.version(), change.to.version()]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .chain(
+                change
+                    .sdk_built_for
+                    .iter()
+                    .flat_map(|(from, to)| [from.clone(), to.clone()]),
+            )
+            .chain(change.sdk_built_for_unknown.iter().cloned())
+            .collect();
+        if versions.is_empty() {
+            names.insert(format!(
+                "{} SDK (API version unknown)",
+                change.vendor.as_str()
+            ));
+        }
+        for version in versions {
+            names.insert(format!("{} {version}", change.vendor.as_str()));
+        }
+    }
+    for version in &conformance.unloaded_versions {
+        names.insert(format!("stripe {version}"));
+    }
+    if conformance.unknown_version_sites > 0 {
+        names.insert("stripe (API version unknown)".to_owned());
+    }
+    names
+}
+
+/// The first line of a check that could not check some API impact: which
+/// descriptions it needs and how to get them.
+fn not_checked_line(not_checked: &BTreeSet<String>) -> Option<String> {
+    if not_checked.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = not_checked.iter().map(String::as_str).collect();
+    Some(format!(
+        "API impact not checked: no description for {}. Run `--list-specs` to see what to \
+         download, then pass the directory with `--specs DIR`.",
+        names.join(", ")
+    ))
 }
 
 fn markdown(
@@ -2005,14 +2754,21 @@ fn markdown(
             }
         }
     }
-    for finding in conformance {
+    for finding in conformance.iter().filter(|f| !is_not_checked(f)) {
         if finding.blocking {
             breaking += 1;
         } else {
             risky += 1;
         }
     }
-    let mut md = format!("### GitGo: {}\n\n{}", rendered.title, rendered.summary);
+    let mut md = if rendered.conclusion == Conclusion::Neutral {
+        format!(
+            "### GitGo: {}\n\n> **Not checked:** one or more API/SDK checks could not be completed; this is not a pass.\n\n{}",
+            rendered.title, rendered.summary
+        )
+    } else {
+        format!("### GitGo: {}\n\n{}", rendered.title, rendered.summary)
+    };
     if let Some(line) = crate::badge::bump_markdown_line(breaking, risky, rendered.conclusion) {
         if !md.ends_with('\n') {
             md.push('\n');
@@ -2023,13 +2779,24 @@ fn markdown(
 }
 
 pub(crate) fn bump(args: &BumpArgs) -> Result<ExitCode, CliError> {
-    let (output, conclusion) = bump_run(args)?;
+    let (output, conclusion, unchecked) = bump_run(args)?;
     write_stdout(&output)?;
-    Ok(exit_gate(conclusion == Conclusion::Failure))
+    Ok(if conclusion == Conclusion::Failure {
+        exit_gate(true)
+    } else if unchecked {
+        // Exit 3: `--require-checked` and an API impact was not checked.
+        ExitCode::from(3)
+    } else {
+        exit_gate(false)
+    })
 }
 
 #[allow(clippy::similar_names)] // `changed` paths and their `changes`.
-fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion), CliError> {
+#[allow(
+    clippy::too_many_lines,
+    reason = "top-level bump orchestration across spec listing, diffing, conformance, and --require-checked"
+)]
+fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion, bool), CliError> {
     let args = &at_top_level(args);
     let repo = args.path.as_path();
     let (head_sha, base) = commits(args)?;
@@ -2045,7 +2812,7 @@ fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion), CliError> {
         .sdk_changes
         .iter()
         .any(gitgo_bump::SdkChange::is_upgrade_or_downgrade);
-    let (pins, unpinned) = if sdk_moves {
+    let (pins, unpinned) = if sdk_moves || args.list_specs {
         head_pins(args)?
     } else {
         (Vec::new(), Vec::new())
@@ -2056,12 +2823,26 @@ fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion), CliError> {
         resolve(&detection, &pins)
     };
     if args.list_specs {
-        let listed = list_specs(&resolved);
+        let has_changed_code = changed
+            .iter()
+            .filter_map(|(_, new)| new.as_ref())
+            .any(|path| is_code(path));
+        let head_sdks: Vec<SdkChange> = if has_changed_code {
+            read_head_sdk_manifests(repo)
+                .0
+                .into_iter()
+                .filter(|s| args.include_tests || !is_test_manifest_path(&s.path))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let call_sites = conformance_for_bump(args, &changed, &[])?;
+        let listed = list_specs(&resolved, &pins, &head_sdks, &call_sites.versions);
         if listed.is_empty() {
             // Stdout stays one line per description for scripts.
             eprintln!("gitgo: no API version changes since the base: nothing to download");
         }
-        return Ok((listed, Conclusion::Success));
+        return Ok((listed, Conclusion::Success, false));
     }
 
     let mut results = compare_all(args, repo, resolved)?;
@@ -2072,6 +2853,7 @@ fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion), CliError> {
         args.format
     };
     let conformance = conformance_for_bump(args, &changed, &results)?;
+    let not_checked = not_checked_versions(&results, &conformance);
     let warnings = not_covered(&mut results, &unpinned, skipped, format);
     let findings: Vec<Finding<'_>> = results
         .iter()
@@ -2095,15 +2877,37 @@ fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion), CliError> {
         fix: FixAction::None,
     };
     let mut rendered = report::render(&findings, &ctx);
-    apply_conformance(&conformance, args.fail_on, &mut rendered);
+    apply_conformance(
+        &conformance,
+        args.fail_on,
+        args.link_base.as_deref(),
+        &mut rendered,
+    );
     skipped.mark(&mut rendered);
-    let output = match format {
-        BumpFormat::Text => text(&results, &conformance, &rendered, &unpinned) + &skipped.text(),
+    clip_summary(&mut rendered.summary);
+    let conf_findings = &conformance.findings;
+    let mut output = match format {
+        BumpFormat::Text => text(&results, conf_findings, &rendered, &unpinned) + &skipped.text(),
         // Markdown keeps its lines; what is on them is escaped.
-        BumpFormat::Markdown => markdown(&results, &conformance, &rendered),
-        BumpFormat::Json => json(&results, &conformance, &rendered, skipped, &warnings)?,
+        BumpFormat::Markdown => markdown(&results, conf_findings, &rendered),
+        BumpFormat::Json => json(&results, conf_findings, &rendered, skipped, &warnings)?,
     };
-    Ok((output, rendered.conclusion))
+    let unchecked_line = not_checked_line(&not_checked).or_else(|| {
+        (rendered.conclusion == Conclusion::Neutral)
+            .then(|| format!("API impact not checked: {}.", rendered.title))
+    });
+    if args.require_checked
+        && let Some(line) = &unchecked_line
+    {
+        // JSON stays one document on stdout: the line goes to stderr.
+        if format == BumpFormat::Json {
+            eprintln!("gitgo: {line}");
+        } else {
+            output = format!("{line}\n{output}");
+        }
+    }
+    let unchecked = args.require_checked && unchecked_line.is_some();
+    Ok((output, rendered.conclusion, unchecked))
 }
 
 fn compare_all(
@@ -2216,6 +3020,7 @@ mod tests {
             head: "HEAD".to_owned(),
             specs: None,
             list_specs: false,
+            require_checked: false,
             format: BumpFormat::Text,
             json: false,
             fail_on: FailOn::Breaking,
@@ -2384,7 +3189,7 @@ mod tests {
         );
 
         // `gitgo bump` itself must report this as BREAKING in text, JSON and Markdown!
-        let (text_out, conclusion) = bump_run(&args(&repo, &base)).unwrap();
+        let (text_out, conclusion, _) = bump_run(&args(&repo, &base)).unwrap();
         assert_eq!(conclusion, Conclusion::Failure, "{text_out}");
         assert!(text_out.contains("BREAKING"), "{text_out}");
         assert!(
@@ -2395,7 +3200,7 @@ mod tests {
 
         let mut json_args = args(&repo, &base);
         json_args.format = BumpFormat::Json;
-        let (json_out, json_conclusion) = bump_run(&json_args).unwrap();
+        let (json_out, json_conclusion, _) = bump_run(&json_args).unwrap();
         assert_eq!(json_conclusion, Conclusion::Failure);
         let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["conclusion"], "failure");
@@ -2404,7 +3209,7 @@ mod tests {
 
         let mut md_args = args(&repo, &base);
         md_args.format = BumpFormat::Markdown;
-        let (md_out, md_conclusion) = bump_run(&md_args).unwrap();
+        let (md_out, md_conclusion, _) = bump_run(&md_args).unwrap();
         assert_eq!(md_conclusion, Conclusion::Failure);
         assert!(md_out.contains("### API conformance"), "{md_out}");
         assert!(md_out.contains("app/api/usage/route.ts:3"), "{md_out}");
@@ -2428,15 +3233,20 @@ mod tests {
         );
 
         let found = check_api_conformance(&repo.0, Some(&base), None, None).unwrap();
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].rule_code, "api:removed_field");
-        assert_eq!(found[0].line, 5);
+        let blocking: Vec<_> = found.iter().filter(|f| f.blocking).collect();
+        assert_eq!(blocking.len(), 1, "{found:?}");
+        assert_eq!(blocking[0].rule_code, "api:removed_field");
+        assert_eq!(blocking[0].line, 5);
         assert!(
-            found[0].title.contains(
+            blocking[0].title.contains(
                 "Subscription.current_period_start was removed in Stripe API 2025-03-31.basil"
             ),
             "{}",
-            found[0].title
+            blocking[0].title
+        );
+        assert!(
+            found.iter().any(|f| f.rule_code == "api:not_checked"),
+            "unchecked retrieve call without --specs should still emit api:not_checked: {found:?}"
         );
     }
 
@@ -2499,5 +3309,850 @@ mod tests {
             show_batch(&repo.0, &[(&head, "types_db.ts")]),
             vec![Some(sample.to_owned())]
         );
+    }
+
+    #[test]
+    fn offline_typed_value_webhook_and_convention_candidates_are_caught_without_specs() {
+        let repo = Repo::new();
+        let base = repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        );
+        repo.commit_file(
+            "src/handlers.ts",
+            "import Stripe from 'stripe';\n\
+             const stripe = new Stripe(process.env.KEY!);\n\
+             export function period(sub: Stripe.Subscription) {\n\
+               return sub.current_period_start;\n\
+             }\n\
+             export function webhook(body: string, sig: string) {\n\
+               const event = stripe.webhooks.constructEvent(body, sig, 'whsec_test');\n\
+               if (event.type === 'customer.subscription.updated') {\n\
+                 return event.data.object.current_period_end;\n\
+               }\n\
+               return null;\n\
+             }\n\
+             export async function preview(customer: string) {\n\
+               const inv = await stripe.invoices.retrieveUpcoming({ customer });\n\
+               return inv.subscription;\n\
+             }\n",
+        );
+
+        let found = check_api_conformance(&repo.0, Some(&base), None, None).unwrap();
+        assert!(
+            found.iter().any(|f| f.rule_code == "api:removed_field"
+                && f.title.contains("Subscription.current_period_start")),
+            "missed offline TypedValue read: {found:?}"
+        );
+        assert!(
+            found.iter().any(|f| f.rule_code == "api:removed_field"
+                && f.title.contains("Subscription.current_period_end")),
+            "missed offline WebhookHandler read: {found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|f| f.rule_code == "api:removed_field"
+                    && f.title.contains("Invoice.subscription")),
+            "missed convention-candidate field read: {found:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_escaping_link_base_neutral_title_and_caps_are_enforced() {
+        assert_eq!(
+            markdown_cell("@team [click](x) a|b \\c <tag>"),
+            "@\u{200b}team \\[click\\](x) a\\|b \\\\c &lt;tag&gt;"
+        );
+        assert_eq!(markdown_code("a|b.ts:1"), "`a\\|b.ts:1`");
+        assert_eq!(markdown_code("a\\|b.ts:1"), "a\\\\\\|b.ts:1");
+
+        let mut rendered = report::Rendered {
+            conclusion: Conclusion::Neutral,
+            title: "API version change not checked".to_owned(),
+            summary: "Not checked.\n\n<sub>Checked at `abcdef1`.</sub>\n".to_owned(),
+            comment: None,
+        };
+        let findings: Vec<ApiConformanceFinding> = (1..=60)
+            .map(|i| ApiConformanceFinding {
+                path: "src/pay file.ts".to_owned(),
+                line: i,
+                vendor: "stripe".to_owned(),
+                rule_code: "api:removed_field".to_owned(),
+                title: format!("@ping [item {i}]"),
+                detail: "short detail".to_owned(),
+                blocking: true,
+                not_checked: None,
+            })
+            .collect();
+        let run = ConformanceRun {
+            findings,
+            ..ConformanceRun::default()
+        };
+        apply_conformance(
+            &run,
+            FailOn::Breaking,
+            Some("https://github.com/org/repo/blob/abc123/"),
+            &mut rendered,
+        );
+        assert_eq!(rendered.conclusion, Conclusion::Failure);
+        assert_eq!(
+            rendered.title,
+            "60 breaking API conformance issues in changed files"
+        );
+        assert!(
+            rendered.summary.contains(
+                "[`src/pay file.ts:1`](https://github.com/org/repo/blob/abc123/src/pay%20file.ts#L1)"
+            ),
+            "{}",
+            &rendered.summary[..rendered.summary.len().min(600)]
+        );
+        assert!(rendered.summary.contains("@\u{200b}ping \\[item 1\\]"));
+        assert!(rendered.summary.contains("src/pay file.ts:50"));
+        assert!(!rendered.summary.contains("src/pay file.ts:51"));
+        assert!(rendered.summary.contains("And 10 more."));
+
+        // Oversized conformance summary is clipped to 60,000 bytes.
+        let mut big = report::Rendered {
+            conclusion: Conclusion::Success,
+            title: "API versions unchanged".to_owned(),
+            summary: String::new(),
+            comment: None,
+        };
+        let huge_findings: Vec<ApiConformanceFinding> = (1..=50)
+            .map(|i| ApiConformanceFinding {
+                path: "src/big.ts".to_owned(),
+                line: i,
+                vendor: "stripe".to_owned(),
+                rule_code: "api:removed_field".to_owned(),
+                title: format!("item {i}"),
+                detail: "x".repeat(2000),
+                blocking: true,
+                not_checked: None,
+            })
+            .collect();
+        let huge_run = ConformanceRun {
+            findings: huge_findings,
+            ..ConformanceRun::default()
+        };
+        apply_conformance(&huge_run, FailOn::Breaking, None, &mut big);
+        assert!(
+            big.summary.len() <= MAX_MARKDOWN_SUMMARY_BYTES,
+            "summary exceeded cap: {}",
+            big.summary.len()
+        );
+    }
+
+    #[test]
+    fn stripe_sdk_for_file_covers_all_ecosystems_and_ignores_test_fallback() {
+        let make_sdk = |path: &str, major: u32, source: SourceKind| SdkChange {
+            sdk: gitgo_bump::Sdk::StripePython,
+            vendor: Vendor::Stripe,
+            package: "stripe".to_owned(),
+            path: path.to_owned(),
+            source,
+            line: Some(1),
+            from: None,
+            to: Some(format!("{major}.0.0")),
+            from_version: None,
+            to_version: Some(gitgo_bump::SdkVersion::new(major, 0, 0)),
+        };
+
+        let sdks = vec![
+            make_sdk("services/legacy/pyproject.toml", 6, SourceKind::Manifest),
+            make_sdk("services/modern/pyproject.toml", 15, SourceKind::Manifest),
+            make_sdk(
+                "tests/fixtures/deep/sub/requirements.txt",
+                17,
+                SourceKind::Manifest,
+            ),
+        ];
+        // Deepest covering dir wins per service (not longest unrelated test path).
+        let (legacy_ver, _) = stripe_sdk_for_file(&sdks, "services/legacy/billing.py");
+        assert_eq!(legacy_ver, Some("2023-08-16"));
+        let (modern_ver, _) = stripe_sdk_for_file(&sdks, "services/modern/billing.py");
+        assert_eq!(modern_ver, Some("2026-03-25.dahlia"));
+
+        // When no manifest covers the file, fall back to shallowest non-test manifest.
+        let fallback_sdks = vec![
+            make_sdk("deploy/requirements.txt", 12, SourceKind::Manifest),
+            make_sdk("tests/requirements.txt", 17, SourceKind::Manifest),
+            make_sdk("deep/sub/requirements.txt", 15, SourceKind::Manifest),
+        ];
+        let (fb_ver, _) = stripe_sdk_for_file(&fallback_sdks, "src/billing.py");
+        assert_eq!(fb_ver, Some("2025-03-31.basil"));
+
+        // Test-only manifests never poison production files.
+        let only_test = vec![make_sdk(
+            "tests/fixtures/requirements.txt",
+            17,
+            SourceKind::Manifest,
+        )];
+        assert_eq!(
+            stripe_sdk_for_file(&only_test, "src/billing.py"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn conformance_changed_files_excludes_deletions() {
+        let repo = Repo::new();
+        let base = repo.commit_file("src/old.ts", "export const old = 1;\n");
+        repo.run(&["rm", "--quiet", "--", "src/old.ts"]);
+        repo.run(&["commit", "--quiet", "-m", "delete old"]);
+        let changed = conformance_changed_files(&repo.0, &base).unwrap();
+        assert!(
+            changed.is_empty(),
+            "deleted file must be excluded: {changed:?}"
+        );
+    }
+
+    #[test]
+    fn dedup_conformance_preserves_breaking_over_risky() {
+        let span = gitgo_core::Span {
+            file: "src/pay.ts".to_owned(),
+            bytes: gitgo_core::ByteRange { start: 0, end: 10 },
+            start: gitgo_core::Point { line: 4, column: 0 },
+            end: gitgo_core::Point {
+                line: 4,
+                column: 10,
+            },
+        };
+        let make_impact = |severity: Severity| Impact {
+            change: gitgo_core::SemanticChange {
+                severity,
+                direction: Some(gitgo_core::Direction::Inbound),
+                kind: ChangeKind::PropertyRemoved,
+                location: gitgo_core::ApiLocation {
+                    surface: gitgo_core::Surface::Operation {
+                        method: gitgo_core::HttpMethod::Get,
+                        path: "/v1/subscriptions/{id}".to_owned(),
+                        operation_id: None,
+                    },
+                    part: gitgo_core::ContractPart::Response {
+                        status: "200".to_owned(),
+                        media_type: Some("application/json".to_owned()),
+                    },
+                    field_path: gitgo_core::FieldPath::root(),
+                    schema: None,
+                },
+                message: "msg".to_owned(),
+            },
+            usage: ApiUsage {
+                vendor: "stripe".to_owned(),
+                kind: UsageKind::Call,
+                language: gitgo_core::Language::TypeScript,
+                span: span.clone(),
+                sdk_path: "subscriptions.retrieve".to_owned(),
+                operation: None,
+                method: None,
+                arguments: Vec::new(),
+                response_fields: Vec::new(),
+            },
+            field: None,
+            confidence: MatchConfidence::Exact,
+        };
+        let dummy_change = VersionChange {
+            vendor: Vendor::Stripe,
+            from: ApiRef::Version("2024-06-20".to_owned()),
+            to: ApiRef::Version("2025-03-31.basil".to_owned()),
+            why: Why::SdkDefault,
+            sdk_changes: Vec::new(),
+            pin_changes: Vec::new(),
+            notes: Vec::new(),
+            sources: Vec::new(),
+            sdk_built_for: None,
+            sdk_built_for_unknown: Vec::new(),
+        };
+        let make_conf = || ApiConformanceFinding {
+            path: "src/pay.ts".to_owned(),
+            line: 5,
+            vendor: "stripe".to_owned(),
+            rule_code: "api:removed_field".to_owned(),
+            title: "Subscription.current_period_start".to_owned(),
+            detail: "detail".to_owned(),
+            blocking: true,
+            not_checked: None,
+        };
+        let empty_diff = || SpecDiff {
+            title: None,
+            from_version: String::new(),
+            to_version: String::new(),
+            changes: Vec::new(),
+        };
+
+        // Risky impact on line 5 must NOT drop a Breaking conformance finding on line 5.
+        let risky_results = vec![(
+            dummy_change.clone(),
+            Checked::Compared {
+                diff: empty_diff(),
+                impacts: vec![make_impact(Severity::Risky)],
+            },
+        )];
+        let mut conf = vec![make_conf()];
+        dedup_conformance_against_results(&mut conf, &risky_results);
+        assert_eq!(
+            conf.len(),
+            1,
+            "Risky impact must not suppress Breaking finding"
+        );
+
+        // Breaking impact on line 5 DOES deduplicate a Breaking conformance finding on line 5.
+        let breaking_results = vec![(
+            dummy_change,
+            Checked::Compared {
+                diff: empty_diff(),
+                impacts: vec![make_impact(Severity::Breaking)],
+            },
+        )];
+        dedup_conformance_against_results(&mut conf, &breaking_results);
+        assert!(
+            conf.is_empty(),
+            "Breaking impact should deduplicate Breaking finding"
+        );
+    }
+
+    #[test]
+    fn new_uncatalogued_call_without_spec_is_not_checked_never_a_pass() {
+        let repo = Repo::new();
+        repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        );
+        let base = repo.commit_file(
+            "utils/stripe/config.ts",
+            "import Stripe from 'stripe';\n\
+             export const stripe = new Stripe(process.env.STRIPE_KEY!, { apiVersion: '2026-11-18.endive' });\n",
+        );
+        repo.commit_file(
+            "app/api/report/route.ts",
+            "import { stripe } from '../../../utils/stripe/config';\n\
+             export async function POST(id: string) {\n\
+               return stripe.subscriptionItems.reportUsage(id, { quantity: 1 });\n\
+             }\n",
+        );
+        // No spec for the active version: the call must show as not checked.
+        let empty = repo.0.join("no-specs");
+        std::fs::create_dir_all(&empty).unwrap();
+        let found = check_api_conformance(&repo.0, Some(&base), Some(&empty), None).unwrap();
+        let not_checked: Vec<_> = found
+            .iter()
+            .filter(|f| f.rule_code == NOT_CHECKED_RULE)
+            .collect();
+        assert_eq!(not_checked.len(), 1, "{found:?}");
+        assert!(!not_checked[0].blocking);
+        assert_eq!(not_checked[0].path, "app/api/report/route.ts");
+        assert!(
+            not_checked[0].title.contains("not checked")
+                && not_checked[0].title.contains("2026-11-18.endive"),
+            "{}",
+            not_checked[0].title
+        );
+        assert!(
+            not_checked[0].detail.contains("--list-specs")
+                && not_checked[0].detail.contains("--specs DIR"),
+            "{}",
+            not_checked[0].detail
+        );
+
+        // The bump report says so and never prints the pass line.
+        let mut spec_args = args(&repo, &base);
+        spec_args.specs = Some(empty.clone());
+        let (text_out, conclusion, _) = bump_run(&spec_args).unwrap();
+        assert_eq!(conclusion, Conclusion::Neutral, "{text_out}");
+        assert!(
+            text_out.starts_with("API version not checked for new calls"),
+            "{text_out}"
+        );
+        assert!(!text_out.contains("API versions unchanged"), "{text_out}");
+        assert!(text_out.contains("NOT CHECKED"), "{text_out}");
+
+        let mut json_args = spec_args;
+        json_args.format = BumpFormat::Json;
+        let (json_out, _, _) = bump_run(&json_args).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["title"], "API version not checked for new calls");
+        assert!(
+            parsed["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["rule_id"] != NOT_CHECKED_RULE),
+            "{json_out}"
+        );
+        assert!(
+            parsed["warnings"][0]
+                .as_str()
+                .is_some_and(|w| w.contains("not checked")),
+            "{json_out}"
+        );
+    }
+
+    #[test]
+    fn catalogued_call_the_pinned_api_still_serves_says_the_sdk_lacks_it() {
+        let repo = Repo::new();
+        repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        );
+        let base = repo.commit_file(
+            "legacy/stripe.ts",
+            "import Stripe from 'stripe';\n\
+             export const legacy = new Stripe(process.env.STRIPE_KEY!, { apiVersion: '2023-10-16' });\n",
+        );
+        repo.commit_file(
+            "legacy/usage.ts",
+            "import { legacy } from './stripe';\n\
+             export async function record(id: string) {\n\
+               return legacy.subscriptionItems.createUsageRecord(id, { quantity: 1 });\n\
+             }\n",
+        );
+        let found = check_api_conformance(&repo.0, Some(&base), None, None).unwrap();
+        let removed: Vec<_> = found
+            .iter()
+            .filter(|f| f.rule_code == "api:removed_operation")
+            .collect();
+        assert_eq!(removed.len(), 1, "{found:?}");
+        assert!(
+            removed[0].title.contains("not in the installed Stripe SDK"),
+            "{}",
+            removed[0].title
+        );
+        assert!(
+            !removed[0].title.contains("was removed"),
+            "{}",
+            removed[0].title
+        );
+        assert!(
+            removed[0].detail.contains("still serves it"),
+            "{}",
+            removed[0].detail
+        );
+    }
+
+    #[test]
+    fn list_specs_includes_installed_head_sdks_for_changed_code() {
+        let repo = Repo::new();
+        let base = repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        );
+        repo.commit_file(
+            "src/pay.ts",
+            "import Stripe from 'stripe';\n\
+             const stripe = new Stripe(process.env.KEY!);\n\
+             export async function run(id: string) { return stripe.customers.retrieve(id); }\n",
+        );
+        let mut list_args = args(&repo, &base);
+        list_args.list_specs = true;
+        let (listed, conclusion, _) = bump_run(&list_args).unwrap();
+        assert_eq!(conclusion, Conclusion::Success);
+        assert!(
+            listed.contains("stripe 2026-11-18.endive "),
+            "expected head SDK version in --list-specs: {listed}"
+        );
+    }
+
+    #[test]
+    fn raw_stripe_fetch_without_manifest_emits_unknown_version_and_accurate_markdown() {
+        let repo = Repo::new();
+        let base = repo.commit_file("README.md", "# app\n");
+        repo.commit_file(
+            "src/raw.ts",
+            "export async function run(id: string) {\n\
+               await fetch('https://api.stripe.com/v1/customers');\n\
+               await fetch('https://api.stripe.com/v1/charges');\n\
+             }\n",
+        );
+
+        let found = check_api_conformance(&repo.0, Some(&base), None, None).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].rule_code, NOT_CHECKED_RULE);
+        assert_eq!(
+            found[0].not_checked,
+            Some(NotCheckedMeta {
+                calls: 2,
+                unknown_version: true,
+            })
+        );
+        assert!(
+            found[0]
+                .title
+                .contains("2 Stripe calls not checked: Stripe API version unknown"),
+            "{}",
+            found[0].title
+        );
+
+        let mut md_args = args(&repo, &base);
+        md_args.format = BumpFormat::Markdown;
+        let (md_out, conclusion, _) = bump_run(&md_args).unwrap();
+        assert_eq!(conclusion, Conclusion::Neutral, "{md_out}");
+        assert!(!md_out.contains("**0 issues**"), "{md_out}");
+        assert!(
+            md_out.contains("**2 calls** not checked: the active API version is unknown"),
+            "{md_out}"
+        );
+        assert!(!md_out.contains("spec is missing"), "{md_out}");
+    }
+
+    #[test]
+    fn dedup_conformance_never_drops_not_checked_on_risky_impact() {
+        let span = gitgo_core::Span {
+            file: "src/pay.ts".to_owned(),
+            bytes: gitgo_core::ByteRange { start: 0, end: 10 },
+            start: gitgo_core::Point { line: 4, column: 0 },
+            end: gitgo_core::Point {
+                line: 4,
+                column: 10,
+            },
+        };
+        let risky_impact = Impact {
+            change: gitgo_core::SemanticChange {
+                severity: Severity::Risky,
+                direction: Some(gitgo_core::Direction::Inbound),
+                kind: ChangeKind::PropertyBecameOptional,
+                location: gitgo_core::ApiLocation {
+                    surface: gitgo_core::Surface::Operation {
+                        method: gitgo_core::HttpMethod::Get,
+                        path: "/v1/customers/{id}".to_owned(),
+                        operation_id: None,
+                    },
+                    part: gitgo_core::ContractPart::Response {
+                        status: "200".to_owned(),
+                        media_type: Some("application/json".to_owned()),
+                    },
+                    field_path: gitgo_core::FieldPath::root(),
+                    schema: None,
+                },
+                message: "risky".to_owned(),
+            },
+            usage: ApiUsage {
+                vendor: "stripe".to_owned(),
+                kind: UsageKind::Call,
+                language: gitgo_core::Language::TypeScript,
+                span,
+                sdk_path: "customers.retrieve".to_owned(),
+                operation: None,
+                method: None,
+                arguments: Vec::new(),
+                response_fields: Vec::new(),
+            },
+            field: None,
+            confidence: MatchConfidence::Exact,
+        };
+        let dummy_change = VersionChange {
+            vendor: Vendor::Stripe,
+            from: ApiRef::Version("2024-06-20".to_owned()),
+            to: ApiRef::Version("2025-03-31.basil".to_owned()),
+            why: Why::SdkDefault,
+            sdk_changes: Vec::new(),
+            pin_changes: Vec::new(),
+            notes: Vec::new(),
+            sources: Vec::new(),
+            sdk_built_for: None,
+            sdk_built_for_unknown: Vec::new(),
+        };
+        let results = vec![(
+            dummy_change,
+            Checked::Compared {
+                diff: SpecDiff {
+                    title: None,
+                    from_version: String::new(),
+                    to_version: String::new(),
+                    changes: Vec::new(),
+                },
+                impacts: vec![risky_impact],
+            },
+        )];
+        let mut conf = vec![ApiConformanceFinding {
+            path: "src/pay.ts".to_owned(),
+            line: 5,
+            vendor: "stripe".to_owned(),
+            rule_code: NOT_CHECKED_RULE.to_owned(),
+            title: "3 Stripe calls not checked: Stripe API 2026-11-18.endive spec not found"
+                .to_owned(),
+            detail: "detail".to_owned(),
+            blocking: false,
+            not_checked: Some(NotCheckedMeta {
+                calls: 3,
+                unknown_version: false,
+            }),
+        }];
+        dedup_conformance_against_results(&mut conf, &results);
+        assert_eq!(conf.len(), 1, "api:not_checked must never be dropped");
+    }
+
+    #[test]
+    fn old_base_spec_warns_nothing_checked_names_specs_path_and_shows_neutral_banner() {
+        let repo = Repo::new();
+        repo.commit_file(
+            "src/a.ts",
+            "import Stripe from 'stripe';\nexport const s = new Stripe(k, { apiVersion: '2018-02-28' });\n",
+        );
+        let base = repo.commit_file(
+            "src/b.ts",
+            "import Stripe from 'stripe';\nexport const s2 = new Stripe(k, { apiVersion: '2018-02-28' });\n",
+        );
+        // Move both files from old 2018-02-28 (no bundled spec URL) to 2024-06-20.
+        std::fs::write(
+            repo.0.join("src/a.ts"),
+            "import Stripe from 'stripe';\nexport const s = new Stripe(k, { apiVersion: '2024-06-20' });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.0.join("src/b.ts"),
+            "import Stripe from 'stripe';\nexport const s2 = new Stripe(k, { apiVersion: '2024-06-20' });\n",
+        )
+        .unwrap();
+        repo.run(&["add", "src/a.ts", "src/b.ts"]);
+        repo.run(&["commit", "--quiet", "-m", "bump both stripe pins"]);
+
+        let specs_dir = repo.0.join("my-specs");
+        std::fs::create_dir_all(&specs_dir).unwrap();
+        let mut a = args(&repo, &base);
+        a.specs = Some(specs_dir.clone());
+        let (txt, conclusion, _) = bump_run(&a).unwrap();
+        assert_eq!(conclusion, Conclusion::Neutral, "{txt}");
+        assert!(
+            txt.contains("warning: not checked"),
+            "expected neutral banner in text output:\n{txt}"
+        );
+        assert!(
+            txt.contains("nothing in code was checked"),
+            "expected explicit warning that nothing in code was checked:\n{txt}"
+        );
+        let expected_spec = specs_dir.join("stripe/2018-02-28.json");
+        assert!(
+            txt.contains(&expected_spec.display().to_string()) && txt.contains("--specs"),
+            "expected exact --specs path {}:\n{txt}",
+            expected_spec.display()
+        );
+        assert!(
+            txt.contains("(+1 more: src/b.ts)"),
+            "expected multi-file pin summary in text:\n{txt}"
+        );
+
+        let mut md_args = a.clone();
+        md_args.format = BumpFormat::Markdown;
+        let (md, md_conclusion, _) = bump_run(&md_args).unwrap();
+        assert_eq!(md_conclusion, Conclusion::Neutral, "{md}");
+        assert!(md.contains("> **Not checked:**"), "{md}");
+        assert!(md.contains("(+1 more: `src/b.ts`)"), "{md}");
+
+        let mut json_args = a;
+        json_args.format = BumpFormat::Json;
+        let (js, _, _) = bump_run(&json_args).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&js).unwrap();
+        assert_eq!(
+            parsed["changes"][0]["pin_changes"][0]["also_in"],
+            serde_json::json!(["src/b.ts"])
+        );
+    }
+
+    #[test]
+    fn null_api_version_override_surfaces_advisory_note_in_bump_output() {
+        let repo = Repo::new();
+        let base = repo.commit_file(
+            "src/stripe.ts",
+            "import Stripe from 'stripe';\nexport const s = new Stripe(k, { apiVersion: '2024-06-20' });\n",
+        );
+        repo.commit_file(
+            "src/stripe.ts",
+            "import Stripe from 'stripe';\nexport const s = new Stripe(k, { apiVersion: null as any });\n",
+        );
+
+        let (txt, conclusion, _) = bump_run(&args(&repo, &base)).unwrap();
+        assert_eq!(conclusion, Conclusion::Neutral, "{txt}");
+        assert!(
+            txt.contains("apiVersion: null")
+                && txt.contains("Stripe account default")
+                && txt.contains("installed SDK"),
+            "{txt}"
+        );
+    }
+
+    #[test]
+    fn unmapped_raw_call_is_not_counted_as_checked() {
+        let repo = Repo::new();
+        let base = repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        );
+        repo.commit_file(
+            "src/raw.ts",
+            "import Stripe from 'stripe';\n\
+             const stripe = new Stripe(process.env.KEY!);\n\
+             export async function run(path: string) {\n\
+               await stripe.rawRequest('POST', path);\n\
+             }\n",
+        );
+        let specs_dir = repo.0.join(".specs");
+        std::fs::create_dir_all(specs_dir.join("stripe")).unwrap();
+        std::fs::write(
+            specs_dir.join("stripe/2026-11-18.endive.json"),
+            serde_json::json!({
+                "openapi": "3.0.0",
+                "info": { "title": "Stripe API", "version": "2026-11-18.endive" },
+                "paths": {
+                    "/v1/customers/{customer}": {
+                        "get": { "responses": { "200": { "description": "ok" } } }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let run = conformance_run(&repo.0, Some(&base), Some(&specs_dir), None, false).unwrap();
+        assert_eq!((run.checked_sites, run.unmapped_sites), (0, 1), "{run:?}");
+        assert!(run.findings.is_empty(), "{:?}", run.findings);
+        let title = run.unchanged_title(0).unwrap();
+        assert!(title.contains("1 changed call site not checked"), "{title}");
+        assert!(!title.contains("checked against"), "{title}");
+    }
+
+    #[test]
+    fn stale_lockfile_checks_removals_against_the_manifest_and_warns() {
+        let repo = Repo::new();
+        repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        );
+        let base = repo.commit_file(
+            "package-lock.json",
+            r#"{"name": "app", "lockfileVersion": 3, "packages": {"": {}, "node_modules/stripe": {"version": "14.25.0"}}}"#,
+        );
+        repo.commit_file(
+            "app/api/usage/route.ts",
+            "import Stripe from 'stripe';\n\
+             const stripe = new Stripe(process.env.STRIPE_KEY!);\n\
+             export async function GET(id: string) {\n\
+               return stripe.subscriptionItems.listUsageRecordSummaries(id);\n\
+             }\n",
+        );
+
+        let found = check_api_conformance(&repo.0, Some(&base), None, None).unwrap();
+        let removal: Vec<_> = found
+            .iter()
+            .filter(|f| f.rule_code == "api:removed_operation")
+            .collect();
+        assert_eq!(removal.len(), 1, "{found:?}");
+        assert_eq!(removal[0].path, "app/api/usage/route.ts");
+        assert_eq!(removal[0].line, 4);
+        assert!(removal[0].blocking);
+        let stale: Vec<_> = found
+            .iter()
+            .filter(|f| f.rule_code == "api:stale_lockfile")
+            .collect();
+        assert_eq!(stale.len(), 1, "{found:?}");
+        assert_eq!(stale[0].path, "package-lock.json");
+        assert!(!stale[0].blocking);
+        assert!(
+            stale[0].title.contains("package.json says stripe 23.2.0")
+                && stale[0].title.contains("14.25.0"),
+            "{}",
+            stale[0].title
+        );
+    }
+
+    #[test]
+    fn require_checked_exits_3_only_when_a_moved_version_has_no_description() {
+        let repo = Repo::new();
+        let base = repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^22.0.0"}}"#,
+        );
+        repo.commit_file(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"stripe": "^23.2.0"}}"#,
+        );
+
+        let mut required = args(&repo, &base);
+        required.require_checked = true;
+        let (out, _, unchecked) = bump_run(&required).unwrap();
+        assert!(unchecked, "{out}");
+        let first = out.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("API impact not checked: no description for stripe "),
+            "{out}"
+        );
+        assert!(first.contains("--specs DIR"), "{first}");
+
+        // Without the flag the same check reports the same and does not set unchecked exit.
+        let (plain, _, unchecked) = bump_run(&args(&repo, &base)).unwrap();
+        assert!(!unchecked);
+        assert!(!plain.starts_with("API impact not checked"), "{plain}");
+    }
+
+    #[test]
+    fn spec_file_for_validates_components_and_rejects_traversal_and_symlinks() {
+        let repo = Repo::new();
+        let specs = repo.0.join("specs");
+        std::fs::create_dir_all(specs.join("stripe")).unwrap();
+        std::fs::write(specs.join("stripe/2026-11-18.endive.json"), "{}").unwrap();
+        std::fs::write(repo.0.join("secret.json"), "{}").unwrap();
+        assert_eq!(
+            spec_file_for(Some(&specs), Vendor::Stripe, "2026-11-18.endive"),
+            Some(specs.join("stripe/2026-11-18.endive.json"))
+        );
+        assert_eq!(
+            spec_file_for(Some(&specs), Vendor::Stripe, "1999-01-01.none"),
+            None
+        );
+
+        // Traversal, separators, NUL, empty, and dot components are rejected.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../secret",
+            "../secret",
+            "stripe/2026-11-18.endive",
+            "a\\b",
+            "2026-11-18\0.json",
+            ".hidden",
+            "bad..ver",
+        ] {
+            assert_eq!(
+                spec_file_for(Some(&specs), Vendor::Stripe, bad),
+                None,
+                "unsafe spec version `{bad}` must be rejected"
+            );
+        }
+
+        // Symlinked spec files must not be followed outside the specs dir.
+        std::os::unix::fs::symlink(
+            repo.0.join("secret.json"),
+            specs.join("stripe/2099-01-01.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            spec_file_for(Some(&specs), Vendor::Stripe, "2099-01-01"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_title_says_what_was_checked_or_not_checked() {
+        let mut run = ConformanceRun {
+            checked_sites: 2,
+            versions: BTreeSet::from(["2026-11-18.endive".to_owned()]),
+            ..ConformanceRun::default()
+        };
+        assert_eq!(
+            run.unchanged_title(0).as_deref(),
+            Some(
+                "No API version change; 2 changed call sites checked against Stripe API 2026-11-18.endive"
+            )
+        );
+        run.unloaded_versions.insert("2025-03-31.basil".to_owned());
+        run.unloaded_sites = 3;
+        assert_eq!(
+            run.unchanged_title(0).as_deref(),
+            Some(
+                "3 changed call sites not checked: description for Stripe API 2025-03-31.basil not loaded"
+            )
+        );
+        assert_eq!(ConformanceRun::default().unchanged_title(0), None);
     }
 }

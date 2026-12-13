@@ -108,15 +108,7 @@ fn tree_fingerprint(
             let name = entry.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git"
-                    | ".jj"
-                    | "target"
-                    | "node_modules"
-                    | ".next"
-                    | "dist"
-                    | "__pycache__"
-                    | ".venv"
-                    | "venv"
+                ".git" | ".jj" | "target" | "node_modules" | "__pycache__" | ".venv" | "venv"
             )
         })
         .build();
@@ -163,6 +155,7 @@ fn build_check_args(args: &WatchArgs, root: &Path) -> CheckArgs {
         security: args.security,
         deps: args.deps,
         api: args.api,
+        specs: None,
         staged: false,
         base: None,
         changeset: None,
@@ -250,12 +243,12 @@ fn emit_cycle(
 
 fn load_watch_ignores(root: &Path, toplevel: Option<&Path>) -> Vec<String> {
     match check::load_worktree_config(root, toplevel) {
-        Ok((cfg, true)) => {
+        Ok((cfg, _)) => {
             let mut out = cfg.security.ignore_paths;
             out.extend(cfg.security.full_scan_ignore_paths);
             out
         }
-        _ => Vec::new(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -396,7 +389,16 @@ mod tests {
         let top = check::git_toplevel(&sub);
         let sub_prefix = top.as_deref().and_then(|t| check::scope_prefix(&sub, t));
         let ignores = load_watch_ignores(&sub, top.as_deref());
-        assert_eq!(ignores.len(), 2, "{ignores:?}");
+        // The two user entries plus the generated-output defaults.
+        assert!(
+            ignores.contains(&"*.generated.ts".to_owned()),
+            "{ignores:?}"
+        );
+        assert!(
+            ignores.contains(&"services/api/gen/**".to_owned()),
+            "{ignores:?}"
+        );
+        assert!(ignores.contains(&"*.tsbuildinfo".to_owned()), "{ignores:?}");
 
         let fp = tree_fingerprint(&sub, sub_prefix.as_deref(), &ignores);
         let names: Vec<String> = fp
@@ -405,6 +407,70 @@ mod tests {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .collect();
         assert_eq!(names, vec!["main.ts"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watch_inherits_default_ignores_without_config_and_allows_opting_in_dist_and_next() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-watch-defaults-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::create_dir_all(dir.join(".next/server")).unwrap();
+        fs::write(dir.join("src/main.ts"), "export const ok = 1;\n").unwrap();
+        fs::write(dir.join("dist/bundle.js"), "console.log(1);\n").unwrap();
+        fs::write(dir.join(".next/server/app.js"), "console.log(2);\n").unwrap();
+        fs::write(dir.join("tsconfig.tsbuildinfo"), "{}\n").unwrap();
+
+        let defaults = load_watch_ignores(&dir, None);
+        assert!(defaults.contains(&"dist".to_owned()), "{defaults:?}");
+        assert!(defaults.contains(&"**/.next/**".to_owned()), "{defaults:?}");
+        assert!(
+            defaults.contains(&"*.tsbuildinfo".to_owned()),
+            "{defaults:?}"
+        );
+        let fp_default = tree_fingerprint(&dir, None, &defaults);
+        let default_names: Vec<String> = fp_default
+            .keys()
+            .filter_map(|p| p.strip_prefix(&dir).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(default_names, vec!["src/main.ts"]);
+
+        // Opting out of full_scan_ignore_paths lets watch track dist/ and .next/.
+        fs::create_dir_all(dir.join(".gitgo")).unwrap();
+        fs::write(
+            dir.join(".gitgo/config.toml"),
+            "[security]\nfull_scan_ignore_paths = []\n",
+        )
+        .unwrap();
+        let opt_in = load_watch_ignores(&dir, None);
+        assert!(opt_in.is_empty(), "{opt_in:?}");
+        let fp_opt_in = tree_fingerprint(&dir, None, &opt_in);
+        let opt_in_names: Vec<String> = fp_opt_in
+            .keys()
+            .filter_map(|p| p.strip_prefix(&dir).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(
+            opt_in_names.contains(&"dist/bundle.js".to_owned()),
+            "{opt_in_names:?}"
+        );
+        assert!(
+            opt_in_names.contains(&".next/server/app.js".to_owned()),
+            "{opt_in_names:?}"
+        );
+        assert!(
+            opt_in_names.contains(&"tsconfig.tsbuildinfo".to_owned()),
+            "{opt_in_names:?}"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }

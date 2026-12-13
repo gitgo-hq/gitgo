@@ -44,6 +44,7 @@ pub mod gate;
 pub mod git;
 pub mod holds;
 pub mod map;
+mod map_worktrees;
 pub mod pathname;
 pub mod policy;
 pub mod resolve;

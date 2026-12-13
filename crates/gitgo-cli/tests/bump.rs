@@ -149,8 +149,17 @@ fn bumped(checkout: &str) -> (Repo, String) {
 fn specs(repo: &Repo) -> PathBuf {
     let dir = repo.path().join(".specs");
     std::fs::create_dir_all(dir.join("stripe")).unwrap();
-    std::fs::copy(OLD, dir.join("stripe/2022-11-15.json")).unwrap();
-    std::fs::copy(NEW, dir.join("stripe/2023-08-16.json")).unwrap();
+    // The fixtures stand in for the versions SDK 12 and 13 send; each is
+    // saved stating the version it stands in for, as Stripe's own do.
+    for (fixture, version) in [(OLD, "2022-11-15"), (NEW, "2023-08-16")] {
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+        doc["info"]["version"] = Value::String(version.to_owned());
+        std::fs::write(
+            dir.join(format!("stripe/{version}.json")),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+    }
     dir
 }
 
@@ -225,9 +234,11 @@ fn a_major_bump_that_breaks_the_code_fails() {
         .iter()
         .find(|f| f["file"] == "src/checkout.ts" && f["line"] == 7)
         .unwrap();
+    // The catalog does not list this removal in `(2022-11-15, 2023-08-16]`, so
+    // the message does not falsely blame `2023-08-16`.
     assert_eq!(
         charges["message"],
-        "PaymentIntent.charges was removed in Stripe API 2023-08-16 (GET /v1/payment_intents/{intent})"
+        "PaymentIntent.charges is not in Stripe API 2023-08-16 (removed between 2022-11-15 and 2023-08-16) (GET /v1/payment_intents/{intent})"
     );
     assert!(
         report["markdown"]
@@ -544,7 +555,7 @@ fn a_pinned_sdk_major_reports_the_methods_it_dropped() {
     );
     assert!(
         text.contains("server/node/reportUsage.js:6:")
-            && text.contains("BREAKING POST /v1/subscription_items/{subscription_item}/usage_records was removed before Stripe API 2025-12-15.clover"),
+            && text.contains("BREAKING POST /v1/subscription_items/{subscription_item}/usage_records is not in Stripe API 2025-12-15.clover"),
         "{text}"
     );
 }
@@ -911,7 +922,7 @@ fn a_known_error_in_a_vendor_description_is_not_reported() {
         messages,
         [
             "Subscription.current_period_end was removed in Stripe API 2025-03-31.basil \
-          (GET /v1/subscriptions/{subscription_exposed_id})"
+          (GET /v1/subscriptions/{subscription_exposed_id}; use subscription.items.data[0].current_period_end)"
         ],
         "{report:#}"
     );
@@ -1142,6 +1153,67 @@ fn text_output_escapes_terminal_control_and_bidi_characters() {
     }
 }
 
+/// A description saved under another version's name (the oldest one at
+/// hand, standing in for a version Stripe publishes none for) diffs the
+/// wrong pair. What it finds is reported; finding nothing is not a pass.
+#[test]
+fn a_description_of_another_version_never_passes() {
+    let (repo, base) = bumped(BROKEN);
+    let specs = specs(&repo);
+    let run = || {
+        gitgo(
+            &repo,
+            &[
+                "--base",
+                &base,
+                "--specs",
+                specs.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        )
+    };
+    // The 2022-08-01 fixture as 2022-11-15: the break is still found.
+    std::fs::copy(OLD, specs.join("stripe/2022-11-15.json")).unwrap();
+    let out = run();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["conclusion"], "failure", "{json:#}");
+    assert_eq!(json["changes"][0]["outcome"], "compared", "{json:#}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("describes Stripe API version 2022-08-01, not 2022-11-15"),
+        "{stderr}"
+    );
+    // The 2023-08-16 description as 2022-11-15: nothing differs, and that
+    // used to pass.
+    std::fs::copy(
+        specs.join("stripe/2023-08-16.json"),
+        specs.join("stripe/2022-11-15.json"),
+    )
+    .unwrap();
+    let out = run();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["conclusion"], "neutral", "{json:#}");
+    assert_eq!(json["changes"][0]["outcome"], "not_compared", "{json:#}");
+    let reason = json["changes"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("describes Stripe API version `2023-08-16`, not `2022-11-15`")
+            && reason.contains("https://raw.githubusercontent.com/stripe/openapi/v208/"),
+        "{reason}"
+    );
+    let text = gitgo(
+        &repo,
+        &["--base", &base, "--specs", specs.to_str().unwrap()],
+    );
+    let text = stdout(&text);
+    assert!(
+        text.starts_with("API version change not checked\n"),
+        "{text}"
+    );
+}
+
 /// More code files change a version line than the check reads, and more
 /// manifests change than it reads. The ones left out are named as not
 /// compared in every format, and the check is neutral, not a pass, with
@@ -1253,7 +1325,7 @@ fn a_check_run_from_a_subdirectory_reads_the_whole_repository() {
     );
     assert!(
         text.contains("server/node/reportUsage.js:6:")
-            && text.contains("BREAKING POST /v1/subscription_items/{subscription_item}/usage_records was removed before Stripe API 2025-12-15.clover"),
+            && text.contains("BREAKING POST /v1/subscription_items/{subscription_item}/usage_records is not in Stripe API 2025-12-15.clover"),
         "{text}"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1356,7 +1428,106 @@ fn moving_the_pin_and_the_sdk_together_still_checks_the_sdk_methods() {
     );
     assert!(
         text.contains("server/node/reportUsage.js:6:")
-            && text.contains("BREAKING POST /v1/subscription_items/{subscription_item}/usage_records was removed before Stripe API 2025-12-15.clover"),
+            && text.contains("BREAKING POST /v1/subscription_items/{subscription_item}/usage_records is not in Stripe API 2025-12-15.clover"),
         "{text}"
+    );
+}
+
+/// A minimal Stripe description where a subscription lists its discounts
+/// as expandable ids, and 2026-02-25.clover drops `Discount.coupon`.
+fn discount_spec(version: &str, coupon: bool) -> String {
+    let mut discount = serde_json::json!({"type": "object", "required": ["id"], "properties": {
+        "id": {"type": "string"}
+    }});
+    if coupon {
+        discount["properties"]["coupon"] = serde_json::json!({"type": "object", "properties": {
+            "id": {"type": "string"}
+        }});
+        discount["required"] = serde_json::json!(["id", "coupon"]);
+    }
+    serde_json::json!({
+        "openapi": "3.0.0",
+        "info": {"title": "Stripe API", "version": version},
+        "paths": {"/v1/subscriptions/{subscription_exposed_id}": {"get": {
+            "responses": {"200": {"description": "ok", "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/subscription"}
+            }}}}
+        }}},
+        "components": {"schemas": {
+            "subscription": {"type": "object", "required": ["id", "discounts"], "properties": {
+                "id": {"type": "string"},
+                "discounts": {"type": "array", "items": {
+                    "anyOf": [{"maxLength": 5000, "type": "string"}, {"$ref": "#/components/schemas/discount"}],
+                    "x-expansionResources": {"oneOf": [{"$ref": "#/components/schemas/discount"}]}
+                }}
+            }},
+            "discount": discount
+        }}
+    })
+    .to_string()
+}
+
+fn discount_server(version: &str) -> String {
+    format!(
+        "import Stripe from 'stripe';\n\nconst stripe = new Stripe(process.env.STRIPE_KEY!, {{ apiVersion: '{version}' }});\n\nexport async function coupons(id: string) {{\n  const sub = await stripe.subscriptions.retrieve(id, {{ expand: ['discounts'] }});\n  return sub.discounts.map((d) => (typeof d === 'string' ? null : d.coupon));\n}}\n\nexport async function ids(id: string) {{\n  const sub = await stripe.subscriptions.retrieve(id, {{ expand: ['discounts'] }});\n  return sub.discounts.map((d) => (typeof d === 'string' ? d : d.id));\n}}\n"
+    )
+}
+
+/// langfuse (`stripeBillingService.ts`): reads of `discounts[].coupon` on a
+/// subscription retrieved with `expand`. The field sits behind an
+/// expandable id, so the change was never compared and the read was missed.
+#[test]
+fn reads_through_an_expanded_field_are_checked() {
+    let repo = Repo::new();
+    let base = repo.commit(
+        &[
+            ("package.json", &package_json("^18.5.0")),
+            ("src/billing.ts", &discount_server("2025-08-27.basil")),
+        ],
+        "initial",
+    );
+    repo.commit(
+        &[("src/billing.ts", &discount_server("2026-02-25.clover"))],
+        "Move to 2026-02-25.clover",
+    );
+    let dir = repo.path().join(".specs/stripe");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("2025-08-27.basil.json"),
+        discount_spec("2025-08-27.basil", true),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("2026-02-25.clover.json"),
+        discount_spec("2026-02-25.clover", false),
+    )
+    .unwrap();
+    let specs = repo.path().join(".specs");
+    let out = gitgo(
+        &repo,
+        &[
+            "--base",
+            &base,
+            "--specs",
+            specs.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let found: Vec<(i64, &str)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["line"].as_i64().unwrap(), f["message"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![(
+            7,
+            "Discount.coupon was removed in Stripe API 2026-02-25.clover (GET /v1/subscriptions/{subscription_exposed_id}; use discount.source.coupon)"
+        )],
+        "{report:#}"
     );
 }

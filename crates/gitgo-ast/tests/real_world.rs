@@ -785,6 +785,89 @@ export const either = (x: Stripe.Subscription | Stripe.Invoice) =>
     );
 }
 
+/// Langfuse's shape: a Stripe object through `Omit`, an intersection, or a
+/// local generic alias built from them. A generic that is not one of these
+/// (`Promise<…>`, an alias that does not keep its parameter) is not read.
+#[test]
+fn stripe_objects_through_generic_aliases_are_read() {
+    let dir = TempDir::new("generic-alias");
+    let file = "server/billing.ts";
+    dir.write(
+        file,
+        "import Stripe from 'stripe';
+
+type ExpandedNullable<T, K extends keyof T> = Omit<T, K> & {
+  [P in K]: Exclude<T[P], string> | null;
+};
+type WithSchedule = ExpandedNullable<Stripe.Subscription, 'schedule'>;
+type Wrapped<T> = { value: T };
+
+export const a = (s: WithSchedule) => s.current_period_end;
+export const b = (s: Omit<Stripe.Subscription, 'items' | 'schedule'>) => s.current_period_end;
+export const c = (s: Stripe.Subscription & { team: string }) => s.current_period_end;
+export const d = (s: Readonly<Stripe.Subscription>[]) => s.map((x) => x.current_period_end);
+export const e = (s: Wrapped<Stripe.Subscription>) => (s as any).current_period_end;
+export const f = (s: Promise<Stripe.Subscription>) => (s as any).current_period_end;
+",
+    );
+    let report = scan(&dir);
+    assert_eq!(
+        reads_of(&report.impacts, file, "current_period_end"),
+        [9, 10, 11, 12],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+}
+
+/// Clients picked by a ternary: papermark's `stripeInstance(old)` returns
+/// `old ? stripeOld : stripeNew`, and `key ? new Stripe(key) : null` is a
+/// client too. A ternary between a client and something else is not.
+#[test]
+fn clients_picked_by_a_ternary_are_followed() {
+    let dir = TempDir::new("ternary-client");
+    dir.write(
+        "lib/stripe.ts",
+        "import Stripe from 'stripe';
+const stripeOld = new Stripe('a', { apiVersion: '2023-10-16' });
+const stripeNew = new Stripe('b', { apiVersion: '2023-10-16' });
+export const stripeInstance = (old: boolean = false) => {
+  return old ? stripeOld : stripeNew;
+};
+",
+    );
+    let file = "api/pause.ts";
+    dir.write(
+        file,
+        "import Stripe from 'stripe';
+import { stripeInstance } from '../lib/stripe';
+
+export async function a(id: string, old: boolean) {
+  const stripe = stripeInstance(old);
+  const sub = await stripe.subscriptions.retrieve(id);
+  return sub.current_period_end;
+}
+const maybe = process.env.KEY ? new Stripe(process.env.KEY) : null;
+export async function b(id: string) {
+  const sub = await maybe!.subscriptions.retrieve(id);
+  return sub.current_period_end;
+}
+const other = { subscriptions: { retrieve: async (id: string) => ({ current_period_end: 1 }) } };
+const mixed = process.env.KEY ? new Stripe(process.env.KEY) : other;
+export async function c(id: string) {
+  const sub = await mixed.subscriptions.retrieve(id);
+  return sub.current_period_end;
+}
+",
+    );
+    let report = scan(&dir);
+    assert_eq!(
+        reads_of(&report.impacts, file, "current_period_end"),
+        [7, 12],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+}
+
 /// Python type hints: `sub: stripe.Subscription`, a class imported from
 /// `stripe`, `Optional[...]`, lists and annotated variables.
 #[test]
@@ -893,5 +976,509 @@ def unverified(event):
         [17, 29],
         "{:#?}",
         lines(&report.impacts)
+    );
+}
+
+/// Papermark-style client factories: ternary selection, nullish coalescing
+/// (`??`, `??=`), nullable `Stripe | null` fields, direct expression receivers
+/// (`(cond ? a : b).subscriptions.retrieve`), and class `this.getStripe()` /
+/// `get stripe()` accessors. Conflicting or mixed non-SDK branches must not
+/// resolve to a Stripe client.
+#[test]
+fn ternary_nullish_and_class_method_client_factories() {
+    let dir = TempDir::new("papermark-factories");
+    let clients = "lib/stripe.ts";
+    dir.write(
+        clients,
+        r#"import Stripe from "stripe";
+
+const stripeOld = new Stripe("sk_old");
+const stripeNew = new Stripe("sk_new");
+let cached: Stripe | null = null;
+
+export const getStripe = (isOld?: boolean) => (isOld ? stripeOld : stripeNew);
+export const getCached = () => cached ?? (cached = new Stripe("sk_cached"));
+export function getLazy() {
+  return (cached ??= new Stripe("sk_lazy"));
+}
+export function mixedBad(flag: boolean) {
+  if (flag) return stripeOld;
+  return "not-a-stripe";
+}
+"#,
+    );
+    let file = "app/billing.ts";
+    dir.write(
+        file,
+        r#"import Stripe from "stripe";
+import { getStripe, getCached, getLazy, mixedBad } from "../lib/stripe";
+
+export async function run(isOld: boolean, id: string) {
+  const a = await getStripe(isOld).subscriptions.retrieve(id);
+  const b = await getCached().subscriptions.retrieve(id);
+  const c = await getLazy().subscriptions.retrieve(id);
+  const s1 = new Stripe("sk_1");
+  const s2 = new Stripe("sk_2");
+  const d = await (isOld ? s1 : s2).subscriptions.retrieve(id);
+  let local: Stripe | null = null;
+  const e = await (local ??= new Stripe("sk_3")).subscriptions.retrieve(id);
+  const bad = (isOld ? s1 : {}) as any;
+  const f = await bad.subscriptions.retrieve(id);
+  const g = await (mixedBad(isOld) as any).subscriptions.retrieve(id);
+  return [
+    a.current_period_end,
+    b.current_period_end,
+    c.current_period_end,
+    d.current_period_end,
+    e.current_period_end,
+    f.current_period_end,
+    g.current_period_end,
+  ];
+}
+
+class BillingService {
+  private client: Stripe | null = null;
+  private getStripe() {
+    return (this.client ??= new Stripe("sk_cls"));
+  }
+  private get stripeClient() {
+    return this.client ?? new Stripe("sk_getter");
+  }
+  async check(id: string) {
+    const s1 = await this.getStripe().subscriptions.retrieve(id);
+    const s2 = await this.stripeClient.subscriptions.retrieve(id);
+    return [
+      s1.current_period_end,
+      s2.current_period_end,
+    ];
+  }
+}
+"#,
+    );
+    let report = scan(&dir);
+    assert_eq!(
+        reads_of(&report.impacts, file, "current_period_end"),
+        [17, 18, 19, 20, 21, 39, 40],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+}
+
+/// The Next.js hot-reload singleton: an untyped global slot that falls back
+/// to a new client (`globalForStripe.stripe ?? new Stripe(key)`) is that
+/// client. A slot that falls back to anything else stays unknown.
+#[test]
+fn global_singleton_falling_back_to_a_new_client_is_followed() {
+    let dir = TempDir::new("global-singleton");
+    dir.write(
+        "lib/stripe.ts",
+        r#"import Stripe from "stripe";
+
+const globalForStripe = globalThis as unknown as { stripe: any };
+export const stripe = globalForStripe.stripe ?? new Stripe("sk_a");
+if (process.env.NODE_ENV !== "production") globalForStripe.stripe = stripe;
+"#,
+    );
+    let file = "app/billing.ts";
+    dir.write(
+        file,
+        r#"import Stripe from "stripe";
+import { stripe } from "../lib/stripe";
+
+declare const slot: any;
+export async function run(id: string) {
+  const a = await stripe.subscriptions.retrieve(id);
+  const local = slot || new Stripe("sk_b");
+  const b = await local.subscriptions.retrieve(id);
+  const other = slot ?? {};
+  const c = await other.subscriptions.retrieve(id);
+  return [
+    a.current_period_end,
+    b.current_period_end,
+    c.current_period_end,
+  ];
+}
+"#,
+    );
+    let report = scan(&dir);
+    assert_eq!(
+        reads_of(&report.impacts, file, "current_period_end"),
+        [12, 13],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+}
+
+/// A helper in another file with no return type annotation that returns
+/// a Stripe SDK call (`return stripe.subscriptions.retrieve(id)`) returns
+/// that object. A helper that can return something else stays unknown.
+#[test]
+fn unannotated_helpers_returning_an_sdk_call_are_followed_across_files() {
+    let dir = TempDir::new("inferred-return");
+    let helpers = "lib/subs.ts";
+    dir.write(
+        helpers,
+        r#"import Stripe from "stripe";
+
+export const stripe = new Stripe("sk_a");
+export function getSub(id: string) {
+  return stripe.subscriptions.retrieve(id);
+}
+export const getSubArrow = (id: string) => stripe.subscriptions.retrieve(id);
+export async function getSubAwaited(id: string) {
+  if (!id) return null;
+  return await stripe.subscriptions.retrieve(id);
+}
+export async function mixed(id: string) {
+  if (!id) return { current_period_end: 0 };
+  return stripe.subscriptions.retrieve(id);
+}
+export async function here(id: string) {
+  const s = await getSub(id);
+  return s.current_period_end;
+}
+"#,
+    );
+    let file = "app/billing.ts";
+    dir.write(
+        file,
+        r#"import { getSub, getSubArrow, getSubAwaited, mixed } from "../lib/subs";
+
+export async function run(id: string) {
+  const a = await getSub(id);
+  const b = await getSubArrow(id);
+  const c = await getSubAwaited(id);
+  const d = await mixed(id);
+  return [
+    a.current_period_end,
+    b.current_period_end,
+    c?.current_period_end,
+    d.current_period_end,
+  ];
+}
+"#,
+    );
+    let report = scan(&dir);
+    assert_eq!(
+        reads_of(&report.impacts, file, "current_period_end"),
+        [9, 10, 11],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+    let in_helpers: Vec<usize> = report
+        .impacts
+        .iter()
+        .filter(|i| {
+            i.focus().file == helpers
+                && i.change.location.field_path.leaf_property() == Some("current_period_end")
+        })
+        .map(|i| i.focus().start.line as usize + 1)
+        .collect();
+    assert_eq!(in_helpers, [18], "{:#?}", lines(&report.impacts));
+}
+
+/// A helper with no return type that stores the SDK call in a `const` and
+/// returns it is read as returning that object in other files. A `let`
+/// (may be reassigned), a name declared twice, and a parameter shadowed by
+/// an inner `const` stay unknown.
+#[test]
+fn unannotated_helpers_returning_a_const_sdk_result_are_followed_across_files() {
+    let dir = TempDir::new("inferred-return-const");
+    dir.write(
+        "lib/subs.ts",
+        r#"import Stripe from "stripe";
+
+export const stripe = new Stripe("sk_a");
+export async function viaConst(id: string) {
+  const s = await stripe.subscriptions.retrieve(id);
+  return s;
+}
+export async function viaLet(id: string) {
+  let s = await stripe.subscriptions.retrieve(id);
+  if (!id) s = { current_period_end: 0 } as any;
+  return s;
+}
+export async function twice(id: string) {
+  if (id) {
+    const s = await stripe.subscriptions.retrieve(id);
+    return s;
+  }
+  const s = { current_period_end: 0 };
+  return s;
+}
+export async function shadowed(s: any) {
+  if (s.id) {
+    const s = await stripe.subscriptions.retrieve("x");
+    console.log(s.id);
+  }
+  return s;
+}
+"#,
+    );
+    let file = "app/billing.ts";
+    dir.write(
+        file,
+        r#"import { viaConst, viaLet, twice, shadowed } from "../lib/subs";
+
+export async function run(id: string) {
+  const a = await viaConst(id);
+  const b = await viaLet(id);
+  const c = await twice(id);
+  const d = await shadowed({ id });
+  return [
+    a.current_period_end,
+    b.current_period_end,
+    c.current_period_end,
+    d.current_period_end,
+  ];
+}
+"#,
+    );
+    let report = scan(&dir);
+    assert_eq!(
+        reads_of(&report.impacts, file, "current_period_end"),
+        [9],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+}
+
+/// Expandable-only / embedded Stripe schemas with no standalone retrieve
+/// endpoint (`Stripe.Discount`, `Stripe.InvoiceLineItem`) match exact response
+/// changes on their component schema, deduplicated to one finding per read site
+/// even when multiple endpoints embed the schema.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "builds inline old/new OpenAPI fixtures with expandable discount and line_item schemas"
+)]
+fn embedded_and_expandable_typed_schemas_match_once_without_false_positives() {
+    let build = |old: bool| -> Vec<u8> {
+        let mut discount = json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}}
+        });
+        let mut line_item = json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}}
+        });
+        if old {
+            discount["properties"]["coupon"] =
+                json!({"type": "object", "properties": {"id": {"type": "string"}}});
+            line_item["properties"]["plan"] =
+                json!({"type": "object", "properties": {"id": {"type": "string"}}});
+        }
+        let expandable_discount = json!({
+            "anyOf": [
+                {"type": "string"},
+                {"$ref": "#/components/schemas/discount"}
+            ],
+            "x-expansionResources": {"oneOf": [{"$ref": "#/components/schemas/discount"}]}
+        });
+        let doc = json!({
+            "openapi": "3.0.0",
+            "info": {"title": "Stripe API", "version": if old { "2023-10-16" } else { "2026-02-25.clover" }},
+            "paths": {
+                "/v1/invoices/{invoice}": get("invoice"),
+                "/v1/subscriptions/{subscription}": get("subscription")
+            },
+            "components": {"schemas": {
+                "discount": discount,
+                "line_item": line_item,
+                "invoice": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "discounts": {"type": "array", "items": expandable_discount},
+                        "lines": {"type": "object", "properties": {
+                            "data": {"type": "array", "items": {"$ref": "#/components/schemas/line_item"}}
+                        }}
+                    }
+                },
+                "subscription": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "discounts": {"type": "array", "items": expandable_discount}
+                    }
+                }
+            }}
+        });
+        serde_json::to_vec(&doc).expect("serialize")
+    };
+    let (old, new) = (build(true), build(false));
+    let old_doc = Document::parse(&old).expect("old");
+    let new_doc = Document::parse(&new).expect("new");
+    let diff = gitgo_spec::diff_documents(
+        &old_doc,
+        &new_doc,
+        &gitgo_spec::DiffOptions {
+            follow_expansions: true,
+            ..gitgo_spec::DiffOptions::default()
+        },
+    )
+    .expect("diff");
+    let mut index = OperationIndex::from_document(&old_doc);
+    index.merge(OperationIndex::from_document(&new_doc));
+
+    let dir = TempDir::new("embedded-schemas");
+    let file = "src/discounts.ts";
+    dir.write(
+        file,
+        r#"import type Stripe from "stripe";
+
+export function readDiscount(d: Stripe.Discount, line: Stripe.InvoiceLineItem) {
+  const okId = d.id;
+  const badCoupon = d.coupon?.id;
+  const badPlan = line.plan?.id;
+  return [okId, badCoupon, badPlan];
+}
+
+export function castDiscount(raw: unknown) {
+  const disc = raw as Stripe.Discount;
+  return disc.coupon;
+}
+
+export function nonStripe(d: { coupon: string }, inv: Stripe.Invoice) {
+  return [d.coupon, (inv as any).coupon];
+}
+"#,
+    );
+    let report = scan_repo(
+        dir.path(),
+        &ScanOptions {
+            scan_id: "embedded".into(),
+            diff: Some(diff),
+            index,
+            ..ScanOptions::default()
+        },
+        &VecSink::new(),
+    );
+    assert_eq!(
+        reads_of(&report.impacts, file, "coupon"),
+        [5, 12],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+    assert_eq!(
+        reads_of(&report.impacts, file, "plan"),
+        [6],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+    assert!(
+        report
+            .impacts
+            .iter()
+            .all(|i| i.confidence == gitgo_core::MatchConfidence::Exact),
+        "{:#?}",
+        report.impacts
+    );
+}
+
+/// Langfuse-style return types (`Promise<Stripe.Response<Stripe.Subscription>>`),
+/// `this.<method>()` calls inside classes, cross-file object factories into
+/// vendor-free callers, unawaited-promise guard, and cross-file generic aliases
+/// (`Nullable<T>`, `Expanded<T, K>`) through a barrel without waking unrelated
+/// importers.
+#[test]
+fn return_types_this_methods_and_cross_file_generic_aliases() {
+    let dir = TempDir::new("langfuse-patterns");
+    dir.write(
+        "utils/types.ts",
+        r"export type Nullable<T> = T | null | undefined;
+export type Expanded<T, K extends keyof T> = Omit<T, K> & { [P in K]: unknown };
+",
+    );
+    dir.write("utils/index.ts", r#"export * from "./types";"#);
+    dir.write(
+        "unrelated/page.ts",
+        r#"import type { Nullable } from "../utils";
+export function render(x: Nullable<{ current_period_end: number }>) {
+  return x?.current_period_end;
+}
+"#,
+    );
+    let provider = "billing/provider.ts";
+    dir.write(
+        provider,
+        r#"import Stripe from "stripe";
+import type { Nullable, Expanded } from "../utils";
+
+export async function fetchSubscription(
+  client: Stripe,
+  id: string,
+): Promise<Stripe.Response<Stripe.Subscription>> {
+  return client.subscriptions.retrieve(id);
+}
+
+export function readAliased(sub: Nullable<Expanded<Stripe.Subscription, "cancel_at_period_end">>) {
+  return sub?.current_period_end;
+}
+
+export class StripeService {
+  constructor(private stripe: Stripe) {}
+
+  private async getSubscription(id: string): Promise<Stripe.Subscription | null> {
+    return this.stripe.subscriptions.retrieve(id);
+  }
+
+  private async loadUnannotated(id: string) {
+    return this.stripe.subscriptions.retrieve(id);
+  }
+
+  async sync(id: string) {
+    const a = await this.getSubscription(id);
+    const b = await this.loadUnannotated(id);
+    return [
+      a?.current_period_end,
+      b.current_period_end,
+    ];
+  }
+}
+"#,
+    );
+    let consumer = "app/checkout.ts";
+    dir.write(
+        consumer,
+        r#"import { fetchSubscription } from "../billing/provider";
+
+export async function handler(client: any, id: string) {
+  const awaited = await fetchSubscription(client, id);
+  const viaThen = fetchSubscription(client, id).then((s) => s.current_period_end);
+  const unawaited = fetchSubscription(client, id) as any;
+  return [awaited.current_period_end, viaThen, unawaited.current_period_end];
+}
+"#,
+    );
+    let report = scan(&dir);
+    assert_eq!(
+        reads_of(&report.impacts, provider, "current_period_end"),
+        [12, 30, 31],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+    assert_eq!(
+        reads_of(&report.impacts, consumer, "current_period_end"),
+        [5, 7],
+        "{:#?}",
+        lines(&report.impacts)
+    );
+    assert!(
+        report
+            .impacts
+            .iter()
+            .all(|i| i.focus().file != "unrelated/page.ts"),
+        "unrelated file must not produce impacts: {:#?}",
+        lines(&report.impacts)
+    );
+    assert!(
+        report
+            .usages
+            .iter()
+            .all(|u| u.span.file != "unrelated/page.ts"),
+        "unrelated file must not be activated by KeepsFirst alias"
     );
 }

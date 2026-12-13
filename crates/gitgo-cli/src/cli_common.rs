@@ -81,6 +81,108 @@ pub(crate) fn one_line(text: &str) -> String {
     render::clean(&text.split_whitespace().collect::<Vec<_>>().join(" ")).into_owned()
 }
 
+/// Validates that `host_port` is either a bracketed IPv6 literal (`[...]` with
+/// optional `:u16` port) or an ASCII hostname/IPv4 (`[A-Za-z0-9.-]+`, no `_`,
+/// with optional `:u16` port).
+fn is_valid_host_port(host_port: &str) -> bool {
+    if host_port.is_empty() {
+        return false;
+    }
+    let (host, port_part) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6.contains(':')
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return false;
+        }
+        if after_bracket.is_empty() {
+            return true;
+        }
+        let Some(port) = after_bracket.strip_prefix(':') else {
+            return false;
+        };
+        return !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok();
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        (h, Some(p))
+    } else {
+        (host_port, None)
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || host.starts_with(['.', '-'])
+        || host.ends_with(['.', '-'])
+    {
+        return false;
+    }
+    match port_part {
+        None => true,
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+    }
+}
+
+/// Strict origin-only redactor for an invalid URL read from a config file or
+/// CLI/environment input.
+///
+/// * Requires an `http` or `https` scheme (ASCII case-insensitive); any other
+///   scheme or schemeless secret returns `"<invalid URL>"`.
+/// * Splits the authority at the first `/`, `?`, `#`, `\`, whitespace, or
+///   control character, and strips any `userinfo@` prefix inside the authority
+///   only (replacing it with `***@`).
+/// * Validates `host_port` strictly (bracketed IPv6 or `[A-Za-z0-9.-]+` with
+///   no `_`, plus optional `:u16` port); anything else returns `"<invalid URL>"`.
+/// * Redacts any path, query, fragment, backslash, or trailing suffix so
+///   embedded tokens or control characters are never echoed.
+pub(crate) fn redact_invalid_url(raw: &str) -> String {
+    let Some((scheme, after_scheme)) = raw.split_once("://") else {
+        return "<invalid URL>".to_owned();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return "<invalid URL>".to_owned();
+    }
+    let authority_end = after_scheme
+        .find(|c: char| matches!(c, '/' | '?' | '#' | '\\') || c.is_whitespace() || c.is_control())
+        .unwrap_or(after_scheme.len());
+    let (authority, rest) = after_scheme.split_at(authority_end);
+    let (had_userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((_, hp)) => (true, hp),
+        None => (false, authority),
+    };
+    if !is_valid_host_port(host_port) {
+        return "<invalid URL>".to_owned();
+    }
+    let suffix = if rest.is_empty() {
+        ""
+    } else if rest == "/" {
+        "/"
+    } else if rest.starts_with(['/', '\\']) {
+        "/..."
+    } else if rest.starts_with('?') {
+        "?..."
+    } else if rest.starts_with('#') {
+        "#..."
+    } else {
+        "..."
+    };
+    if had_userinfo {
+        format!("{scheme}://***@{host_port}{suffix}")
+    } else {
+        format!("{scheme}://{host_port}{suffix}")
+    }
+}
+
 /// English count with singular or plural noun: `1 file`, `2 files`.
 pub(crate) fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
@@ -308,6 +410,203 @@ pub(crate) fn hardened_git(dir: &Path, policy: GitEnvPolicy) -> Command {
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_PAGER", "cat");
     cmd
+}
+
+/// Platform `O_NOFOLLOW` bit for `open(2)` so the crate keeps
+/// `#![forbid(unsafe_code)]` with zero C-FFI dependencies.
+#[cfg(unix)]
+pub(crate) const fn open_nofollow_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        // O_NOFOLLOW (0x0100)
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    {
+        // O_NOFOLLOW (0x8000)
+        0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        ))
+    ))]
+    {
+        // O_NOFOLLOW (0x20000)
+        0x20000
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        // O_NOFOLLOW (0x20000)
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    {
+        0
+    }
+}
+
+/// Platform `O_NONBLOCK | O_NOFOLLOW` flags for reading files without
+/// following trailing symlinks or blocking on FIFOs.
+#[cfg(unix)]
+pub(crate) const fn open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        // O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100)
+        0x0004 | 0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    {
+        // O_NONBLOCK (0x0800) | O_NOFOLLOW (0x8000)
+        0x0800 | 0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        // O_NONBLOCK (0x0080) | O_NOFOLLOW (0x20000)
+        0x0080 | 0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        // O_NONBLOCK (0x4000) | O_NOFOLLOW (0x20000)
+        0x4000 | 0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
+    {
+        // O_NONBLOCK (0x0800) | O_NOFOLLOW (0x20000)
+        0x0800 | 0x20000
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        // O_NONBLOCK (0x0080) | O_NOFOLLOW (0x20000)
+        0x0080 | 0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    {
+        0
+    }
+}
+
+/// Effective UID of the current process without `unsafe` FFI: reads
+/// `/proc/self` on Linux or creates a one-time `0600` ephemeral probe file on
+/// other Unix targets (where `open(2)` sets `st_uid = geteuid()`).
+#[cfg(unix)]
+pub(crate) fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static UID: OnceLock<Option<u32>> = OnceLock::new();
+    *UID.get_or_init(|| {
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..8u32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let probe = tmp_dir.join(format!(".gitgo-uid-{pid}-{nanos}-{attempt}.tmp"));
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&probe)
+            {
+                let uid = f.metadata().ok().as_ref().map(MetadataExt::uid);
+                drop(f);
+                let _ = std::fs::remove_file(&probe);
+                if uid.is_some() {
+                    return uid;
+                }
+            }
+        }
+        None
+    })
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@
 //!    worktree with uncommitted changes is never moved under it: the
 //!    result is left at `refs/gitgo/train/<target>`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -57,6 +57,12 @@ pub struct TrainOptions {
     pub dry_run: bool,
     /// A shell command run in a checkout of the result; exit 0 passes.
     pub check: Option<String>,
+    /// Whether `check` includes a real build/test command (as opposed to only
+    /// built-in static gitgo guards). Defaults to `true`.
+    pub check_is_build: bool,
+    /// Whether an external dependency scanner (offline or online OSV lookup)
+    /// runs as part of this train run.
+    pub deps_check: crate::sides::DepsCheckMode,
     pub check_timeout: Duration,
     /// Time for the drop check per branch.
     pub drop_budget: Duration,
@@ -83,6 +89,22 @@ pub struct TrainOptions {
     /// initial target tip before the sequential integration loop (enabled by
     /// default; read-only object-DB operations, deterministic outcomes).
     pub parallel_gates: bool,
+    /// Built-in analysis (API and dependency checks) as a shell command run
+    /// like `check`. Exit 0 passes, exit 3 means an impact could not be
+    /// compared (the branch waits, see [`API_NOT_CHECKED`]), any other
+    /// non-zero exit fails. Never counted as a build or test.
+    pub analysis: Option<String>,
+    /// Merge a tree whose API impact the analysis could not compare (exit
+    /// 3), and say so in the report, instead of deferring the branch.
+    pub allow_unchecked_api: bool,
+    /// Branches to defer without a check, by name, with the reason: decided
+    /// before the run (for example a dependency change nothing built).
+    pub defer: BTreeMap<String, String>,
+    /// Merge branches that have uncommitted changes in a linked worktree
+    /// (default `false`: dirty branches are deferred/skipped before gates run;
+    /// when `true`, only the committed tip merges and a `dirty_source_worktree`
+    /// warning is attached).
+    pub allow_dirty_branches: bool,
 }
 
 impl Default for TrainOptions {
@@ -90,6 +112,8 @@ impl Default for TrainOptions {
         Self {
             dry_run: false,
             check: None,
+            check_is_build: true,
+            deps_check: crate::sides::DepsCheckMode::Unchecked,
             check_timeout: Duration::from_secs(1800),
             drop_budget: Duration::from_secs(30),
             block_drops: true,
@@ -99,6 +123,10 @@ impl Default for TrainOptions {
             check_dir: None,
             hydrate_partial: false,
             parallel_gates: true,
+            analysis: None,
+            allow_unchecked_api: false,
+            defer: BTreeMap::new(),
+            allow_dirty_branches: false,
         }
     }
 }
@@ -164,6 +192,24 @@ pub const SIDES_UNCHECKED: &str = "not checked for what the merge breaks";
 /// answers for one commit: no branch is blamed, a person fixes the check.
 pub const FLAKY_CHECK: &str = "the check is flaky";
 
+/// How a [`Outcome::Deferred`] reason starts when the built-in analysis
+/// could not compare an API impact (the rest of the reason is the analysis's
+/// one-line reason). Never verified; a person or `--allow-unchecked-api`.
+pub const API_NOT_CHECKED: &str = "API impact not checked: ";
+
+/// How a [`Outcome::Deferred`] reason starts when a dependency change that
+/// moved a direct dependency by a minor or major version was not built or
+/// tested (no check command ran).
+pub const DEPS_UNBUILT: &str = "dependency change not built or tested: ";
+
+/// How a [`Outcome::Skipped`] or [`Outcome::Deferred`] reason starts when a
+/// branch is checked out in a worktree with uncommitted changes.
+pub const DIRTY_WORKTREE: &str = "has uncommitted changes in ";
+
+/// How a [`Outcome::Deferred`] reason starts when a branch's checked-out
+/// worktree could not be safely inspected (fail-closed).
+pub const WORKTREE_UNINSPECTED: &str = "worktree could not be inspected: ";
+
 /// How a [`Outcome::Deferred`] reason starts when a tip is too new to
 /// merge yet: the next run takes it, nobody needs to act.
 pub const SETTLING: &str = "waiting for work to settle";
@@ -179,13 +225,21 @@ impl Outcome {
     pub fn needs_attention(&self) -> bool {
         match self {
             Self::Held { .. } => true,
-            Self::Skipped { reason } => reason.starts_with(STILL_HELD),
+            Self::Skipped { reason } => {
+                reason.starts_with(STILL_HELD)
+                    || reason.starts_with(DIRTY_WORKTREE)
+                    || reason.starts_with(WORKTREE_UNINSPECTED)
+            }
             Self::Deferred { reason } => {
                 reason.starts_with(DROP_CHECK_TIMED_OUT)
                     || reason.starts_with(DROP_CHECK_FAILED)
                     || reason.starts_with(SIDES_UNCHECKED)
                     || reason.starts_with(SHALLOW)
                     || reason.starts_with(FLAKY_CHECK)
+                    || reason.starts_with(API_NOT_CHECKED)
+                    || reason.starts_with(DEPS_UNBUILT)
+                    || reason.starts_with(DIRTY_WORKTREE)
+                    || reason.starts_with(WORKTREE_UNINSPECTED)
             }
             _ => false,
         }
@@ -219,11 +273,14 @@ pub enum TargetMove {
     /// Someone moved the target during the run; nothing written.
     Raced { now: Option<Oid> },
     /// The target is checked out with uncommitted changes (or the
-    /// fast-forward there failed): the result waits at `parked`.
+    /// fast-forward there failed): the result waits at `parked` (or would
+    /// park in a dry run).
     Parked {
         parked: String,
         to: Oid,
         why: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        dry_run: bool,
     },
     /// The check command fails on the target itself: no branch was blamed.
     TargetFailsCheck { output: String },
@@ -237,14 +294,61 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if signature"
+)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Summary notice for a detached-HEAD worktree with unmerged, orphaned,
+/// uncommitted, or uninspectable work that the train cannot merge without a branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedWorktreeNotice {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<Oid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub orphaned_commits: usize,
+    pub total_dirty_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrainReport {
     pub target: String,
     pub from: Oid,
     pub branches: Vec<BranchResult>,
     pub target_move: TargetMove,
-    /// Check command runs (including bisection).
+    /// Command runs for the gate: `build_checks_run` plus `analysis_runs`
+    /// (bisection included). Not evidence of a build: see `build_checks_run`.
     pub checks_run: usize,
+    /// Runs of the user's build or test command (`--check`, or
+    /// `merge.check_commands`), including bisection. Only these verify.
+    #[serde(default)]
+    pub build_checks_run: usize,
+    /// Runs of the built-in analysis (API and dependency checks), including
+    /// bisection. Never counted as a build or test.
+    #[serde(default)]
+    pub analysis_runs: usize,
+    /// Whether a real build/test check command verified the merged result
+    /// (`build_checks_run > 0` and target did not fail check).
+    #[serde(default)]
+    pub build_verified: bool,
+    /// Set when `allow_unchecked_api` merged a tree whose API impact was not
+    /// checked: the reason, one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_not_checked: Option<String>,
+    /// Detached-HEAD worktrees holding ahead, orphaned, uncommitted, or
+    /// uninspectable work that the train cannot merge until given a branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_unmerged_worktrees: Vec<DetachedWorktreeNotice>,
     /// Non-standard repository capabilities (partial clone, shallow clone, or
     /// colocated Jujutsu). Omitted from JSON for standard full Git clones.
     #[serde(default, skip_serializing_if = "RepoCapabilities::is_standard")]
@@ -260,6 +364,9 @@ pub struct TrainReport {
 struct Candidate {
     name: String,
     tip: Oid,
+    /// Present when `--allow-dirty-branches` permitted merging a branch whose
+    /// checked-out worktree still has uncommitted changes.
+    dirty_note: Option<String>,
 }
 
 /// One accepted merge step.
@@ -300,7 +407,41 @@ pub fn run(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainRep
             }
         }
     }
+    if let TargetMove::Parked { why, .. } = &mut report.target_move {
+        *why = crate::one_line(why).into_owned();
+    }
+    if let Some(note) = &mut report.api_not_checked {
+        *note = crate::one_line(note).into_owned();
+    }
+    for notice in &mut report.detached_unmerged_worktrees {
+        notice.path = crate::one_line(&notice.path).into_owned();
+        if let Some(err) = &mut notice.error {
+            *err = crate::one_line(err).into_owned();
+        }
+    }
     Ok(report)
+}
+
+fn detached_notices(worktrees: &[crate::map::WorktreeStatus]) -> Vec<DetachedWorktreeNotice> {
+    worktrees
+        .iter()
+        .filter(|w| {
+            w.detached
+                && (w.orphaned_commits > 0
+                    || w.ahead.is_some_and(|a| a > 0)
+                    || w.total_dirty_files > 0
+                    || w.error.is_some())
+        })
+        .map(|w| DetachedWorktreeNotice {
+            path: w.path.clone(),
+            head: w.head.clone(),
+            ahead: w.ahead,
+            behind: w.behind,
+            orphaned_commits: w.orphaned_commits,
+            total_dirty_files: w.total_dirty_files,
+            error: w.error.clone(),
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_lines, reason = "one pass per branch in the train")]
@@ -312,6 +453,7 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         .ref_target(&target_ref)?
         .ok_or_else(|| Error::NotFound(format!("no branch `{}`", policy.target)))?;
     let holds = Holds::load(repo)?;
+    let has_any_check = opts.check.is_some() || opts.analysis.is_some();
 
     let check_dir = match &opts.check_dir {
         // Relative to where the train was started, never to the repository
@@ -319,7 +461,7 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         // `..` after a directory that does not exist yet is resolved here:
         // made later, `a/new/../repo` would be the repository itself.
         Some(d) => resolved(&std::path::absolute(d)?),
-        None if opts.check.is_some()
+        None if has_any_check
             && cache_home(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
                 .is_none() =>
         {
@@ -329,14 +471,16 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         }
         None => default_check_dir(repo),
     };
-    if opts.check.is_some() && !repo.is_bare() && same_or_inside(&check_dir, repo.dir()) {
+    if has_any_check && !repo.is_bare() && same_or_inside(&check_dir, repo.dir()) {
         return Err(Error::Invalid(format!(
             "the check directory {} is inside the repository at {}; choose one outside it",
             check_dir.display(),
             repo.dir().display()
         )));
     }
-    let (mut results, mut candidates) = select(repo, policy, &holds, &from, opts)?;
+    let wt_statuses = crate::map::inspect_worktrees_for_train(repo, &from)?;
+    let detached_unmerged_worktrees = detached_notices(&wt_statuses);
+    let (mut results, mut candidates) = select(repo, policy, &holds, &from, opts, &wt_statuses)?;
     let capabilities = repo.capabilities();
     let hydrated_objects = if opts.hydrate_partial && !candidates.is_empty() {
         let heads: Vec<Oid> = candidates.iter().map(|c| c.tip.clone()).collect();
@@ -344,9 +488,12 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
     } else {
         0
     };
-    let mut checks_run = 0;
+    let mut runs = Runs::default();
     let mut target_ok: Option<bool> = None;
     let mut steps = Vec::new();
+    // Set when `allow_unchecked_api` let the merged tree through with an API
+    // impact the built-in analysis could not compare.
+    let mut api_note: Option<String> = None;
     // Accepted lines count only for the commit they were accepted for.
     let accepted: crate::holds::AcceptedDrops = holds
         .accepted_drops
@@ -359,11 +506,14 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut pre_cache: HashMap<PreEvalKey, EvalResult> = HashMap::new();
-    // Memoize check results by tree OID across rounds and bisection probes so
-    // `from` and already-verified prefix trees are not re-checked needlessly.
+    // Memoize gate results by `(tree_oid, merged_branch_tips)` across rounds
+    // and bisection probes so already-verified prefix states are not re-checked
+    // needlessly while a candidate whose merged tree equals `from`'s tree can
+    // never alias `from` (`Vec::new()`) and falsely trigger `TargetFailsCheck`.
     // Confirmation probes before blaming a culprit intentionally bypass this
     // cache so flaky checks are still detected.
-    let mut check_memo: HashMap<Oid, (bool, String)> = HashMap::new();
+    let mut gate_memo: HashMap<(Oid, Vec<Oid>), Gate> = HashMap::new();
+    let gated = |attempt: &[Step]| has_any_check && !attempt.is_empty();
     for round in 1..=MAX_ROUNDS {
         let (attempt, round_results) = merge_all(
             repo,
@@ -374,32 +524,46 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
             &accepted,
             &mut pre_cache,
         )?;
-        let Some(check) = opts.check.as_deref().filter(|_| !attempt.is_empty()) else {
+        if !gated(&attempt) {
             steps = attempt;
             results.extend(round_results);
             break;
-        };
-        let mut run_cached = |commit: &Oid, count: &mut usize| -> Result<(bool, String), Error> {
-            let key = repo.tree_of(commit).unwrap_or_else(|_| commit.clone());
-            if let Some(cached) = check_memo.get(&key) {
-                return Ok(cached.clone());
-            }
-            *count += 1;
-            let res = run_check(repo, commit, check, opts.check_timeout, &check_dir)?;
-            check_memo.insert(key, res.clone());
-            Ok(res)
-        };
+        }
         let head = attempt
             .last()
             .map_or_else(|| from.clone(), |s| s.commit.clone());
-        let (passed, output) = run_cached(&head, &mut checks_run)?;
-        if passed {
+        let head_tips: Vec<Oid> = attempt
+            .iter()
+            .map(|s| candidates[s.index].tip.clone())
+            .collect();
+        let head_gate = gate_cached(
+            repo,
+            &head,
+            head_tips,
+            opts,
+            &check_dir,
+            &mut gate_memo,
+            &mut runs,
+        )?;
+        if head_gate.passes(opts.allow_unchecked_api) {
+            api_note = head_gate.not_checked().map(str::to_owned);
             steps = attempt;
             results.extend(round_results);
             break;
         }
         if target_ok.is_none() {
-            let (ok, out) = run_cached(&from, &mut checks_run)?;
+            let from_gate = gate_cached(
+                repo,
+                &from,
+                Vec::new(),
+                opts,
+                &check_dir,
+                &mut gate_memo,
+                &mut runs,
+            )?;
+            // An API impact the target cannot compare is not a failed check
+            // when the user let such branches through.
+            let ok = from_gate.passes(opts.allow_unchecked_api);
             target_ok = Some(ok);
             if !ok {
                 results.extend(round_results.into_iter().map(|mut r| {
@@ -415,14 +579,20 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
                 if !opts.dry_run {
                     record_holds(repo, &results, &from)?;
                 }
+                let build_checks_run = runs.build_checks(opts);
                 return Ok(TrainReport {
                     target: policy.target.clone(),
                     from,
                     branches: results,
                     target_move: TargetMove::TargetFailsCheck {
-                        output: last_lines(&out, 40),
+                        output: last_lines(&from_gate.output(), 40),
                     },
-                    checks_run,
+                    checks_run: runs.total(),
+                    build_checks_run,
+                    analysis_runs: runs.analysis,
+                    build_verified: false,
+                    api_not_checked: None,
+                    detached_unmerged_worktrees,
                     capabilities,
                     hydrated_objects,
                 });
@@ -431,15 +601,27 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         // Bisect: step k's commit holds steps 0..=k; the last one fails and
         // the target passes, so find the first step that fails.
         let (mut lo, mut hi) = (0usize, attempt.len() - 1);
-        let mut bad_output = output;
+        let mut bad = head_gate;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let (ok, out) = run_cached(&attempt[mid].commit, &mut checks_run)?;
-            if ok {
+            let mid_tips: Vec<Oid> = attempt[..=mid]
+                .iter()
+                .map(|s| candidates[s.index].tip.clone())
+                .collect();
+            let g = gate_cached(
+                repo,
+                &attempt[mid].commit,
+                mid_tips,
+                opts,
+                &check_dir,
+                &mut gate_memo,
+                &mut runs,
+            )?;
+            if g.passes(opts.allow_unchecked_api) {
                 lo = mid + 1;
             } else {
                 hi = mid;
-                bad_output = out;
+                bad = g;
             }
         }
         // Confirm before blaming: a check that fails at random would
@@ -449,16 +631,11 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         } else {
             attempt[hi - 1].commit.clone()
         };
-        checks_run += 2;
-        let (bad_passes, _) = run_check(
-            repo,
-            &attempt[hi].commit,
-            check,
-            opts.check_timeout,
-            &check_dir,
-        )?;
-        let (before_passes, _) = run_check(repo, &before, check, opts.check_timeout, &check_dir)?;
-        if bad_passes || !before_passes {
+        let bad_again = run_gate(repo, &attempt[hi].commit, opts, &check_dir, &mut runs)?;
+        let before_gate = run_gate(repo, &before, opts, &check_dir, &mut runs)?;
+        if bad_again.passes(opts.allow_unchecked_api)
+            || !before_gate.passes(opts.allow_unchecked_api)
+        {
             results.extend(round_results.into_iter().map(|mut r| {
                 if matches!(r.outcome, Outcome::Merged { .. }) {
                     r.outcome = Outcome::Deferred {
@@ -472,27 +649,56 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
             if !opts.dry_run {
                 record_holds(repo, &results, &from)?;
             }
+            let build_checks_run = runs.build_checks(opts);
             return Ok(TrainReport {
                 target: policy.target.clone(),
                 from,
                 branches: results,
                 target_move: TargetMove::Unchanged,
-                checks_run,
+                checks_run: runs.total(),
+                build_checks_run,
+                analysis_runs: runs.analysis,
+                build_verified: build_checks_run > 0,
+                api_not_checked: None,
+                detached_unmerged_worktrees,
                 capabilities,
                 hydrated_objects,
             });
         }
         let culprit = candidates.remove(attempt[hi].index);
+        let outcome = match &bad {
+            // An API the analysis could not compare: nothing is shown to
+            // break, so the branch waits (never verified), it is not held.
+            Gate::NotChecked(note) => Outcome::Deferred {
+                reason: format!("{API_NOT_CHECKED}{note}"),
+            },
+            Gate::Fail {
+                build: true,
+                output,
+            } => Outcome::Held {
+                reason: format!(
+                    "check `{}` fails once it is merged: {}",
+                    clip(opts.check.as_deref().unwrap_or_default(), 80),
+                    last_lines(&without_badges(output), 8)
+                ),
+            },
+            Gate::Fail {
+                build: false,
+                output,
+            } => Outcome::Held {
+                reason: format!(
+                    "built-in checks fail once it is merged: {}",
+                    last_lines(&without_badges(output), 8)
+                ),
+            },
+            Gate::Pass => Outcome::Held {
+                reason: "the check fails once it is merged".into(),
+            },
+        };
         results.push(BranchResult {
             branch: culprit.name,
             tip: culprit.tip,
-            outcome: Outcome::Held {
-                reason: format!(
-                    "check `{}` fails once it is merged: {}",
-                    clip(check, 80),
-                    last_lines(&bad_output, 8)
-                ),
-            },
+            outcome,
             problems: Vec::new(),
             dropped: None,
         });
@@ -522,19 +728,36 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         if !opts.dry_run {
             clear_holds(repo, &results, false, &from)?;
         }
+        let build_checks_run = runs.build_checks(opts);
         return Ok(TrainReport {
             target: policy.target.clone(),
             from,
             branches: results,
             target_move: TargetMove::Unchanged,
-            checks_run,
+            checks_run: runs.total(),
+            build_checks_run,
+            analysis_runs: runs.analysis,
+            build_verified: build_checks_run > 0,
+            api_not_checked: None,
+            detached_unmerged_worktrees,
             capabilities,
             hydrated_objects,
         });
     };
     let to = last.commit.clone();
     let target_move = if opts.dry_run {
-        TargetMove::Moved { to, dry_run: true }
+        if let Some(why) =
+            preflight_target_advance(repo, &policy.target, &target_ref, &from, &to, opts)?
+        {
+            TargetMove::Parked {
+                parked: format!("refs/gitgo/train/{}", policy.target),
+                to,
+                why,
+                dry_run: true,
+            }
+        } else {
+            TargetMove::Moved { to, dry_run: true }
+        }
     } else {
         // The merges may have taken a long check to prove. A branch held,
         // moved or deleted meanwhile must not land as it was judged: under
@@ -549,12 +772,18 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
                     };
                 }
             }
+            let build_checks_run = runs.build_checks(opts);
             return Ok(TrainReport {
                 target: policy.target.clone(),
                 from,
                 branches: results,
                 target_move: TargetMove::Unchanged,
-                checks_run,
+                checks_run: runs.total(),
+                build_checks_run,
+                analysis_runs: runs.analysis,
+                build_verified: build_checks_run > 0,
+                api_not_checked: None,
+                detached_unmerged_worktrees,
                 capabilities,
                 hydrated_objects,
             });
@@ -599,12 +828,23 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         }
         if matches!(moved, TargetMove::Moved { .. }) {
             // A branch this run skipped or held whose tip landed anyway
-            // (through its resolution, say) waits on nobody.
+            // (through its resolution, say) waits on nobody — except a branch
+            // with uncommitted or uninspectable worktree changes, which still
+            // needs attention.
             for r in &mut results {
-                if matches!(
-                    r.outcome,
-                    Outcome::Skipped { .. } | Outcome::Held { .. } | Outcome::Deferred { .. }
-                ) && repo.is_ancestor(&r.tip, &now_at)?
+                let is_dirty_guard = match &r.outcome {
+                    Outcome::Skipped { reason } | Outcome::Deferred { reason } => {
+                        reason.starts_with(DIRTY_WORKTREE)
+                            || reason.starts_with(WORKTREE_UNINSPECTED)
+                    }
+                    _ => false,
+                };
+                if !is_dirty_guard
+                    && matches!(
+                        r.outcome,
+                        Outcome::Skipped { .. } | Outcome::Held { .. } | Outcome::Deferred { .. }
+                    )
+                    && repo.is_ancestor(&r.tip, &now_at)?
                 {
                     r.outcome = Outcome::AlreadyMerged;
                 }
@@ -612,12 +852,20 @@ fn run_train(repo: &Repo, policy: &Policy, opts: &TrainOptions) -> Result<TrainR
         }
         moved
     };
+    let build_checks_run = runs.build_checks(opts);
+    let build_verified =
+        build_checks_run > 0 && !matches!(target_move, TargetMove::TargetFailsCheck { .. });
     Ok(TrainReport {
         target: policy.target.clone(),
         from,
         branches: results,
         target_move,
-        checks_run,
+        checks_run: runs.total(),
+        build_checks_run,
+        analysis_runs: runs.analysis,
+        build_verified,
+        api_not_checked: api_note,
+        detached_unmerged_worktrees,
         capabilities,
         hydrated_objects,
     })
@@ -682,6 +930,7 @@ fn effective_only(
     target: &Oid,
     branches: &[crate::BranchRef],
     opts: &TrainOptions,
+    wt_by_branch: &HashMap<&str, Vec<&crate::map::WorktreeStatus>>,
 ) -> Result<Option<HashSet<String>>, Error> {
     if opts.only.is_empty() {
         return Ok(None);
@@ -698,9 +947,15 @@ fn effective_only(
         .collect();
     let mut picked = HashSet::with_capacity(opts.only.len());
     for name in &opts.only {
+        let source_dirty_or_err = wt_by_branch.get(name.as_str()).is_some_and(|wts| {
+            wts.iter().any(|w| {
+                w.error.is_some() || (!opts.allow_dirty_branches && w.total_dirty_files > 0)
+            })
+        });
         if name != &policy.target
             && crate::resolve::resolution_of(name).is_none()
             && !explicit_resolve_for.contains(name.as_str())
+            && !source_dirty_or_err
             && let Some(b) = by_name.get(name.as_str())
             && policy.excluded(&b.name).is_none()
             && !holds
@@ -731,6 +986,7 @@ fn select(
     holds: &Holds,
     target: &Oid,
     opts: &TrainOptions,
+    wt_statuses: &[crate::map::WorktreeStatus],
 ) -> Result<(Vec<BranchResult>, Vec<Candidate>), Error> {
     let mut results = Vec::new();
     let mut ready = Vec::new();
@@ -740,7 +996,13 @@ fn select(
             .cmp(&b.committer_time)
             .then(a.name.cmp(&b.name))
     });
-    let only = effective_only(repo, policy, holds, target, &branches, opts)?;
+    let mut wt_by_branch: HashMap<&str, Vec<&crate::map::WorktreeStatus>> = HashMap::new();
+    for w in wt_statuses {
+        if let Some(ref br) = w.branch {
+            wt_by_branch.entry(br.as_str()).or_default().push(w);
+        }
+    }
+    let only = effective_only(repo, policy, holds, target, &branches, opts, &wt_by_branch)?;
     let skip = |b: &crate::BranchRef, outcome: Outcome| BranchResult {
         branch: b.name.clone(),
         tip: b.tip.clone(),
@@ -778,8 +1040,87 @@ fn select(
             results.push(skip(b, Outcome::Skipped { reason }));
             continue;
         }
+        // Fail closed if any worktree holding this branch (or the source branch of
+        // a `resolve/<tip8>/<branch>` resolution) could not be safely inspected.
+        let origin = crate::resolve::resolution_of(&b.name);
+        let branch_wts = |name: &str| {
+            wt_by_branch
+                .get(name)
+                .into_iter()
+                .flat_map(|wts| wts.iter().copied())
+        };
+        if let Some(bad_wt) = branch_wts(b.name.as_str())
+            .chain(origin.into_iter().flat_map(branch_wts))
+            .find(|w| w.error.is_some())
+        {
+            let err = bad_wt.error.as_deref().unwrap_or("inspection failed");
+            results.push(skip(
+                b,
+                Outcome::Deferred {
+                    reason: format!("{WORKTREE_UNINSPECTED}{} ({err})", bad_wt.path),
+                },
+            ));
+            continue;
+        }
+        let dirty_wt = branch_wts(b.name.as_str())
+            .chain(origin.into_iter().flat_map(branch_wts))
+            .find(|w| w.total_dirty_files > 0);
         if repo.is_ancestor(&b.tip, target)? {
-            results.push(skip(b, Outcome::AlreadyMerged));
+            if let Some(wt) = dirty_wt {
+                results.push(skip(
+                    b,
+                    Outcome::Skipped {
+                        reason: format!(
+                            "{DIRTY_WORKTREE}{} ({} staged, {} modified, {} untracked) and 0 commits ahead; commit or stash first",
+                            wt.path, wt.counts.staged, wt.counts.modified, wt.counts.untracked
+                        ),
+                    },
+                ));
+            } else {
+                results.push(skip(b, Outcome::AlreadyMerged));
+            }
+            continue;
+        }
+        let dirty_note = if let Some(wt) = dirty_wt {
+            if !opts.allow_dirty_branches {
+                results.push(skip(
+                    b,
+                    Outcome::Deferred {
+                        reason: format!(
+                            "{DIRTY_WORKTREE}{} ({} staged, {} modified, {} untracked); commit or stash first, or pass --allow-dirty-branches to merge only committed tip {}",
+                            wt.path,
+                            wt.counts.staged,
+                            wt.counts.modified,
+                            wt.counts.untracked,
+                            b.tip.short()
+                        ),
+                    },
+                ));
+                continue;
+            }
+            Some(format!(
+                "merged committed tip {} while {} still has {} uncommitted file(s) ({} staged, {} modified, {} untracked)",
+                b.tip.short(),
+                wt.path,
+                wt.total_dirty_files,
+                wt.counts.staged,
+                wt.counts.modified,
+                wt.counts.untracked
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = opts
+            .defer
+            .get(&b.name)
+            .or_else(|| origin.and_then(|o| opts.defer.get(o)))
+        {
+            results.push(skip(
+                b,
+                Outcome::Deferred {
+                    reason: reason.clone(),
+                },
+            ));
             continue;
         }
         if let Some(h) = holds.get(&b.name, &b.tip) {
@@ -898,6 +1239,7 @@ fn select(
         ready.push(Candidate {
             name: b.name.clone(),
             tip: b.tip.clone(),
+            dirty_note,
         });
     }
     Ok((results, ready))
@@ -1115,11 +1457,26 @@ fn evaluate_against_target(
             });
         }
     };
-    if opts.check.is_none() {
+    if let Some(note) = &c.dirty_note {
+        problems.push(Problem::warn("dirty_source_worktree", None, note.clone()));
+    }
+    if opts.check.is_none() && opts.analysis.is_some() {
+        problems.push(Problem::warn(
+            "not_built",
+            None,
+            "no build/test check command ran (only built-in analysis ran)".into(),
+        ));
+    } else if opts.check.is_none() {
         problems.push(Problem::warn(
             "not_built",
             None,
             "no check command ran: nothing built or tested this merge".into(),
+        ));
+    } else if !opts.check_is_build {
+        problems.push(Problem::warn(
+            "not_built",
+            None,
+            "no build/test check command ran (only built-in gitgo guards ran)".into(),
         ));
     }
     // What a clean merge can still break. These checks can hold the
@@ -1127,7 +1484,7 @@ fn evaluate_against_target(
     // nothing defines), so one that cannot finish (git failed or ran out
     // of time) defers it to the next run: never merged unchecked. A
     // block the gate found holds it anyway.
-    match sides::check(repo, policy, acc, &c.tip, &next) {
+    match sides::check_with_deps_mode(repo, policy, acc, &c.tip, &next, opts.deps_check) {
         Ok(more) => {
             let dup_keys: Vec<Option<String>> = problems
                 .iter()
@@ -1480,6 +1837,7 @@ fn park(repo: &Repo, target: &str, to: &Oid, why: String) -> Result<TargetMove, 
                 parked,
                 to: to.clone(),
                 why,
+                dry_run: false,
             });
         }
         if repo.ref_target(&parked)? == old {
@@ -1490,6 +1848,133 @@ fn park(repo: &Repo, target: &str, to: &Oid, why: String) -> Result<TargetMove, 
         "{parked} keeps changing; the train result {} was not saved",
         to.short()
     )))
+}
+
+/// Read-only preflight check mirroring [`advance`] and [`advance_checkout`] so
+/// `dry_run` truthfully predicts when the target would park instead of move.
+/// Performs zero ref writes, zero `read-tree`, and takes no `index.lock`.
+fn preflight_target_advance(
+    repo: &Repo,
+    target: &str,
+    target_ref: &str,
+    from: &Oid,
+    to: &Oid,
+    opts: &TrainOptions,
+) -> Result<Option<String>, Error> {
+    if let Some(why) = busy(repo, target) {
+        return Ok(Some(why));
+    }
+    let holding = holders(repo, target_ref)?;
+    if holding.len() > 1 {
+        let places: Vec<String> = holding
+            .iter()
+            .map(|w| w.path.display().to_string())
+            .collect();
+        return Ok(Some(format!(
+            "{target} is checked out in {} worktrees: {}",
+            holding.len(),
+            places.join(", ")
+        )));
+    }
+    let Some(wt) = holding.into_iter().next().map(|w| w.path) else {
+        return Ok(None);
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&wt) else {
+        return Ok(Some(format!(
+            "{target} is checked out at {}, which is not there now (an unmounted volume?)",
+            wt.display()
+        )));
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(Some(format!(
+            "{target} is checked out at {}, which is not a regular directory",
+            wt.display()
+        )));
+    }
+    if !opts.update_checkout {
+        return Ok(Some(format!("{target} is checked out at {}", wt.display())));
+    }
+    let wt_repo = match repo.worktree(&wt) {
+        Ok(r) => r,
+        Err(why) => {
+            return Ok(Some(format!(
+                "{target} is checked out at {}, but {why}; the train does not run git there, so fast-forward it there yourself",
+                wt.display()
+            )));
+        }
+    };
+    match wt_repo.config_check(&Opts::default()) {
+        Checked::Checked(None) => {}
+        Checked::Checked(Some(why)) | Checked::NotChecked(why) => {
+            return Ok(Some(format!(
+                "{target} is checked out at {}: {why}",
+                wt.display()
+            )));
+        }
+    }
+    preflight_checkout_state(repo, &wt_repo, &wt, target, target_ref, from, to)
+}
+
+fn preflight_checkout_state(
+    repo: &Repo,
+    wt_repo: &Repo,
+    wt: &Path,
+    target: &str,
+    target_ref: &str,
+    from: &Oid,
+    to: &Oid,
+) -> Result<Option<String>, Error> {
+    let as_user_ro = Opts {
+        user_config: true,
+        env: vec![("GIT_OPTIONAL_LOCKS", "0".to_owned())],
+        timeout: Some(Duration::from_secs(30)),
+        ..Opts::default()
+    };
+    if let Some(why) = filter_not_run_reason(repo, wt_repo, target, wt, &as_user_ro)? {
+        return Ok(Some(why));
+    }
+    let dirty = wt_repo.ok_with(
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+        ],
+        &as_user_ro,
+    )?;
+    if !dirty.is_empty() {
+        return Ok(Some(format!(
+            "{target} is checked out at {} with uncommitted changes",
+            wt.display()
+        )));
+    }
+    let head = head_ref(wt_repo);
+    if head.as_deref() != Some(target_ref) {
+        return Ok(Some(format!(
+            "the checkout at {} switched to {} while {target} was checked",
+            wt.display(),
+            shown_head(head.as_deref())
+        )));
+    }
+    if let Some(files) = in_the_way(repo, from, to, wt)? {
+        return Ok(Some(format!(
+            "{target} is checked out at {} with untracked or ignored {files} in the way of the merge",
+            wt.display()
+        )));
+    }
+    match sparse_mismatch(repo, wt_repo, from, to, &as_user_ro) {
+        Checked::Checked(None) => Ok(None),
+        Checked::Checked(Some(path)) => Ok(Some(format!(
+            "{target} is checked out at {} with sparse checkout on, and its patterns do not match `{}`, which the fast-forward would change or remove; run `git sparse-checkout reapply` there, or fast-forward it yourself",
+            wt.display(),
+            crate::one_line(&path)
+        ))),
+        Checked::NotChecked(e) => Ok(Some(format!(
+            "{target} is checked out at {} and whether sparse checkout leaves files out could not be told: {e}",
+            wt.display()
+        ))),
+    }
 }
 
 /// Moves the target ref from `from` to `to`.
@@ -1969,14 +2454,13 @@ fn sparse_mismatch(
 /// fast-forward run a program the train does not trust, or when that cannot
 /// be read. `None` when it sets none. A filter's program runs on the merge's
 /// files, and the branch's own `.gitattributes` picks the filter.
-fn filter_not_run(
+fn filter_not_run_reason(
     repo: &Repo,
     wt_repo: &Repo,
     target: &str,
-    to: &Oid,
     wt: &Path,
     as_user: &Opts<'_>,
-) -> Result<Option<TargetMove>, Error> {
+) -> Result<Option<String>, Error> {
     let out = wt_repo.run_with(
         &[
             "config",
@@ -2005,16 +2489,24 @@ fn filter_not_run(
             clip(out.stderr.trim(), 200)
         ),
     };
-    park(
-        repo,
-        target,
-        to,
-        format!(
-            "{target} is checked out at {} and git config there: {problem}; the train does not run it, so fast-forward it there yourself",
-            wt.display()
-        ),
-    )
-    .map(Some)
+    Ok(Some(format!(
+        "{target} is checked out at {} and git config there: {problem}; the train does not run it, so fast-forward it there yourself",
+        wt.display()
+    )))
+}
+
+fn filter_not_run(
+    repo: &Repo,
+    wt_repo: &Repo,
+    target: &str,
+    to: &Oid,
+    wt: &Path,
+    as_user: &Opts<'_>,
+) -> Result<Option<TargetMove>, Error> {
+    match filter_not_run_reason(repo, wt_repo, target, wt, as_user)? {
+        None => Ok(None),
+        Some(why) => park(repo, target, to, why).map(Some),
+    }
 }
 
 /// The LFS filter exactly as `git lfs install` writes it: the one filter the
@@ -2475,10 +2967,14 @@ pub fn in_the_way(repo: &Repo, from: &Oid, to: &Oid, wt: &Path) -> Result<Option
 }
 
 /// One `git worktree list --porcelain` record.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WorktreeEntry {
     pub path: PathBuf,
+    /// `HEAD` commit OID reported by `git worktree list --porcelain`, if not unborn.
+    pub head: Option<Oid>,
     pub branch: Option<String>,
+    /// True when `git worktree list --porcelain` reported `detached`.
+    pub detached: bool,
     pub bare: bool,
     /// Registered, but its directory is gone (`prunable`).
     pub prunable: bool,
@@ -2538,6 +3034,15 @@ fn parse_worktrees(out: &[u8]) -> Vec<WorktreeEntry> {
         } else if let Some(e) = cur.as_mut() {
             if f == "bare" {
                 e.bare = true;
+            } else if f == "detached" {
+                e.detached = true;
+            } else if let Some(h) = f.strip_prefix("HEAD ") {
+                let trimmed = h.trim();
+                if !trimmed.bytes().all(|b| b == b'0')
+                    && let Ok(oid) = Oid::parse(trimmed)
+                {
+                    e.head = Some(oid);
+                }
             } else if f == "prunable" || f.starts_with("prunable ") {
                 e.prunable = true;
             } else if f == "locked" {
@@ -2781,6 +3286,152 @@ fn cache_home(
 /// Output kept from a check: the end is what says why it failed.
 const CHECK_OUTPUT: usize = 1 << 20;
 
+/// Command runs of one train, by kind.
+#[derive(Debug, Default)]
+struct Runs {
+    build: usize,
+    analysis: usize,
+}
+
+impl Runs {
+    const fn total(&self) -> usize {
+        self.build + self.analysis
+    }
+
+    const fn build_checks(&self, opts: &TrainOptions) -> usize {
+        if opts.check_is_build { self.build } else { 0 }
+    }
+}
+
+/// What the gate found for one tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gate {
+    Pass,
+    /// A command failed; `build` tells the user's check from the analysis.
+    Fail {
+        build: bool,
+        output: String,
+    },
+    /// The analysis could not compare an API impact; the reason, one line.
+    NotChecked(String),
+}
+
+impl Gate {
+    const fn passes(&self, allow_unchecked_api: bool) -> bool {
+        match self {
+            Self::Pass => true,
+            Self::NotChecked(_) => allow_unchecked_api,
+            Self::Fail { .. } => false,
+        }
+    }
+
+    fn not_checked(&self) -> Option<&str> {
+        match self {
+            Self::NotChecked(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn output(&self) -> String {
+        match self {
+            Self::Fail { output, .. } => output.clone(),
+            Self::NotChecked(reason) => reason.clone(),
+            Self::Pass => String::new(),
+        }
+    }
+}
+
+/// The reason a command could not check the API impact: prefers a dedicated
+/// `API impact not checked:` summary line (stripping that prefix so callers
+/// that prepend [`API_NOT_CHECKED`] do not double-prefix), falling back to the
+/// last non-empty line without the `(exit code N)` line [`run_check_status`]
+/// adds.
+fn reason_line(output: &str) -> String {
+    if let Some(note) = output
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("API impact not checked:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return clip(note, 200);
+    }
+    output
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with("(exit code")
+                && !l.starts_with("(killed")
+                && !l.starts_with("(timed out")
+        })
+        .map_or_else(|| "no reason given".to_owned(), |l| clip(l, 200))
+}
+
+/// Runs the analysis (exit 3 means not checked) and then the build, on the
+/// tree at `commit`. A build is not run when the analysis failed, or could
+/// not check and nothing lets that through.
+fn run_gate(
+    repo: &Repo,
+    commit: &Oid,
+    opts: &TrainOptions,
+    dir: &Path,
+    runs: &mut Runs,
+) -> Result<Gate, Error> {
+    let mut not_checked = None;
+    if let Some(analysis) = opts.analysis.as_deref() {
+        runs.analysis += 1;
+        let (code, output) = run_check_status(repo, commit, analysis, opts.check_timeout, dir)?;
+        match code {
+            Some(0) => {}
+            Some(3) => not_checked = Some(reason_line(&output)),
+            _ => {
+                return Ok(Gate::Fail {
+                    build: false,
+                    output,
+                });
+            }
+        }
+    }
+    if let Some(reason) = not_checked.clone()
+        && !opts.allow_unchecked_api
+    {
+        return Ok(Gate::NotChecked(reason));
+    }
+    if let Some(check) = opts.check.as_deref() {
+        runs.build += 1;
+        let (code, output) = run_check_status(repo, commit, check, opts.check_timeout, dir)?;
+        if code != Some(0) {
+            return Ok(Gate::Fail {
+                build: true,
+                output,
+            });
+        }
+    }
+    Ok(not_checked.map_or(Gate::Pass, Gate::NotChecked))
+}
+
+/// [`run_gate`] for a tree, memoized by `(tree_oid, merged_branch_tips)`.
+fn gate_cached(
+    repo: &Repo,
+    commit: &Oid,
+    merged_tips: Vec<Oid>,
+    opts: &TrainOptions,
+    dir: &Path,
+    memo: &mut HashMap<(Oid, Vec<Oid>), Gate>,
+    runs: &mut Runs,
+) -> Result<Gate, Error> {
+    let tree = repo.tree_of(commit).unwrap_or_else(|_| commit.clone());
+    let key = (tree, merged_tips);
+    if let Some(cached) = memo.get(&key) {
+        return Ok(cached.clone());
+    }
+    let gate = run_gate(repo, commit, opts, dir, runs)?;
+    memo.insert(key, gate.clone());
+    Ok(gate)
+}
+
 /// Runs `check` (with `sh -c`) in a worktree at `commit` in `dir`. Standard
 /// output and error share one pipe, so neither can fill up and stall the
 /// check. The check runs in its own process group; when it ends or times
@@ -2793,6 +3444,19 @@ pub fn run_check(
     timeout: Duration,
     dir: &Path,
 ) -> Result<(bool, String), Error> {
+    let (code, output) = run_check_status(repo, commit, check, timeout, dir)?;
+    Ok((code == Some(0), output))
+}
+
+/// [`run_check`] with the exit code: `None` when it was killed by a signal
+/// or timed out. A failure's output ends with the code it exited with.
+pub fn run_check_status(
+    repo: &Repo,
+    commit: &Oid,
+    check: &str,
+    timeout: Duration,
+    dir: &Path,
+) -> Result<(Option<i32>, String), Error> {
     prepare_worktree(repo, dir, commit)?;
     let (reader, writer) = std::io::pipe()?;
     // By its absolute path, and with PATH's empty and relative entries
@@ -2893,17 +3557,14 @@ pub fn run_check(
     let output =
         String::from_utf8_lossy(&buf.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
     Ok(match status {
-        Some(s) if s.success() => (true, output),
+        Some(s) if s.success() => (Some(0), output),
         // A check that fails without a word still says how it failed.
-        Some(s) => (
-            false,
-            match s.code() {
-                Some(c) => format!("{output}\n(exit code {c})"),
-                None => format!("{output}\n(killed by a signal)"),
-            },
-        ),
+        Some(s) => match s.code() {
+            Some(c) => (Some(c), format!("{output}\n(exit code {c})")),
+            None => (None, format!("{output}\n(killed by a signal)")),
+        },
         None => (
-            false,
+            None,
             format!("{output}\n(timed out after {}s)", timeout.as_secs()),
         ),
     })
@@ -3477,6 +4138,33 @@ fn last_lines(s: &str, n: usize) -> String {
     clip(&lines[lines.len().saturating_sub(n)..].join(" | "), 600)
 }
 
+/// `s` without the `Checked by gitgo` verdict lines. A check command can run
+/// several checks; a passing one's verdict would otherwise sit in a hold
+/// reason next to the finding that failed.
+fn without_badges(s: &str) -> String {
+    s.lines()
+        .filter(|l| !l.trim_start().starts_with("Checked by gitgo"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod without_badges_tests {
+    use super::*;
+
+    #[test]
+    fn hold_reason_never_carries_a_pass_verdict_from_a_sibling_check() {
+        // Real shape: a passing deps check's verdict, then the API check's block.
+        let out = "note: No dependency file changes\nChecked by gitgo \u{2014} all checks passed\ngitgo check: repo\n  apis: stripe (1 blocking, 0 warning)\n  [block] line 10 (api:removed_operation): removed\nChecked by gitgo \u{2014} 1 blocking finding\n";
+        let reason = last_lines(&without_badges(out), 8);
+        assert!(!reason.contains("Checked by gitgo"), "{reason}");
+        assert!(!reason.contains("all checks passed"), "{reason}");
+        assert!(reason.contains("[block] line 10"), "{reason}");
+        // Output with no verdict line is kept as it was.
+        assert_eq!(without_badges("a\nb"), "a\nb");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3764,5 +4452,166 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn static_guards_only_sets_build_verified_false_and_emits_not_built() {
+        let base = std::env::temp_dir().join(format!(
+            "gitgo-merge-build-verified-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_dir = base.join("repo");
+        let check_dir = base.join("check");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        git(&repo_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+        git(&repo_dir, &["add", "a.txt"]);
+        git(&repo_dir, &["commit", "-q", "-m", "init"]);
+
+        git(&repo_dir, &["checkout", "-q", "-b", "feat/guard-only"]);
+        std::fs::write(repo_dir.join("b.txt"), "b\n").unwrap();
+        git(&repo_dir, &["add", "b.txt"]);
+        git(&repo_dir, &["commit", "-q", "-m", "add b"]);
+        git(&repo_dir, &["checkout", "-q", "main"]);
+
+        let repo = Repo::open(&repo_dir).unwrap();
+        let policy = Policy::default();
+
+        // Static-guards-only check: `build_verified` is false and `not_built` warns.
+        let r_static = run(
+            &repo,
+            &policy,
+            &TrainOptions {
+                dry_run: true,
+                check: Some("true".into()),
+                check_is_build: false,
+                check_dir: Some(check_dir.clone()),
+                ..TrainOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_static.checks_run, 1);
+        assert!(!r_static.build_verified);
+        assert!(
+            r_static.branches.iter().any(|b| {
+                b.branch == "feat/guard-only" && b.problems.iter().any(|p| {
+                    p.code == "not_built"
+                        && p.detail
+                            == "no build/test check command ran (only built-in gitgo guards ran)"
+                })
+            }),
+            "{r_static:?}"
+        );
+
+        // Real build/test check: `build_verified` is true and no `not_built` warning.
+        let r_build = run(
+            &repo,
+            &policy,
+            &TrainOptions {
+                dry_run: true,
+                check: Some("true".into()),
+                check_is_build: true,
+                check_dir: Some(check_dir),
+                ..TrainOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_build.checks_run, 1);
+        assert!(r_build.build_verified);
+        assert!(
+            !r_build
+                .branches
+                .iter()
+                .any(|b| b.problems.iter().any(|p| p.code == "not_built")),
+            "{r_build:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_memo_does_not_alias_same_tree_candidate_with_target() {
+        let base = std::env::temp_dir().join(format!(
+            "gitgo-merge-memo-h3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_dir = base.join("repo");
+        let check_dir = base.join("check");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        git(&repo_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+        git(&repo_dir, &["add", "a.txt"]);
+        git(&repo_dir, &["commit", "-q", "-m", "init"]);
+
+        // An empty commit has the exact same tree OID as `main`.
+        git(&repo_dir, &["checkout", "-q", "-b", "feat/empty-bad"]);
+        git(
+            &repo_dir,
+            &["commit", "-q", "--allow-empty", "-m", "BAD_COMMIT"],
+        );
+        git(&repo_dir, &["checkout", "-q", "main"]);
+
+        let repo = Repo::open(&repo_dir).unwrap();
+        let policy = Policy::default();
+        // Check fails only when HEAD commit subject is BAD_COMMIT (passes on `main`).
+        let r = run(
+            &repo,
+            &policy,
+            &TrainOptions {
+                dry_run: true,
+                check: Some("! git log -1 --format=%s | grep -q BAD_COMMIT".into()),
+                check_dir: Some(check_dir),
+                ..TrainOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !matches!(r.target_move, TargetMove::TargetFailsCheck { .. }),
+            "same-tree candidate must not alias target in check_memo: {r:?}"
+        );
+        assert!(
+            r.branches.iter().any(|b| {
+                b.branch == "feat/empty-bad"
+                    && matches!(b.outcome, Outcome::Held { ref reason } if reason.contains("fails once it is merged"))
+            }),
+            "expected feat/empty-bad to be held instead of blaming target: {r:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reason_line_prefers_api_not_checked_summary_without_double_prefix() {
+        let bump_out = "\
+API impact not checked: no description for stripe 23.2.0. Run `--list-specs` to see available specs.
+stripe: 22.0.0 -> 23.2.0
+(exit code 3)
+";
+        let note = super::reason_line(bump_out);
+        assert_eq!(
+            note,
+            "no description for stripe 23.2.0. Run `--list-specs` to see available specs."
+        );
+        let full = format!("{}{note}", super::API_NOT_CHECKED);
+        assert!(
+            full.starts_with("API impact not checked: no description for stripe 23.2.0")
+                && !full.contains("API impact not checked: API impact not checked:"),
+            "{full}"
+        );
+
+        // Fallback when no `API impact not checked:` line is present: last meaningful line.
+        let plain_out = "first line\nno API description for 23.2.0\n(exit code 3)\n";
+        assert_eq!(
+            super::reason_line(plain_out),
+            "no API description for 23.2.0"
+        );
     }
 }

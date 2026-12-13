@@ -95,22 +95,50 @@ pub const fn builtin_rules() -> &'static [BuiltinRule] {
     EXTRA_RULES
 }
 
+pub use infra::InfraScanOptions;
+
+/// Options controlling deterministic security scans in [`scan_extra_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanOptions {
+    pub infra: InfraScanOptions,
+}
+
 /// Scan a file's content for secrets plus SQL migration & infrastructure config
 /// hazards. Non-production/fixture paths skip infra/heuristic checks unless
 /// scanning an `.env*` file, and inline Rust `#[cfg(test)]` blocks are skipped
 /// for heuristic secret matching.
 pub fn scan_extra(path: &str, content: &str) -> Vec<Finding> {
+    scan_extra_with_options(path, content, &ScanOptions::default())
+}
+
+/// Scan a file's content for secrets plus SQL migration & infrastructure config
+/// hazards using caller-supplied [`ScanOptions`].
+pub fn scan_extra_with_options(path: &str, content: &str, options: &ScanOptions) -> Vec<Finding> {
     let mut findings = Vec::new();
     let skip_heuristics = is_test_or_fixture_path(path);
     let example_path = is_example_or_template_path(path);
     let prod_content = strip_rust_cfg_test(path, content);
-    if !skip_heuristics || is_env_file(path) {
+    let stripped_cfg_test = matches!(prod_content, Cow::Owned(_));
+    if !skip_heuristics || is_env_file(path) || (example_path && is_env_basename(path)) {
         findings.extend(secrets::scan_content(path, &prod_content));
+        if stripped_cfg_test {
+            for pem in secrets::scan_pem_private_keys(path, content) {
+                if !findings.iter().any(|f| {
+                    f.rule_code == pem.rule_code && f.line == pem.line && f.detail == pem.detail
+                }) {
+                    findings.push(pem);
+                }
+            }
+        }
     } else {
         findings.extend(secrets::scan_pem_private_keys(path, content));
     }
     if !skip_heuristics && !example_path {
-        findings.extend(infra::scan_content(path, &prod_content));
+        findings.extend(infra::scan_content_with_options(
+            path,
+            &prod_content,
+            &options.infra,
+        ));
     }
     findings
 }
@@ -201,6 +229,8 @@ pub fn strip_rust_cfg_test<'a>(path: &str, content: &'a str) -> Cow<'a, str> {
         }
         // Top-level `#[cfg(test)]` / `#[cfg(all(test, ...))]` attribute start.
         if brace_depth == 0
+            && bracket_depth == 0
+            && paren_depth == 0
             && masking_start.is_none()
             && b == b'#'
             && bytes.get(i + 1) == Some(&b'[')
@@ -328,6 +358,53 @@ fn skip_rust_char_literal(content: &str, quote_idx: usize) -> Option<usize> {
     (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
 }
 
+/// True when `args` (the whitespace-stripped interior of `cfg(all(...))`) has
+/// balanced parentheses and contains a top-level `test` predicate at depth 0.
+fn cfg_all_has_top_level_test(args: &str) -> bool {
+    let bytes = args.as_bytes();
+    let mut depth = 0usize;
+    let mut seg_start = 0usize;
+    let mut has_test = false;
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quote = true,
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                if &args[seg_start..i] == "test" {
+                    has_test = true;
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 || in_quote {
+        return false;
+    }
+    has_test || &args[seg_start..] == "test"
+}
+
 fn rust_cfg_test_attr_end(bytes: &[u8], start: usize) -> Option<usize> {
     // Expect `#[` at `start`. Find matching `]` within a reasonable bound.
     let mut j = start + 2;
@@ -350,9 +427,7 @@ fn rust_cfg_test_attr_end(bytes: &[u8], start: usize) -> Option<usize> {
     if compact == "cfg(test)"
         || (compact.starts_with("cfg(all(")
             && compact.ends_with("))")
-            && compact[8..compact.len() - 2]
-                .split(',')
-                .any(|part| part == "test"))
+            && cfg_all_has_top_level_test(&compact[8..compact.len() - 2]))
     {
         Some(j)
     } else {
@@ -373,11 +448,15 @@ pub fn is_example_or_template_path(path: &str) -> bool {
     })
 }
 
-/// Whether `path` looks like an environment secret file (`.env`, `.env.prod`, etc.).
-pub fn is_env_file(path: &str) -> bool {
+fn is_env_basename(path: &str) -> bool {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let lower = base.to_ascii_lowercase();
-    (lower == ".env" || lower.starts_with(".env.")) && !is_example_or_template_path(path)
+    lower == ".env" || lower.starts_with(".env.")
+}
+
+/// Whether `path` looks like an environment secret file (`.env`, `.env.prod`, etc.).
+pub fn is_env_file(path: &str) -> bool {
+    is_env_basename(path) && !is_example_or_template_path(path)
 }
 
 /// Whether `path` sits in obvious test, fixture, or documentation directories.
@@ -451,5 +530,97 @@ mod tests {
         let demo_hits = scan_extra(".env.local.example", demo_only);
         assert!(demo_hits.is_empty(), "{demo_hits:?}");
         assert_eq!(scan_extra(".env.local", demo_only).len(), 1);
+
+        // Even under `examples/`, `.env*.example` must still block high-confidence live keys.
+        let nested_live = scan_extra("examples/.env.local.example", &live);
+        assert_eq!(nested_live.len(), 1, "{nested_live:?}");
+        assert_eq!(nested_live[0].rule_code, "sec:secret_content");
+        assert!(scan_extra("examples/.env.local.example", demo_only).is_empty());
+    }
+
+    #[test]
+    fn strip_rust_cfg_test_respects_paren_depth_in_cfg_all() {
+        let live_key = format!("{}{}", "sk_live_", "51Habcdefghijklmnop1234");
+        let src = format!(
+            "#[cfg(all(any(unix, test, windows)))]\n\
+             const PROD_A: &str = \"{live_key}\";\n\
+             #[cfg(all(any(unix, test), feature = \"foo\"))]\n\
+             const PROD_B: &str = \"{live_key}\";\n\
+             #[cfg(all(not(test), unix))]\n\
+             const PROD_C: &str = \"{live_key}\";\n\
+             #[cfg(all(test, unix))]\n\
+             const TEST_ONLY: &str = \"{live_key}\";\n"
+        );
+        let stripped = strip_rust_cfg_test("src/lib.rs", &src);
+        assert!(stripped.contains("PROD_A"), "{stripped}");
+        assert!(stripped.contains("PROD_B"), "{stripped}");
+        assert!(stripped.contains("PROD_C"), "{stripped}");
+        assert!(!stripped.contains("TEST_ONLY"), "{stripped}");
+
+        let hits = scan_extra("src/lib.rs", &src);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert_eq!(hits[0].line, 2);
+        assert_eq!(hits[1].line, 4);
+        assert_eq!(hits[2].line, 6);
+
+        // Unbalanced parentheses inside `cfg(all(...))` never match.
+        assert!(!cfg_all_has_top_level_test("unix),any(test"));
+        assert!(cfg_all_has_top_level_test("feature=\"a,b\",test,unix"));
+    }
+
+    #[test]
+    fn scan_extra_still_blocks_pem_private_keys_inside_rust_cfg_test() {
+        let begin = "-----BEGIN ";
+        let end = "PRIVATE KEY-----";
+        let live_key = format!("{}{}", "sk_live_", "51Habcdefghijklmnop1234");
+        let src = format!(
+            "pub const PROD_PEM: &str = \"{begin}RSA {end}\\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIB\\n-----END RSA {end}\";\n\
+             #[cfg(test)]\n\
+             mod tests {{\n\
+                 const TEST_SK: &str = \"{live_key}\";\n\
+                 const TEST_PEM: &str = \"\n\
+             {begin}RSA {end}\n\
+             MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIB\n\
+             -----END RSA {end}\n\
+             \";\n\
+             }}\n"
+        );
+        let hits = scan_extra("src/crypto.rs", &src);
+        // Line 1 (prod PEM) deduplicated once + line 6 (cfg(test) PEM); test-only `sk_live_` still skipped.
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(hits[1].line, 6);
+        assert!(hits.iter().all(|h| h.rule_code == "sec:secret_content"));
+    }
+
+    #[test]
+    fn strip_rust_cfg_test_ignores_nested_param_and_array_attrs_and_preserves_same_line_pem() {
+        let live_key = format!("{}{}", "sk_live_", "51Habcdefghijklmnop1234");
+        let begin = "-----BEGIN ";
+        let end = "PRIVATE KEY-----";
+
+        // `#[cfg(test)]` inside function parameters or slice literals must NEVER mask prod code.
+        let nested_src = format!(
+            "pub fn init(#[cfg(test)] _x: (), _k: &str) {{\n\
+                 let prod = \"{live_key}\";\n\
+             }}\n\
+             const PROD: &[&str] = &[#[cfg(test)] \"a\", \"{live_key}\"];\n"
+        );
+        let stripped = strip_rust_cfg_test("src/init.rs", &nested_src);
+        assert_eq!(stripped.as_ref(), nested_src.as_str());
+        let nested_hits = scan_extra("src/init.rs", &nested_src);
+        assert_eq!(nested_hits.len(), 2, "{nested_hits:?}");
+        assert_eq!(nested_hits[0].line, 2);
+        assert_eq!(nested_hits[1].line, 4);
+
+        // Same-line non-PEM secret + `#[cfg(test)]` PEM private key must emit BOTH findings.
+        let same_line = format!(
+            "const K: &str = \"{live_key}\"; #[cfg(test)] const P: &str = \"{begin}RSA {end}\\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIB\\n-----END RSA {end}\";\n"
+        );
+        let hits = scan_extra("src/same_line.rs", &same_line);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|h| h.line == 1));
+        assert!(hits.iter().any(|h| h.detail.contains("Stripe")));
+        assert!(hits.iter().any(|h| h.detail.contains("PEM private key")));
     }
 }

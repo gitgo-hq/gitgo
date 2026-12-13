@@ -4,10 +4,19 @@
 //! Teams / Areas / Requests, Alerts / Vendors, and Account Status) so coding agents
 //! never have to open the web dashboard.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
 use serde_json::{Map, Value, json};
 
-use crate::cloud::{CloudClient, CloudReply, build_query, encode_segment, parse_chat_sse};
+use crate::cloud::{
+    BatchRequest, CloudClient, CloudReply, build_query, encode_segment, parse_chat_sse,
+};
 use crate::{Args, bool_arg, check_keys, json_tool_result, required_arg, string_arg, tool_error};
+
+/// Bounded concurrency for multi-repo `gitgo_repos` `connect` batches.
+const CONNECT_BATCH_CONCURRENCY: usize = 6;
 
 fn cloud_read_only() -> Value {
     json!({"readOnlyHint": true, "openWorldHint": true})
@@ -134,8 +143,10 @@ fn account_overview_tool() -> Value {
         "name": "gitgo_account_overview",
         "title": "Read GitGo account home overview, credits, runners, and limits",
         "description": "Programmatic equivalent of the GitGo Home dashboard: returns organisation \
-    overview, repositories needing attention, event counts, plan entitlements, AI credits/allowance \
-    status, paired runners, activity timeline, or agent settings.",
+    overview, repositories needing attention (`attention`, at most 25) and each repository whose \
+    checks are failing or blocked (`checks`, worst first; `checks_total` when more than 200), event \
+    counts, plan entitlements, AI credits/allowance status, paired runners, activity timeline, or \
+    agent settings.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -168,7 +179,8 @@ fn inbox_tool() -> Value {
         "title": "Read and acknowledge GitGo Inbox change events",
         "description": "Programmatic equivalent of the GitGo Inbox (`/activity`): list breaking, \
     risky, or informational upstream/repository events with filters, acknowledge one event, or \
-    acknowledge all open events.",
+    acknowledge all open events (only one repository's, or only those at or above a severity, \
+    when `repo` or `min_severity` is given).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -178,9 +190,9 @@ fn inbox_tool() -> Value {
                     "default": "list",
                     "description": "Inbox operation."
                 },
-                "min_severity": {"type": "string", "enum": ["info", "risky", "breaking"], "description": "Minimum severity filter for list."},
+                "min_severity": {"type": "string", "enum": ["info", "risky", "breaking"], "description": "Minimum severity filter (for list and ack_all)."},
                 "open": {"type": "boolean", "description": "Only unacknowledged events when true (for list)."},
-                "repo": {"type": "string", "description": "Filter by repository full name or id (for list)."},
+                "repo": {"type": "string", "description": "Only this repository, by `owner/name` or UUID (for list and ack_all)."},
                 "before": {"type": "integer", "description": "Pagination cursor event ID (for list)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max events to return (for list)."},
                 "event_id": {"type": "integer", "description": "Event ID to acknowledge (required for ack)."},
@@ -227,8 +239,8 @@ fn repos_tool() -> Value {
                     "default": "list",
                     "description": "Repository discovery, connection, customisation, or schedule operation."
                 },
-                "repo_id": {"type": "string", "description": "Connected repository ID."},
-                "repo": {"type": "string", "description": "GitHub `owner/name`, GitHub URL, or git remote (for connect)."},
+                "repo_id": {"type": "string", "description": "Connected repository UUID (for disconnect, insight, scan, create_schedule; `repo` as `owner/name` or UUID is also accepted for disconnect, insight, and scan — pass either `repo_id` or `repo`, not both)."},
+                "repo": {"type": "string", "description": "GitHub `owner/name`, GitHub URL, or git remote (for connect), or connected repository `owner/name` or UUID (for disconnect, insight, scan; pass either `repo_id` or `repo`, not both)."},
                 "repos": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -354,7 +366,7 @@ fn chat_tool() -> Value {
                 "title": {"type": "string", "description": "Thread title (for create_thread or rename_thread)."},
                 "content": {"type": "string", "description": "Message text to send to the assistant (for send_message)."},
                 "source": {"type": "string", "description": "Optional model source (e.g. \"auto\", \"gitgo\", \"gitgo:<model>\")."},
-                "context": {"type": "object", "description": "Optional context object (`repo_id`, `automation_id`, `run_id`, `finding_id`)."},
+                "context": {"type": "object", "description": "Optional context object (`repo_id`, `automation_id`, `run_id`, `finding_id`, and `page`: a dashboard page name of 1 to 60 visible characters on one line). On send_message it applies to that reply only."},
                 "before": {"type": "string", "description": "Pagination cursor (for list_threads)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100}
             },
@@ -794,17 +806,47 @@ fn api_call(
 }
 
 pub(crate) fn call_account_auth(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
+    call_account_auth_with_placeholder_note(args, cloud, crate::cloud::placeholder_key_note())
+}
+
+pub(crate) fn call_account_auth_with_placeholder_note(
+    args: &Args,
+    cloud: &dyn CloudClient,
+    raw_placeholder_note: Option<String>,
+) -> Result<Value, String> {
     check_keys(args, &[])?;
     let Some((api_url, key_masked, source)) = cloud.auth_info()? else {
+        let hint = raw_placeholder_note.unwrap_or_else(|| {
+            "Set GITGO_API_KEY (or run `gitgo auth login`), or click Add Claude/Codex/Cursor in the top-right of the GitGo dashboard to generate an MCP API key.".to_owned()
+        });
         return Ok(json!({
             "connected": false,
-            "hint": "Set GITGO_API_KEY (or run `gitgo auth login`), or click Add Claude/Codex/Cursor in the top-right of the GitGo dashboard to generate an MCP API key."
+            "hint": hint
         }));
     };
-    let entitlements = api_call(cloud, "GET", "/v1/cloud/entitlements", None);
+    let mut replies = cloud
+        .request_batch(&[
+            BatchRequest::get("/v1/cloud/entitlements"),
+            BatchRequest::get("/v1/cloud/agents/status"),
+        ])
+        .into_iter();
+    let entitlements = replies
+        .next()
+        .unwrap_or_else(|| Err("missing entitlements response".to_owned()))
+        .and_then(|reply| parse_reply(&reply, "/v1/cloud/entitlements"));
+    let status_reply = replies
+        .next()
+        .unwrap_or_else(|| Err("missing agent status response".to_owned()))
+        .and_then(|reply| parse_reply(&reply, "/v1/cloud/agents/status"));
+    // Fell back to a saved login because the config's key is an unreplaced
+    // variable: report it on both Ok and Err arms when not using CredSource::Env.
+    let placeholder_note = (source != crate::cloud::CredSource::Env)
+        .then_some(raw_placeholder_note)
+        .flatten()
+        .map(|note| format!("{note} Using the saved login instead."));
     match entitlements {
         Ok(ent) => {
-            let status = api_call(cloud, "GET", "/v1/cloud/agents/status", None).ok();
+            let status = status_reply.ok();
             let mut out = json!({
                 "connected": true,
                 "api_url": api_url,
@@ -817,15 +859,24 @@ pub(crate) fn call_account_auth(args: &Args, cloud: &dyn CloudClient) -> Result<
             if let Some(s) = status.and_then(|v| sanitize_agent_status(&v)) {
                 out["assistant"] = s;
             }
+            if let Some(note) = placeholder_note {
+                out["note"] = json!(note);
+            }
             Ok(out)
         }
-        Err(err) => Ok(json!({
-            "connected": false,
-            "api_url": api_url,
-            "key_masked": key_masked,
-            "source": source.as_str(),
-            "error": err,
-        })),
+        Err(err) => {
+            let mut out = json!({
+                "connected": false,
+                "api_url": api_url,
+                "key_masked": key_masked,
+                "source": source.as_str(),
+                "error": err,
+            });
+            if let Some(note) = placeholder_note {
+                out["note"] = json!(note);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -962,6 +1013,77 @@ fn sanitize_agent_status(v: &Value) -> Option<Value> {
     }))
 }
 
+/// Most `checks` entries an overview result carries.
+const OVERVIEW_CHECKS: usize = 200;
+/// Maximum Unicode scalar values kept per string field inside each `checks[*]`
+/// entry so verbose strings cannot blow past the MCP text limit.
+const OVERVIEW_CHECK_STRING_MAX_CHARS: usize = 240;
+/// Byte budget across serialized (and `shown()`-escaped) `checks` entries so
+/// trailing overview fields always survive well below `MAX_TEXT` (200 KB).
+const OVERVIEW_CHECKS_MAX_BYTES: usize = 80_000;
+
+/// Recursively clips every string value inside one overview check entry to at
+/// most `max_chars` Unicode scalar values.
+fn clip_check_strings(v: &mut Value, max_chars: usize) {
+    match v {
+        Value::String(s) if s.chars().count() > max_chars => {
+            let mut clipped: String = s.chars().take(max_chars).collect();
+            clipped.push('…');
+            *s = clipped;
+        }
+        Value::Array(items) => {
+            for item in items {
+                clip_check_strings(item, max_chars);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                clip_check_strings(val, max_chars);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The overview with at most [`OVERVIEW_CHECKS`] of its `checks` (worst
+/// first, as the server orders them), bounded string fields and serialized
+/// escaped byte budget (including for `keep == 0`), and `checks_total` when
+/// some were left out. The server lists every repository whose checks fail; on
+/// a large organisation that alone could pass the result's size limit and cut
+/// off the counts after it.
+fn shape_overview(mut v: Value) -> Value {
+    if let Some(checks) = v.get_mut("checks").and_then(Value::as_array_mut) {
+        let total = checks.len();
+        if checks.len() > OVERVIEW_CHECKS {
+            checks.truncate(OVERVIEW_CHECKS);
+        }
+        let mut used_bytes = 2usize;
+        let mut keep = 0usize;
+        for check in checks.iter_mut() {
+            clip_check_strings(check, OVERVIEW_CHECK_STRING_MAX_CHARS);
+            let entry_bytes = serde_json::to_string(check).map_or(
+                OVERVIEW_CHECKS_MAX_BYTES.saturating_add(1),
+                |s| {
+                    let escaped = crate::shown(&s, true)
+                        .len()
+                        .max(crate::shown(&s, false).len());
+                    escaped.max(s.len()).saturating_add(1)
+                },
+            );
+            if used_bytes.saturating_add(entry_bytes) > OVERVIEW_CHECKS_MAX_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(entry_bytes);
+            keep += 1;
+        }
+        checks.truncate(keep);
+        if keep < total {
+            v["checks_total"] = json!(total);
+        }
+    }
+    v
+}
+
 pub(crate) fn call_account_overview(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
     check_keys(args, &["section", "days", "tz"])?;
     let section = string_arg(args, "section")?.unwrap_or("all");
@@ -971,14 +1093,28 @@ pub(crate) fn call_account_overview(args: &Args, cloud: &dyn CloudClient) -> Res
     }
     match section {
         "all" => {
-            let overview = api_call(
-                cloud,
-                "GET",
-                &format!("/v1/cloud/overview?days={days}"),
-                None,
-            )?;
-            let entitlements = api_call(cloud, "GET", "/v1/cloud/entitlements", None).ok();
-            let status = api_call(cloud, "GET", "/v1/cloud/agents/status", None)
+            let overview_path = format!("/v1/cloud/overview?days={days}");
+            let mut replies = cloud
+                .request_batch(&[
+                    BatchRequest::get(&overview_path),
+                    BatchRequest::get("/v1/cloud/entitlements"),
+                    BatchRequest::get("/v1/cloud/agents/status"),
+                ])
+                .into_iter();
+            let overview = replies
+                .next()
+                .unwrap_or_else(|| Err("missing overview response".to_owned()))
+                .and_then(|reply| parse_reply(&reply, &overview_path))
+                .map(shape_overview)?;
+            let entitlements = replies
+                .next()
+                .unwrap_or_else(|| Err("missing entitlements response".to_owned()))
+                .and_then(|reply| parse_reply(&reply, "/v1/cloud/entitlements"))
+                .ok();
+            let status = replies
+                .next()
+                .unwrap_or_else(|| Err("missing agent status response".to_owned()))
+                .and_then(|reply| parse_reply(&reply, "/v1/cloud/agents/status"))
                 .ok()
                 .and_then(|v| sanitize_agent_status(&v));
             let mut out = Map::new();
@@ -996,7 +1132,8 @@ pub(crate) fn call_account_overview(args: &Args, cloud: &dyn CloudClient) -> Res
             "GET",
             &format!("/v1/cloud/overview?days={days}"),
             None,
-        ),
+        )
+        .map(shape_overview),
         "entitlements" => api_call(cloud, "GET", "/v1/cloud/entitlements", None),
         "status" => {
             let raw = api_call(cloud, "GET", "/v1/cloud/agents/status", None)?;
@@ -1035,7 +1172,7 @@ fn call_inbox(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
         "list" => {
             let min_sev = string_arg(args, "min_severity")?.map(ToOwned::to_owned);
             let open = bool_opt(args, "open")?.map(|b| b.to_string());
-            let repo = string_arg(args, "repo")?.map(ToOwned::to_owned);
+            let repo = repo_id_of(string_arg(args, "repo")?, cloud)?;
             let before = u64_opt(args, "before")?.map(|n| n.to_string());
             let limit = u64_opt(args, "limit")?.map(|n| n.to_string());
             let q = build_query(&[
@@ -1058,8 +1195,12 @@ fn call_inbox(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
             )
         }
         "ack_all" => {
+            // Scoped like the list it follows: without these the server
+            // marks every open event in the organisation handled.
             let up_to = u64_opt(args, "up_to")?.map(|n| n.to_string());
-            let q = build_query(&[("up_to", up_to)]);
+            let min_sev = string_arg(args, "min_severity")?.map(ToOwned::to_owned);
+            let repo = repo_id_of(string_arg(args, "repo")?, cloud)?;
+            let q = build_query(&[("up_to", up_to), ("repo", repo), ("min_severity", min_sev)]);
             api_call(
                 cloud,
                 "POST",
@@ -1069,6 +1210,138 @@ fn call_inbox(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
         }
         other => Err(format!("unknown action `{other}`")),
     }
+}
+
+/// Whether `s` is written as a UUID the server reads: `8-4-4-4-12` hex
+/// digits, or 32 without hyphens, either one in braces or after `urn:uuid:`.
+fn is_uuid(s: &str) -> bool {
+    let s = s
+        .strip_prefix("urn:uuid:")
+        .or_else(|| s.strip_prefix('{').and_then(|r| r.strip_suffix('}')))
+        .unwrap_or(s);
+    match s.len() {
+        32 => s.chars().all(|c| c.is_ascii_hexdigit()),
+        36 => s.char_indices().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// Normalize a GitHub repo/URL to `owner/repo`, or sanitize any non-GitHub URL
+/// fallback via [`strip_url_userinfo`] so embedded credentials can never leak.
+fn normalize_or_sanitize_repo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    normalize_github_repo(trimmed).unwrap_or_else(|| strip_url_userinfo(trimmed))
+}
+
+/// Look up a connected repository's `(id, canonical_full_name)` from a UUID
+/// or `owner/name` (via `/v1/cloud/repos`).
+fn lookup_repo_id(repo: &str, cloud: &dyn CloudClient) -> Result<(String, Option<String>), String> {
+    let clean = strip_url_userinfo(repo.trim());
+    if is_uuid(&clean) {
+        return Ok((clean, None));
+    }
+    if !clean.contains('/') {
+        return Err("`repo` must be a repository UUID or `owner/name`".to_owned());
+    }
+    let listed = api_call(cloud, "GET", "/v1/cloud/repos", None)?;
+    let repos: Vec<(&str, &str)> = listed
+        .get("repos")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r.get("full_name")?.as_str()?, r.get("id")?.as_str()?)))
+        .collect();
+    // Exact match first; if two connected repositories (e.g. GitHub and a custom
+    // forge) share the exact same `full_name`, refuse to guess and ask for `repo_id`.
+    let mut exact = repos.iter().filter(|(name, _)| *name == clean);
+    match (exact.next(), exact.next()) {
+        (Some((name, id)), None) => return Ok(((*id).to_owned(), Some((*name).to_owned()))),
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "more than one connected repository is named `{}`: give its `repo_id`",
+                crate::shown(&clean, false)
+            ));
+        }
+        (None, _) => {}
+    }
+    let mut folded = repos
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(&clean));
+    match (folded.next(), folded.next()) {
+        (Some((name, id)), None) => Ok(((*id).to_owned(), Some((*name).to_owned()))),
+        (Some(_), Some(_)) => Err(format!(
+            "more than one connected repository is named `{}` apart from case: give its `repo_id`",
+            crate::shown(&clean, false)
+        )),
+        (None, _) => Err(format!(
+            "no connected repository named `{}`",
+            crate::shown(&clean, false)
+        )),
+    }
+}
+
+/// The id of the connected repository `repo` names: a UUID as given, or an
+/// `owner/name` looked up in `/v1/cloud/repos` (the inbox routes take ids).
+fn repo_id_of(repo: Option<&str>, cloud: &dyn CloudClient) -> Result<Option<String>, String> {
+    let Some(repo) = repo.map(str::trim) else {
+        return Ok(None);
+    };
+    // A blank repo is a mistake, not "every repository".
+    if repo.is_empty() {
+        return Err("`repo` is empty: give a repository UUID or `owner/name`".to_owned());
+    }
+    lookup_repo_id(repo, cloud).map(|(id, _)| Some(id))
+}
+
+/// Resolve a connected repository for `gitgo_repos` actions (`disconnect`,
+/// `insight`, `scan`) from either `repo_id` or `repo` (`owner/name`, GitHub
+/// URL, or repository UUID). Rejects passing both simultaneously and returns
+/// `(repo_id, canonical_full_name_from_lookup)`.
+fn resolve_repo_target(
+    args: &Args,
+    cloud: &dyn CloudClient,
+) -> Result<(String, Option<String>), String> {
+    let raw_id = string_arg(args, "repo_id")?;
+    let raw_repo = string_arg(args, "repo")?;
+    if raw_id.is_some() && raw_repo.is_some() {
+        return Err("pass either `repo_id` or `repo`, not both".to_owned());
+    }
+    if let Some(raw_id) = raw_id {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "`repo_id` is empty: give a repository UUID or `repo` as `owner/name`".to_owned(),
+            );
+        }
+        if trimmed.contains('/') || trimmed.contains("://") {
+            let normalized = normalize_or_sanitize_repo(trimmed);
+            return lookup_repo_id(&normalized, cloud);
+        }
+        if !is_uuid(trimmed) {
+            return Err(
+                "`repo_id` must be a repository UUID (or pass `repo` as `owner/name`)".to_owned(),
+            );
+        }
+        return Ok((trimmed.to_owned(), None));
+    }
+    if let Some(raw_repo) = raw_repo {
+        let trimmed = raw_repo.trim();
+        if trimmed.is_empty() {
+            return Err("`repo` is empty: give a repository UUID or `owner/name`".to_owned());
+        }
+        if is_uuid(trimmed) {
+            return Ok((trimmed.to_owned(), None));
+        }
+        let normalized = normalize_or_sanitize_repo(trimmed);
+        return lookup_repo_id(&normalized, cloud);
+    }
+    Err("`repo_id` or `repo` (`owner/name`) is required".to_owned())
 }
 
 fn string_array_opt(args: &Args, key: &str) -> Result<Option<Vec<String>>, String> {
@@ -1091,26 +1364,40 @@ fn string_array_opt(args: &Args, key: &str) -> Result<Option<Vec<String>>, Strin
     }
 }
 
-/// Strip embedded `userinfo@` credentials from `http://`, `https://`, or `ssh://` URLs
-/// before exposing remote URLs in MCP responses.
+/// Strip embedded `userinfo@` credentials (both `scheme://userinfo@host` and
+/// SCP `user:pass@host:path`), backslash authority delimiters, and `?`/`#`
+/// query/fragment suffixes before exposing remote URLs in MCP responses.
 fn strip_url_userinfo(raw: &str) -> String {
-    let Some(scheme_end) = raw.find("://") else {
-        return raw.to_owned();
-    };
-    let after_scheme = &raw[scheme_end + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let Some((_, host)) = authority.rsplit_once('@') else {
-        return raw.to_owned();
-    };
-    format!(
-        "{}{}{}",
-        &raw[..scheme_end + 3],
-        host,
-        &after_scheme[authority_end..]
-    )
+    if let Some(scheme_end) = raw.find("://") {
+        let after_scheme = &raw[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#', '\\'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let tail = &after_scheme[authority_end..];
+        let path_only = tail.split(['?', '#']).next().unwrap_or(tail);
+        return format!("{}{}{}", &raw[..scheme_end + 3], host, path_only);
+    }
+    // SCP-style remote: `[user[:pass]@]host:path` (no `://`, `:` after `@` before `/` or `\`).
+    let prefix_end = raw.find(['/', '\\', '?', '#']).unwrap_or(raw.len());
+    let head = &raw[..prefix_end];
+    if let Some((userinfo, host_part)) = head.rsplit_once('@')
+        && let Some((host, _)) = host_part.split_once(':')
+        && !host.is_empty()
+    {
+        let rest = &raw[prefix_end..];
+        let rest_clean = rest.split(['?', '#']).next().unwrap_or(rest);
+        if let Some((user, _pass)) = userinfo.split_once(':') {
+            return if user.is_empty() {
+                format!("{host_part}{rest_clean}")
+            } else {
+                format!("{user}@{host_part}{rest_clean}")
+            };
+        }
+        return format!("{userinfo}@{host_part}{rest_clean}");
+    }
+    raw.split(['?', '#']).next().unwrap_or(raw).to_owned()
 }
 
 /// Normalize a GitHub `owner/repo`, HTTPS URL (with or without embedded userinfo), or SSH
@@ -1156,20 +1443,63 @@ fn normalize_github_repo(raw: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+pub(crate) fn local_git_remotes_command(dir: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&key);
+        }
+    }
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "safe.bareRepository=explicit",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "protocol.http.allow=never",
+        "-c",
+        "protocol.https.allow=never",
+        "-c",
+        "protocol.ssh.allow=never",
+        "-c",
+        "protocol.git.allow=never",
+        "-c",
+        "core.sshCommand=false",
+        "-C",
+        dir,
+        "remote",
+        "-v",
+    ])
+    .env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
 /// Inspect `git remote -v` in `dir` and return unique `(remote_name, sanitized_url)` pairs.
 fn read_local_git_remotes(dir: &str) -> Result<Vec<(String, String)>, String> {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "safe.bareRepository=explicit",
-            "-C",
-            dir,
-            "remote",
-            "-v",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
+    let output = local_git_remotes_command(dir)
         .output()
         .map_err(|e| format!("could not run git remote -v: {e}"))?;
     if !output.status.success() {
@@ -1297,20 +1627,31 @@ fn call_repos(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
         }
         "detect_local" => {
             let dir = string_arg(args, "path")?.unwrap_or(".");
-            let remotes = read_local_git_remotes(dir)?;
-            let connected_map: std::collections::HashMap<String, String> =
-                api_call(cloud, "GET", "/v1/cloud/repos", None)
-                    .ok()
-                    .and_then(|v| v.get("repos").cloned().or(Some(v)))
-                    .and_then(|v| v.as_array().cloned())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|r| {
-                        let name = r.get("full_name")?.as_str()?.to_ascii_lowercase();
-                        let id = r.get("id")?.as_str()?.to_owned();
-                        Some((name, id))
-                    })
-                    .collect();
+            let (remotes_res, repos_res) = if Path::new(dir).is_dir() {
+                thread::scope(|s| {
+                    let repos_handle = s.spawn(|| api_call(cloud, "GET", "/v1/cloud/repos", None));
+                    let remotes_res = read_local_git_remotes(dir);
+                    let repos_res = repos_handle.join().unwrap_or_else(|_| {
+                        Err("failed to fetch connected repositories".to_owned())
+                    });
+                    (remotes_res, repos_res)
+                })
+            } else {
+                (read_local_git_remotes(dir), Err(String::new()))
+            };
+            let remotes = remotes_res?;
+            let connected_map: std::collections::HashMap<String, String> = repos_res
+                .ok()
+                .and_then(|v| v.get("repos").cloned().or(Some(v)))
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| {
+                    let name = r.get("full_name")?.as_str()?.to_ascii_lowercase();
+                    let id = r.get("id")?.as_str()?.to_owned();
+                    Some((name, id))
+                })
+                .collect();
 
             let mut remote_rows = Vec::new();
             let mut github_rows = Vec::new();
@@ -1349,19 +1690,74 @@ fn call_repos(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
                 return api_call(cloud, "POST", "/v1/cloud/repos", Some(&Value::Object(body)));
             }
             if let Some(batch) = string_array_opt(args, "repos")? {
+                const MAX_CONNECT_BATCH: usize = 100;
                 if batch.is_empty() {
                     return Err("`repos` must contain at least one repository".to_owned());
                 }
-                let mut connected = Vec::new();
-                let mut failed = Vec::new();
-                for raw in batch {
-                    let target = normalize_github_repo(&raw).unwrap_or_else(|| raw.clone());
+                if batch.len() > MAX_CONNECT_BATCH {
+                    return Err(format!(
+                        "`repos` accepts at most {MAX_CONNECT_BATCH} repositories per call (got {})",
+                        batch.len()
+                    ));
+                }
+                let worker_count = batch.len().min(CONNECT_BATCH_CONCURRENCY);
+                let next_idx = AtomicUsize::new(0);
+                let mut outcomes: Vec<(usize, Result<Value, String>)> = if worker_count <= 1 {
+                    let target = normalize_or_sanitize_repo(&batch[0]);
                     let mut body = Map::new();
                     body.insert("repo".to_owned(), json!(target));
                     attach_opts(&mut body);
-                    match api_call(cloud, "POST", "/v1/cloud/repos", Some(&Value::Object(body))) {
-                        Ok(res) => connected.push(res),
-                        Err(err) => failed.push(json!({"repo": raw, "error": err})),
+                    vec![(
+                        0,
+                        api_call(cloud, "POST", "/v1/cloud/repos", Some(&Value::Object(body))),
+                    )]
+                } else {
+                    let attach = &attach_opts;
+                    thread::scope(|s| {
+                        let handles: Vec<_> = (0..worker_count)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                        let Some(raw) = batch.get(idx) else {
+                                            break;
+                                        };
+                                        let target = normalize_or_sanitize_repo(raw);
+                                        let mut body = Map::new();
+                                        body.insert("repo".to_owned(), json!(target));
+                                        attach(&mut body);
+                                        let res = api_call(
+                                            cloud,
+                                            "POST",
+                                            "/v1/cloud/repos",
+                                            Some(&Value::Object(body)),
+                                        );
+                                        local.push((idx, res));
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        let mut all = Vec::with_capacity(batch.len());
+                        for handle in handles {
+                            if let Ok(part) = handle.join() {
+                                all.extend(part);
+                            }
+                        }
+                        all
+                    })
+                };
+                outcomes.sort_by_key(|(idx, _)| *idx);
+                let mut connected = Vec::new();
+                let mut failed = Vec::new();
+                for (idx, res) in outcomes {
+                    match res {
+                        Ok(val) => connected.push(val),
+                        Err(err) => failed.push(json!({
+                            "repo": strip_url_userinfo(&batch[idx]),
+                            "error": err,
+                        })),
                     }
                 }
                 return Ok(json!({ "connected": connected, "failed": failed }));
@@ -1383,7 +1779,7 @@ fn call_repos(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
                     })?
             } else {
                 let raw = required_arg(args, "repo")?;
-                normalize_github_repo(raw).unwrap_or_else(|| raw.to_owned())
+                normalize_or_sanitize_repo(raw)
             };
             let mut body = Map::new();
             body.insert("repo".to_owned(), json!(target_repo));
@@ -1405,15 +1801,32 @@ fn call_repos(args: &Args, cloud: &dyn CloudClient) -> Result<Value, String> {
             api_call(cloud, "POST", "/v1/cloud/repos", Some(&Value::Object(body)))
         }
         "disconnect" => {
-            let id = encode_segment(required_arg(args, "repo_id")?, "repo_id")?;
-            api_call(cloud, "DELETE", &format!("/v1/cloud/repos/{id}"), None)
+            let (raw_id, repo_name) = resolve_repo_target(args, cloud)?;
+            let id = encode_segment(&raw_id, "repo_id")?;
+            let reply = api_call(cloud, "DELETE", &format!("/v1/cloud/repos/{id}"), None)?;
+            let mut out = match reply {
+                Value::Object(map) => map,
+                other => {
+                    let mut map = Map::new();
+                    map.insert("response".to_owned(), other);
+                    map
+                }
+            };
+            out.insert("disconnected".to_owned(), Value::Bool(true));
+            out.insert("repo_id".to_owned(), Value::String(raw_id));
+            if let Some(name) = repo_name {
+                out.insert("repo".to_owned(), Value::String(name));
+            }
+            Ok(Value::Object(out))
         }
         "insight" => {
-            let id = encode_segment(required_arg(args, "repo_id")?, "repo_id")?;
+            let (raw_id, _) = resolve_repo_target(args, cloud)?;
+            let id = encode_segment(&raw_id, "repo_id")?;
             api_call(cloud, "GET", &format!("/v1/cloud/repos/{id}/insight"), None)
         }
         "scan" => {
-            let id = encode_segment(required_arg(args, "repo_id")?, "repo_id")?;
+            let (raw_id, _) = resolve_repo_target(args, cloud)?;
+            let id = encode_segment(&raw_id, "repo_id")?;
             api_call(
                 cloud,
                 "POST",
@@ -1996,9 +2409,18 @@ fn call_codebase_audit(args: &Args, cloud: &dyn CloudClient) -> Result<Value, St
             let id = encode_segment(required_arg(args, "repo_id")?, "repo_id")?;
             let mut body = Map::new();
             if let Some(r) = string_arg(args, "git_ref")? {
+                if r.trim().is_empty() {
+                    return Err("`git_ref` is empty: give a branch, tag, or commit SHA".to_owned());
+                }
                 body.insert("git_ref".to_owned(), Value::String(r.to_owned()));
             }
             if let Some(sp) = string_arg(args, "scope_path")? {
+                // The server reads a blank path as none and scans the whole repository.
+                if sp.trim().is_empty() {
+                    return Err(
+                        "`scope_path` is empty: give a directory in the repository".to_owned()
+                    );
+                }
                 body.insert("scope_path".to_owned(), Value::String(sp.to_owned()));
             }
             if bool_arg(args, "full_rescan")? {
@@ -2920,6 +3342,32 @@ fn call_vendor_action(action: &str, args: &Args, cloud: &dyn CloudClient) -> Res
 #[cfg(test)]
 mod tests {
 
+    /// Every spelling of an id the server's `Uuid` reads passes as an id;
+    /// anything else is a name to look up (or refused).
+    #[test]
+    fn repo_ids_in_every_spelling_the_server_reads() {
+        let id = "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d";
+        for ok in [
+            id.to_owned(),
+            id.to_uppercase(),
+            id.replace('-', ""),
+            format!("{{{id}}}"),
+            format!("urn:uuid:{id}"),
+        ] {
+            assert!(super::is_uuid(&ok), "{ok}");
+        }
+        for not in [
+            "acme/api",
+            "",
+            "0193b0c4",
+            &id[1..],
+            "{0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d",
+            "g193b0c41f2e7a8b9c0d1e2f3a4b5c6d",
+        ] {
+            assert!(!super::is_uuid(not), "{not}");
+        }
+    }
+
     #[test]
     fn vendor_alerts_read_as_words_for_agents() {
         use serde_json::json;
@@ -3091,5 +3539,238 @@ mod tests {
         let arr = filtered["repos"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["full_name"], "acme/web");
+    }
+
+    #[test]
+    fn strip_url_userinfo_handles_scp_passwords_backslashes_and_queries() {
+        use super::{normalize_github_repo, strip_url_userinfo};
+
+        assert_eq!(
+            strip_url_userinfo("git:SECRET@github.com:octocat/hello-world.git"),
+            "git@github.com:octocat/hello-world.git"
+        );
+        assert_eq!(
+            strip_url_userinfo("git:SECRET@github.com:octocat/hello-world.git?token=SECRET#frag"),
+            "git@github.com:octocat/hello-world.git"
+        );
+        assert_eq!(
+            strip_url_userinfo(":SECRET@github.com:octocat/hello-world.git"),
+            "github.com:octocat/hello-world.git"
+        );
+        assert_eq!(
+            strip_url_userinfo("git@github.com:octocat/hello-world.git"),
+            "git@github.com:octocat/hello-world.git"
+        );
+        assert_eq!(
+            strip_url_userinfo("https://user:SECRET@github.com\\owner\\repo.git?token=SECRET#frag"),
+            "https://github.com\\owner\\repo.git"
+        );
+        assert_eq!(
+            strip_url_userinfo("https://github.com/owner/repo.git?access_token=SECRET#frag"),
+            "https://github.com/owner/repo.git"
+        );
+        assert_eq!(
+            normalize_github_repo("git:SECRET@github.com:octocat/hello-world.git?tok=SECRET")
+                .as_deref(),
+            Some("octocat/hello-world")
+        );
+    }
+
+    struct ReposStubCloud;
+
+    impl crate::cloud::CloudClient for ReposStubCloud {
+        fn auth_info(&self) -> Result<Option<(String, String, crate::cloud::CredSource)>, String> {
+            Ok(Some((
+                "https://gitgo.dev".into(),
+                "gg_live_***".into(),
+                crate::cloud::CredSource::Env,
+            )))
+        }
+
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            _body: Option<&serde_json::Value>,
+            _accept_sse: bool,
+        ) -> Result<crate::cloud::CloudReply, String> {
+            use crate::cloud::CloudReply;
+            const ID: &str = "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d";
+            match (method, path) {
+                ("GET", "/v1/cloud/repos") => Ok(CloudReply {
+                    status: 200,
+                    body: serde_json::json!({"repos": [{"id": ID, "full_name": "acme/api"}]})
+                        .to_string(),
+                }),
+                ("GET", p) if p == format!("/v1/cloud/repos/{ID}/insight") => Ok(CloudReply {
+                    status: 200,
+                    body: r#"{"health":"ok"}"#.to_owned(),
+                }),
+                ("POST", p) if p == format!("/v1/cloud/repos/{ID}/scan") => Ok(CloudReply {
+                    status: 200,
+                    body: r#"{"queued":true}"#.to_owned(),
+                }),
+                ("DELETE", p) if p == format!("/v1/cloud/repos/{ID}") => Ok(CloudReply {
+                    status: 204,
+                    body: String::new(),
+                }),
+                other => Err(format!("unexpected request: {other:?}")),
+            }
+        }
+    }
+
+    #[test]
+    fn gitgo_repos_disconnect_insight_and_scan_resolve_owner_name_and_return_structured_disconnect()
+    {
+        use super::{call_repos, repos_tool};
+        use serde_json::json;
+
+        let schema = repos_tool();
+        let repo_desc = schema["inputSchema"]["properties"]["repo"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            repo_desc.contains("disconnect")
+                && repo_desc.contains("insight")
+                && repo_desc.contains("scan"),
+            "{repo_desc}"
+        );
+
+        let cloud = ReposStubCloud;
+        let run = |v: serde_json::Value| call_repos(v.as_object().unwrap(), &cloud);
+
+        assert_eq!(
+            run(json!({"action": "insight", "repo": "Acme/API"})).unwrap()["health"],
+            "ok"
+        );
+        assert_eq!(
+            run(json!({"action": "scan", "repo": "https://github.com/acme/api.git"})).unwrap()["queued"],
+            true
+        );
+
+        let disc = run(json!({"action": "disconnect", "repo": "acme/api"})).unwrap();
+        assert_eq!(disc["disconnected"], true);
+        assert_eq!(disc["repo_id"], "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d");
+        assert_eq!(disc["repo"], "acme/api");
+
+        let disc_id = run(json!({
+            "action": "disconnect",
+            "repo_id": "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d"
+        }))
+        .unwrap();
+        assert_eq!(disc_id["disconnected"], true);
+        assert_eq!(disc_id["repo_id"], "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d");
+        assert!(disc_id.get("repo").is_none(), "{disc_id}");
+
+        let err = run(json!({"action": "disconnect"})).unwrap_err();
+        assert!(err.contains("repo_id") && err.contains("repo"), "{err}");
+
+        // Passing both `repo_id` and `repo` simultaneously is rejected so conflicting targets
+        // or unverified `repo` hints can never be echoed on disconnect.
+        let both_err = run(json!({
+            "action": "disconnect",
+            "repo_id": "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d",
+            "repo": "other/repo"
+        }))
+        .unwrap_err();
+        assert!(both_err.contains("not both"), "{both_err}");
+
+        // Non-UUID repo_id and non-UUID repo are rejected consistently with the UUID contract.
+        let bad_id = run(json!({"action": "insight", "repo_id": "not-a-uuid"})).unwrap_err();
+        assert!(bad_id.contains("UUID"), "{bad_id}");
+        let bad_repo = run(json!({"action": "insight", "repo": "not-a-uuid"})).unwrap_err();
+        assert!(bad_repo.contains("UUID"), "{bad_repo}");
+        assert!(repo_desc.contains("UUID"), "{repo_desc}");
+
+        // Non-GitHub URL credentials must be redacted before any error or response field.
+        let secret_url =
+            "https://user:TOP_SECRET_TOKEN@gitlab.example.com/acme/api?token=QUERY_SECRET";
+        let url_err = run(json!({"action": "disconnect", "repo": secret_url})).unwrap_err();
+        assert!(
+            !url_err.contains("TOP_SECRET_TOKEN") && !url_err.contains("QUERY_SECRET"),
+            "credentials leaked in error: {url_err}"
+        );
+        assert!(
+            url_err.contains("https://gitlab.example.com/acme/api"),
+            "{url_err}"
+        );
+
+        let url_id_err = run(json!({"action": "insight", "repo_id": secret_url})).unwrap_err();
+        assert!(
+            !url_id_err.contains("TOP_SECRET_TOKEN") && !url_id_err.contains("QUERY_SECRET"),
+            "credentials leaked in error: {url_id_err}"
+        );
+    }
+
+    struct DuplicateReposStubCloud;
+
+    impl crate::cloud::CloudClient for DuplicateReposStubCloud {
+        fn auth_info(&self) -> Result<Option<(String, String, crate::cloud::CredSource)>, String> {
+            Ok(Some((
+                "https://gitgo.dev".into(),
+                "gg_live_***".into(),
+                crate::cloud::CredSource::Env,
+            )))
+        }
+
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            _body: Option<&serde_json::Value>,
+            _accept_sse: bool,
+        ) -> Result<crate::cloud::CloudReply, String> {
+            use crate::cloud::CloudReply;
+            match (method, path) {
+                ("GET", "/v1/cloud/repos") => Ok(CloudReply {
+                    status: 200,
+                    body: serde_json::json!({
+                        "repos": [
+                            {"id": "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6d", "full_name": "acme/api"},
+                            {"id": "0193b0c4-1f2e-7a8b-9c0d-1e2f3a4b5c6e", "full_name": "acme/api"}
+                        ]
+                    })
+                    .to_string(),
+                }),
+                ("POST", "/v1/cloud/repos") => Ok(CloudReply {
+                    status: 400,
+                    body: r#"{"error":"invalid_repo"}"#.to_owned(),
+                }),
+                other => Err(format!("unexpected request: {other:?}")),
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_exact_full_name_is_ambiguous_and_connect_batch_redacts_url_credentials() {
+        use super::call_repos;
+        use serde_json::json;
+
+        let cloud = DuplicateReposStubCloud;
+        let run = |v: serde_json::Value| call_repos(v.as_object().unwrap(), &cloud);
+
+        // Two connected repos (e.g. GitHub + custom forge) sharing exact `acme/api` must
+        // refuse to guess and ask for `repo_id`.
+        let dup_err = run(json!({"action": "disconnect", "repo": "acme/api"})).unwrap_err();
+        assert!(
+            dup_err.contains("more than one connected repository") && dup_err.contains("repo_id"),
+            "{dup_err}"
+        );
+
+        // Batch `connect` failure entries must strip embedded URL userinfo before returning.
+        let batch = run(json!({
+            "action": "connect",
+            "repos": ["https://alice:BATCH_SECRET@gitlab.example.com/acme/api?k=QSEC"]
+        }))
+        .unwrap();
+        let batch_str = batch.to_string();
+        assert!(
+            !batch_str.contains("BATCH_SECRET") && !batch_str.contains("QSEC"),
+            "credentials leaked in connect batch response: {batch_str}"
+        );
+        assert_eq!(
+            batch["failed"][0]["repo"],
+            "https://gitlab.example.com/acme/api"
+        );
     }
 }
