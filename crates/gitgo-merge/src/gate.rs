@@ -832,8 +832,9 @@ fn check_working_tree(
                 })
                 .collect();
             for handle in handles {
-                if let Ok(part) = handle.join() {
-                    indexed.extend(part);
+                match handle.join() {
+                    Ok(part) => indexed.extend(part),
+                    Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
         });

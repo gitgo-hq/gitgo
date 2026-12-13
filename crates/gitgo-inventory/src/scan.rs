@@ -176,13 +176,16 @@ pub fn scan_directory(root: &Path, limits: ScanLimits) -> RepoInventory {
             }
         }
 
-        // Language stats + collect bounded source samples for parallel vendor scan
+        // Language stats + collect eligible source files for bounded parallel vendor scan.
+        // We collect all eligible candidates (bounded by `max_files`) and stop once
+        // `limits.max_source_samples` valid UTF-8 files have been decoded, so unreadable
+        // or non-UTF-8 files never starve valid source samples.
         if let Some(lang) = detect_language(&rel) {
             let entry = lang_map.entry(lang).or_insert((0, 0, 0));
             entry.0 += 1;
             entry.1 = entry.1.saturating_add(len);
             if limits.scan_source_files
-                && source_candidates.len() < limits.max_source_samples
+                && limits.max_source_samples > 0
                 && len <= limits.max_source_sample_bytes
                 && is_vendor_scannable_language(lang)
                 && !is_non_prod(&rel)
@@ -272,64 +275,77 @@ pub fn scan_directory(root: &Path, limits: ScanLimits) -> RepoInventory {
         }
     }
 
-    if !source_candidates.is_empty() {
+    if !source_candidates.is_empty() && limits.max_source_samples > 0 {
         let workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4)
-            .clamp(1, 8)
-            .min(source_candidates.len());
-        let mut scanned: Vec<(usize, &'static str, usize, VendorScanner)> =
-            Vec::with_capacity(source_candidates.len());
-        if workers <= 1 {
-            for (idx, (rel, path, lang)) in source_candidates.iter().enumerate() {
-                if let Ok(text) = read_text_file(path) {
-                    let lines = text.lines().count();
-                    let prod = strip_rust_cfg_test(rel, &text);
-                    let mut local = VendorScanner::new();
-                    local.scan_source(rel, &prod);
-                    scanned.push((idx, *lang, lines, local));
-                }
-            }
-        } else {
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                let candidates = &source_candidates;
-                let next = &next;
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        s.spawn(move || {
-                            let mut local_out = Vec::new();
-                            loop {
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
-                                if idx >= candidates.len() {
-                                    break;
-                                }
-                                let (ref rel, ref path, lang) = candidates[idx];
-                                if let Ok(text) = read_text_file(path) {
-                                    let lines = text.lines().count();
-                                    let prod = strip_rust_cfg_test(rel, &text);
-                                    let mut local = VendorScanner::new();
-                                    local.scan_source(rel, &prod);
-                                    local_out.push((idx, lang, lines, local));
-                                }
-                            }
-                            local_out
-                        })
-                    })
-                    .collect();
-                for handle in handles {
-                    if let Ok(part) = handle.join() {
-                        scanned.extend(part);
+            .clamp(1, 8);
+        let mut collected = 0usize;
+        let mut cursor = 0usize;
+        while cursor < source_candidates.len() && collected < limits.max_source_samples {
+            let remaining = limits.max_source_samples - collected;
+            let chunk_len = remaining.min(128).min(source_candidates.len() - cursor);
+            let chunk = &source_candidates[cursor..cursor + chunk_len];
+            cursor += chunk_len;
+
+            let chunk_workers = workers.min(chunk.len());
+            let mut scanned: Vec<(usize, &'static str, usize, VendorScanner)> =
+                Vec::with_capacity(chunk.len());
+            if chunk_workers <= 1 {
+                for (idx, (rel, path, lang)) in chunk.iter().enumerate() {
+                    if let Ok(text) = read_text_file(path) {
+                        let lines = text.lines().count();
+                        let prod = strip_rust_cfg_test(rel, &text);
+                        let mut local = VendorScanner::new();
+                        local.scan_source(rel, &prod);
+                        scanned.push((idx, *lang, lines, local));
                     }
                 }
-            });
-            scanned.sort_by_key(|(idx, _, _, _)| *idx);
-        }
-        for (_, lang, lines, local) in scanned {
-            if let Some(entry) = lang_map.get_mut(lang) {
-                entry.2 = entry.2.saturating_add(lines);
+            } else {
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    let next = &next;
+                    let handles: Vec<_> = (0..chunk_workers)
+                        .map(|_| {
+                            s.spawn(move || {
+                                let mut local_out = Vec::new();
+                                loop {
+                                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= chunk.len() {
+                                        break;
+                                    }
+                                    let (ref rel, ref path, lang) = chunk[idx];
+                                    if let Ok(text) = read_text_file(path) {
+                                        let lines = text.lines().count();
+                                        let prod = strip_rust_cfg_test(rel, &text);
+                                        let mut local = VendorScanner::new();
+                                        local.scan_source(rel, &prod);
+                                        local_out.push((idx, lang, lines, local));
+                                    }
+                                }
+                                local_out
+                            })
+                        })
+                        .collect();
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(part) => scanned.extend(part),
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        }
+                    }
+                });
+                scanned.sort_by_key(|(idx, _, _, _)| *idx);
             }
-            vendor_scanner.merge(local);
+            for (_, lang, lines, local) in scanned {
+                if collected >= limits.max_source_samples {
+                    break;
+                }
+                collected += 1;
+                if let Some(entry) = lang_map.get_mut(lang) {
+                    entry.2 = entry.2.saturating_add(lines);
+                }
+                vendor_scanner.merge(local);
+            }
         }
     }
 

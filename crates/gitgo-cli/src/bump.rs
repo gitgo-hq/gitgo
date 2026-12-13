@@ -2804,6 +2804,22 @@ fn bump_run(args: &BumpArgs) -> Result<(String, Conclusion, bool), CliError> {
     let args = &at_top_level(args);
     let repo = args.path.as_path();
     if args.list_specs && args.base.is_none() {
+        if args.head != "HEAD" {
+            let head_sha = commit_of(repo, "--head", &args.head)?;
+            let checked_out = commit_of(repo, "HEAD", "HEAD")?;
+            if head_sha != checked_out {
+                let short = |sha: &str| sha.get(..12).unwrap_or(sha).to_owned();
+                return Err(CliError::Git(format!(
+                    "--head {} is {}, but {} has {} checked out. The check reads the \
+                     checked-out files: check out {} first, or leave out --head.",
+                    args.head,
+                    short(&head_sha),
+                    repo.display(),
+                    short(&checked_out),
+                    args.head
+                )));
+            }
+        }
         let (pins, _) = head_pins(args)?;
         let head_sdks: Vec<SdkChange> = read_head_sdk_manifests(repo)
             .0

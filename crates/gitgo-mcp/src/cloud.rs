@@ -1267,6 +1267,17 @@ pub fn is_headless_env() -> bool {
     is_headless_from_env(|key| std::env::var(key).ok())
 }
 
+fn is_truthy_env(v: &str) -> bool {
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
 fn is_headless_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
     if let Some(flag) = get("GITGO_HEADLESS") {
         let lower = flag.trim().to_ascii_lowercase();
@@ -1278,18 +1289,19 @@ fn is_headless_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
         }
     }
     let non_empty = |k: &str| get(k).is_some_and(|v| !v.trim().is_empty());
+    let truthy = |k: &str| get(k).is_some_and(|v| is_truthy_env(&v));
     if non_empty("SSH_CONNECTION")
         || non_empty("SSH_TTY")
         || non_empty("SSH_CLIENT")
-        || non_empty("CI")
-        || non_empty("GITHUB_ACTIONS")
-        || non_empty("GITLAB_CI")
-        || non_empty("BUILDKITE")
-        || non_empty("CIRCLECI")
+        || truthy("CI")
+        || truthy("GITHUB_ACTIONS")
+        || truthy("GITLAB_CI")
+        || truthy("BUILDKITE")
+        || truthy("CIRCLECI")
         || non_empty("JENKINS_URL")
-        || non_empty("CODESPACES")
-        || non_empty("REMOTE_CONTAINERS")
-        || non_empty("DEVCONTAINER")
+        || truthy("CODESPACES")
+        || truthy("REMOTE_CONTAINERS")
+        || truthy("DEVCONTAINER")
     {
         return true;
     }
@@ -1326,7 +1338,16 @@ pub fn save_account_creds_with_storage(
         }
     }
 
-    let (payload, where_saved) = match storage {
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write through symlink {}",
+            path.display()
+        ));
+    }
+
+    let (payload, where_saved, saved_to_file) = match storage {
         CredStorage::File => (
             json!({
                 "api_url": api_url,
@@ -1334,6 +1355,7 @@ pub fn save_account_creds_with_storage(
                 "api_key": api_key,
             }),
             format!("{} (mode 0600)", path.display()),
+            true,
         ),
         CredStorage::Keychain => {
             if !cfg!(target_os = "macos") {
@@ -1349,6 +1371,7 @@ pub fn save_account_creds_with_storage(
                     "storage": "keychain",
                 }),
                 format!("the macOS keychain (metadata in {})", path.display()),
+                false,
             )
         }
         CredStorage::Auto => {
@@ -1359,6 +1382,7 @@ pub fn save_account_creds_with_storage(
                         "storage": "keychain",
                     }),
                     format!("the macOS keychain (metadata in {})", path.display()),
+                    false,
                 )
             } else {
                 (
@@ -1368,6 +1392,7 @@ pub fn save_account_creds_with_storage(
                         "api_key": api_key,
                     }),
                     format!("{} (mode 0600)", path.display()),
+                    true,
                 )
             }
         }
@@ -1376,29 +1401,19 @@ pub fn save_account_creds_with_storage(
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("cannot encode credentials: {e}"))?;
     write_private_file(&path, &bytes)?;
+    // When switching to file storage on an interactive Mac, remove any stale
+    // keychain entry best-effort so rotated credentials do not linger.
+    if saved_to_file && cfg!(target_os = "macos") && !is_headless_env() {
+        let _ = keychain_delete(Duration::from_secs(2));
+    }
     Ok(where_saved)
 }
 
 /// Remove saved GitGo account credentials from disk and macOS keychain.
 pub fn delete_account_creds() -> Result<bool, String> {
     let mut removed = false;
-    if cfg!(target_os = "macos") {
-        let ok = Command::new(SECURITY_BIN)
-            .args([
-                "delete-generic-password",
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-a",
-                KEYCHAIN_ACCOUNT,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            removed = true;
-        }
+    if cfg!(target_os = "macos") && keychain_delete(Duration::from_secs(4)) {
+        removed = true;
     }
     let path = credentials_path()?;
     if fs::symlink_metadata(&path).is_ok() {
@@ -1511,9 +1526,9 @@ fn keychain_store(token: &str) -> Result<(), String> {
         let _ = stdin.write_all(line.as_bytes());
     }
     let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
@@ -1521,6 +1536,9 @@ fn keychain_store(token: &str) -> Result<(), String> {
                 return Err("timed out storing API key in macOS keychain".to_owned());
             }
         }
+    };
+    if !status.success() {
+        return Err("could not store API key in macOS keychain".to_owned());
     }
     match keychain_load() {
         Ok(loaded) if loaded == token => Ok(()),
@@ -1528,21 +1546,86 @@ fn keychain_store(token: &str) -> Result<(), String> {
     }
 }
 
+fn run_security_with_timeout(
+    args: &[&str],
+    timeout: Duration,
+    capture_stdout: bool,
+) -> Result<(bool, Vec<u8>), String> {
+    let mut cmd = Command::new(SECURITY_BIN);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot run `security`: {e}"))?;
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_CREDS_FILE_BYTES + 1).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timed out accessing macOS keychain".to_owned());
+            }
+        }
+    };
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status.success(), stdout))
+}
+
+fn keychain_delete(timeout: Duration) -> bool {
+    run_security_with_timeout(
+        &[
+            "delete-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            KEYCHAIN_ACCOUNT,
+        ],
+        timeout,
+        false,
+    )
+    .is_ok_and(|(ok, _)| ok)
+}
+
 fn keychain_load() -> Result<String, String> {
-    let out = Command::new(SECURITY_BIN)
-        .args([
+    let (ok, stdout) = run_security_with_timeout(
+        &[
             "find-generic-password",
             "-s",
             KEYCHAIN_SERVICE,
             "-a",
             KEYCHAIN_ACCOUNT,
             "-w",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run `security`: {e}"))?;
-    if !out.status.success() {
+        ],
+        Duration::from_secs(4),
+        true,
+    )
+    .map_err(|e| {
+        if is_headless_env() {
+            format!(
+                "{e} (often locked in SSH/headless sessions); unlock with `security unlock-keychain`, set GITGO_API_KEY, or run `gitgo auth login --storage file`"
+            )
+        } else {
+            e
+        }
+    })?;
+    if !ok {
         if is_headless_env() {
             return Err(
                 "cannot read GitGo API key from macOS keychain (often locked in SSH/headless sessions); unlock with `security unlock-keychain`, set GITGO_API_KEY, or run `gitgo auth login --storage file`"
@@ -1553,7 +1636,7 @@ fn keychain_load() -> Result<String, String> {
             "no GitGo account API key found in macOS keychain; run `gitgo auth login`".to_owned(),
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 /// Write a `key = "escaped-value"` line for `curl --config -`.
@@ -2817,6 +2900,12 @@ mod tests {
         assert!(!super::is_headless_from_env(|k| match k {
             "GITGO_HEADLESS" => Some("0".to_owned()),
             "SSH_CONNECTION" => Some("10.0.0.1".to_owned()),
+            _ => None,
+        }));
+        assert!(!super::is_headless_from_env(|k| match k {
+            "CI" => Some("false".to_owned()),
+            "CODESPACES" => Some("0".to_owned()),
+            "DISPLAY" => Some(":0".to_owned()),
             _ => None,
         }));
     }

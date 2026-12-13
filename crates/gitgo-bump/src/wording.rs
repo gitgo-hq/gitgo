@@ -476,7 +476,9 @@ pub fn calls_not_checked(active: Option<&str>, names: &[String]) -> (String, Str
         .collect::<Vec<_>>()
         .join(", ");
     let more = count.saturating_sub(shown_calls);
-    let listed = if more == 0 {
+    let listed = if shown.is_empty() {
+        String::new()
+    } else if more == 0 {
         shown
     } else {
         format!("{shown}, and {more} more")
@@ -484,17 +486,35 @@ pub fn calls_not_checked(active: Option<&str>, names: &[String]) -> (String, Str
     match active {
         Some(version) => (
             format!("{calls} not checked: Stripe API {version} spec not found"),
-            format!(
-                "Not compared with Stripe API {version}: {listed}. Run `gitgo bump --list-specs` \
-                 to see where to download the spec, then pass `--specs DIR`."
-            ),
+            if listed.is_empty() {
+                format!(
+                    "Not compared with Stripe API {version}. Run `gitgo bump --list-specs` \
+                     to see where to download the spec, then pass `--specs DIR`."
+                )
+            } else {
+                format!(
+                    "Not compared with Stripe API {version}: {listed}. Run `gitgo bump --list-specs` \
+                     to see where to download the spec, then pass `--specs DIR`."
+                )
+            },
         ),
         None => (
             format!("{calls} not checked: Stripe API version unknown"),
-            format!(
-                "No pinned API version or installed Stripe SDK was found for {listed}, so the \
-                 calls were not compared. Pin the version in code or install the SDK."
-            ),
+            if listed.is_empty() {
+                "No pinned API version or installed Stripe SDK was found, so no calls were \
+                 compared. Pin the version in code or install the SDK."
+                    .to_owned()
+            } else {
+                let pronoun = if count == 1 {
+                    "the call was"
+                } else {
+                    "the calls were"
+                };
+                format!(
+                    "No pinned API version or installed Stripe SDK was found for {listed}, so \
+                     {pronoun} not compared. Pin the version in code or install the SDK."
+                )
+            },
         ),
     }
 }

@@ -461,6 +461,7 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
             if let Some(days) = stale_days {
                 policy.stale_days = (*days > 0).then_some(*days);
             }
+            let summary_json = json && *summary;
             let m = map::build(
                 &repo,
                 &policy,
@@ -468,7 +469,7 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
                     pairs: !no_pairs,
                     budget: Duration::from_secs(*budget),
                     only: only.iter().map(|n| short_name(n).to_owned()).collect(),
-                    compute_hunks: !*summary,
+                    compute_hunks: !summary_json,
                 },
             )?;
             if json {
@@ -493,14 +494,13 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
                     }
                 }
                 if *summary && let Some(rows) = v["dirty_worktrees"].as_array_mut() {
-                    for row in rows {
+                    for (dw, row) in m.dirty_worktrees.iter().zip(rows) {
                         if let Some(obj) = row.as_object_mut() {
-                            let file_count = obj
-                                .get("files")
-                                .and_then(serde_json::Value::as_array)
-                                .map_or(0, Vec::len);
                             obj.remove("files");
-                            obj.insert("file_count".to_owned(), serde_json::json!(file_count));
+                            obj.insert(
+                                "file_count".to_owned(),
+                                serde_json::json!(dw.total_dirty_files),
+                            );
                         }
                     }
                 }
@@ -509,6 +509,27 @@ fn dispatch(args: &MergeArgs) -> Result<ExitCode, Error> {
                         if let Some(obj) = row.as_object_mut() {
                             obj.remove("dirty_files");
                         }
+                    }
+                }
+                if *summary {
+                    const SUMMARY_OVERLAP_CAP: usize = 50;
+                    let total_overlaps = m.dirty_overlaps.len();
+                    let truncated = total_overlaps > SUMMARY_OVERLAP_CAP;
+                    if let Some(rows) = v["dirty_overlaps"].as_array_mut()
+                        && truncated
+                    {
+                        rows.truncate(SUMMARY_OVERLAP_CAP);
+                    }
+                    if let Some(root_obj) = v.as_object_mut() {
+                        root_obj.insert(
+                            "dirty_overlaps_total".to_owned(),
+                            serde_json::json!(total_overlaps),
+                        );
+                        root_obj.insert(
+                            "dirty_overlaps_truncated".to_owned(),
+                            serde_json::json!(truncated),
+                        );
+                        root_obj.insert("hunks_computed".to_owned(), serde_json::json!(false));
                     }
                 }
                 print_json(&v)?;

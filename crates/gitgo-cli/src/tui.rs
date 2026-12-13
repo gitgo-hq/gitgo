@@ -209,6 +209,10 @@ enum Key {
     Other,
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "interactive terminal event loop with throttled resize polling, scroll clamping, and non-TTY fallback"
+)]
 pub(crate) fn run(args: &UiArgs) -> Result<ExitCode, CliError> {
     let root = canonical_dir(&args.path)?;
     let use_color = !args.no_color && std::env::var_os("NO_COLOR").is_none();
@@ -226,37 +230,49 @@ pub(crate) fn run(args: &UiArgs) -> Result<ExitCode, CliError> {
         let palette = Palette {
             color: use_color && io::stdout().is_terminal(),
         };
-        let width = args.width.clamp(64, 220);
-        let frame = render_frame(&data, &state, width, 36, palette, false);
+        let width = args.width.clamp(40, 220);
+        let (frame, _) = render_frame(&data, &state, width, 36, palette, false);
         write_stdout(&frame)?;
         return Ok(exit_ok());
     }
 
     let palette = Palette { color: use_color };
     let Ok(_guard) = TerminalGuard::enter() else {
-        // Fallback cleanly if raw mode (`stty`) is unavailable (e.g. Windows or restricted PTY).
-        let frame = render_frame(&data, &state, args.width.clamp(64, 220), 36, palette, false);
+        // Fallback cleanly if cbreak mode (`stty`) is unavailable (e.g. Windows or restricted PTY).
+        let (frame, _) = render_frame(&data, &state, args.width.clamp(40, 220), 36, palette, false);
         write_stdout(&frame)?;
         return Ok(exit_ok());
     };
 
     let mut stdin = io::stdin().lock();
-    let mut last_size = (0usize, 0usize);
+    let mut last_size = terminal_size().unwrap_or((args.width.clamp(40, 220), 32));
+    let mut last_size_check = Instant::now();
+    let mut last_max_scroll = 0usize;
+    let mut fast_eof_count = 0u8;
     let mut dirty = true;
     loop {
-        let size = terminal_size().unwrap_or((args.width.clamp(64, 220), 32));
-        if dirty || size != last_size {
-            let (cols, rows) = size;
-            let frame = render_frame(&data, &state, cols, rows, palette, true);
+        if dirty || last_size_check.elapsed() >= Duration::from_millis(500) {
+            let size = terminal_size().unwrap_or((args.width.clamp(40, 220), 32));
+            last_size_check = Instant::now();
+            if size != last_size {
+                last_size = size;
+                dirty = true;
+            }
+        }
+        if dirty {
+            let (cols, rows) = last_size;
+            let (frame, max_scroll) = render_frame(&data, &state, cols, rows, palette, true);
+            last_max_scroll = max_scroll;
+            state.scroll = state.scroll.min(max_scroll);
             let mut stdout = io::stdout().lock();
-            let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
-            let _ = stdout.flush();
+            if write!(stdout, "\x1b[H\x1b[2J{frame}").is_err() || stdout.flush().is_err() {
+                break;
+            }
             drop(stdout);
-            last_size = size;
             dirty = false;
         }
 
-        match read_key(&mut stdin) {
+        match read_key(&mut stdin, &mut fast_eof_count) {
             Key::Quit => break,
             Key::Tick | Key::Other => {}
             Key::TabNext => {
@@ -275,24 +291,38 @@ pub(crate) fn run(args: &UiArgs) -> Result<ExitCode, CliError> {
                 dirty = true;
             }
             Key::Down => {
-                state.scroll = state.scroll.saturating_add(1);
-                dirty = true;
+                let next = state.scroll.saturating_add(1).min(last_max_scroll);
+                if next != state.scroll {
+                    state.scroll = next;
+                    dirty = true;
+                }
             }
             Key::Up => {
-                state.scroll = state.scroll.saturating_sub(1);
-                dirty = true;
+                let next = state.scroll.saturating_sub(1);
+                if next != state.scroll {
+                    state.scroll = next;
+                    dirty = true;
+                }
             }
             Key::PageDown => {
-                state.scroll = state.scroll.saturating_add(10);
-                dirty = true;
+                let next = state.scroll.saturating_add(10).min(last_max_scroll);
+                if next != state.scroll {
+                    state.scroll = next;
+                    dirty = true;
+                }
             }
             Key::PageUp => {
-                state.scroll = state.scroll.saturating_sub(10);
-                dirty = true;
+                let next = state.scroll.saturating_sub(10);
+                if next != state.scroll {
+                    state.scroll = next;
+                    dirty = true;
+                }
             }
             Key::Home => {
-                state.scroll = 0;
-                dirty = true;
+                if state.scroll != 0 {
+                    state.scroll = 0;
+                    dirty = true;
+                }
             }
             Key::Help => {
                 state.show_help = !state.show_help;
@@ -351,33 +381,45 @@ fn collect_dashboard(root: &Path, full_scan: bool) -> DashboardData {
             let (git_version, git_ok) = check_git_version();
             let mut branch = None;
             let mut snapshots = 0usize;
-            let mut config_loaded = false;
+            let mut config_loaded = RepoConfig::load(root).ok().flatten().is_some();
             let mut branch_map = None;
             let mut map_error = None;
 
-            match Repo::open_read_only(root) {
+            match Repo::open(root) {
                 Ok(repo) => {
                     branch = repo
                         .run(&["symbolic-ref", "--quiet", "--short", "HEAD"])
                         .ok()
                         .filter(gitgo_merge::git::Output::success)
-                        .map(|o| o.text());
+                        .map(|o| o.text())
+                        .or_else(|| {
+                            repo.run(&["rev-parse", "--short", "--verify", "HEAD"])
+                                .ok()
+                                .filter(gitgo_merge::git::Output::success)
+                                .map(|o| format!("detached@{}", o.text()))
+                        });
                     snapshots = snapshot::list(&repo).map_or(0, |l| l.len());
                     let repo_cfg = RepoConfig::load(repo.dir()).ok().flatten();
-                    config_loaded = repo_cfg.is_some();
+                    config_loaded = config_loaded || repo_cfg.is_some();
                     let mut policy = Policy::default();
                     if let Some(cfg) = repo_cfg {
                         policy.target = cfg.merge.target;
                         policy.stale_days = cfg.merge.stale_days;
                         policy.exclude_prefixes = cfg.merge.exclude_prefixes;
                     }
-                    // If configured target doesn't exist yet, fall back to current branch.
-                    if let Some(ref cur) = branch
-                        && repo
-                            .branches()
-                            .is_ok_and(|bs| !bs.iter().any(|b| b.name == policy.target))
+                    // If configured target doesn't exist yet, fall back to current
+                    // branch (when attached) or the first local branch.
+                    if let Ok(bs) = repo.branches()
+                        && !bs.iter().any(|b| b.name == policy.target)
                     {
-                        policy.target.clone_from(cur);
+                        if let Some(ref cur) = branch
+                            && !cur.starts_with("detached@")
+                            && bs.iter().any(|b| b.name == *cur)
+                        {
+                            policy.target.clone_from(cur);
+                        } else if let Some(first) = bs.first() {
+                            policy.target.clone_from(&first.name);
+                        }
                     }
                     match map::build(
                         &repo,
@@ -491,8 +533,8 @@ fn render_frame(
     rows: usize,
     p: Palette,
     interactive: bool,
-) -> String {
-    let w = cols.clamp(64, 220);
+) -> (String, usize) {
+    let w = cols.clamp(40, 220);
     let inner = w - 2;
     let mut out = String::with_capacity(4096);
 
@@ -516,9 +558,10 @@ fn render_frame(
         branch_label,
     );
     let title_right = format!("{} ms ", data.elapsed_ms);
-    let left_max = inner.saturating_sub(title_right.chars().count() + 1);
+    let right_w = visible_width(&title_right);
+    let left_max = inner.saturating_sub(right_w + 1);
     let left_fit = truncate_chars(&title_left, left_max);
-    let gap = inner.saturating_sub(left_fit.chars().count() + title_right.chars().count());
+    let gap = inner.saturating_sub(visible_width(&left_fit) + right_w);
     let _ = writeln!(
         out,
         "{}│{}{}{}{}{}{}{}{}{}│{}",
@@ -567,9 +610,11 @@ fn render_frame(
         UiTab::Auth => render_auth(data, inner, p),
     };
 
-    let footer_rows = if state.show_help { 4 } else { 2 };
+    // Frame chrome rows: 4 header (top, title, tabs, divider) + footer divider (1)
+    // + footer lines (1 or 3) + bottom border (1) = 7 (or 9 with help).
+    let chrome_rows = if state.show_help { 9 } else { 7 };
     let body_budget = if interactive {
-        rows.saturating_sub(5 + footer_rows).max(8)
+        rows.saturating_sub(chrome_rows).max(4)
     } else {
         body_lines.len().clamp(10, 48)
     };
@@ -596,6 +641,11 @@ fn render_frame(
     let footer = if interactive {
         format!(
             " [1-5/Tab] Switch  [j/k/↑↓] Scroll  [r] Refresh  [?] Help  [q] Quit   ({scroll_info})"
+        )
+    } else if body_lines.len() > body_budget {
+        format!(
+            " Snapshot ({}, {scroll_info}) • Interactive: `gitgo ui` • --tab overview|security|merge|apis|auth",
+            state.tab.title()
         )
     } else {
         format!(
@@ -631,8 +681,14 @@ fn render_frame(
             p,
         );
     }
-    let _ = writeln!(out, "{}└{}┘{}", p.cyan(), "─".repeat(inner), p.reset());
-    out
+    if interactive {
+        // Omit trailing newline on the final row so the terminal does not
+        // scroll row 1 (`┌──┐`) off the top of an exact-height viewport.
+        let _ = write!(out, "{}└{}┘{}", p.cyan(), "─".repeat(inner), p.reset());
+    } else {
+        let _ = writeln!(out, "{}└{}┘{}", p.cyan(), "─".repeat(inner), p.reset());
+    }
+    (out, max_scroll)
 }
 
 #[allow(
@@ -1002,7 +1058,12 @@ fn render_merge(data: &DashboardData, inner: usize, p: Palette) -> Vec<String> {
             .as_deref()
             .map_or_else(|| "(detached)".to_owned(), |b| clean(b).into_owned());
         let state = if let Some(ref err) = wt.error {
-            format!("{}error: {}{}", p.red(), clean(err), p.reset())
+            format!(
+                "{}error: {}{}",
+                p.red(),
+                truncate_chars(&clean(err), 17),
+                p.reset()
+            )
         } else if wt.total_dirty_files > 0 {
             format!(
                 "{}{} dirty{} (S:{} M:{} U:{})",
@@ -1018,8 +1079,8 @@ fn render_merge(data: &DashboardData, inner: usize, p: Palette) -> Vec<String> {
         };
         let path_fit = truncate_chars(&clean(&wt.path), inner.saturating_sub(52));
         lines.push(format!(
-            "   {:<24} {} {}",
-            truncate_chars(&label, 24),
+            "   {} {} {}",
+            pad_visible(&truncate_chars(&label, 24), 24),
             pad_visible(&state, 24),
             path_fit
         ));
@@ -1247,21 +1308,79 @@ fn write_boxed_line(out: &mut String, content: &str, inner: usize, p: Palette) {
     );
 }
 
+/// Approximate terminal cell width of a Unicode scalar value without external
+/// crates: 0 for combining/zero-width marks, 2 for East Asian Wide/Fullwidth
+/// and Emoji blocks, 1 otherwise.
+const fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp < 0x20 || (cp >= 0x7f && cp < 0xa0) {
+        return 0;
+    }
+    // Combining marks, variation selectors, zero-width joiners/spaces.
+    if matches!(
+        cp,
+        0x0300..=0x036f
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x200b..=0x200f
+            | 0x2060..=0x206f
+            | 0x20d0..=0x20ff
+            | 0xfe00..=0xfe0f
+            | 0xfe20..=0xfe2f
+            | 0xfeff
+            | 0xe0100..=0xe01ef
+    ) {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth and common Emoji ranges.
+    if matches!(
+        cp,
+        0x1100..=0x115f
+            | 0x231a..=0x231b
+            | 0x2329..=0x232a
+            | 0x23e9..=0x23f3
+            | 0x23f8..=0x23fa
+            | 0x25fd..=0x25fe
+            | 0x2600..=0x27bf
+            | 0x2b50
+            | 0x2b55
+            | 0x2e80..=0x303e
+            | 0x3040..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe10..=0xfe19
+            | 0xfe30..=0xfe6f
+            | 0xff01..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1faff
+            | 0x20000..=0x3fffd
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn is_csi_final(ch: char) -> bool {
+    ('@'..='~').contains(&ch)
+}
+
 fn visible_width(s: &str) -> usize {
     let mut width = 0usize;
-    let mut in_esc = false;
-    for ch in s.chars() {
-        if in_esc {
-            if ch == 'm' {
-                in_esc = false;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(next) = chars.next()
+                && next == '['
+            {
+                for c in chars.by_ref() {
+                    if is_csi_final(c) {
+                        break;
+                    }
+                }
             }
             continue;
         }
-        if ch == '\x1b' {
-            in_esc = true;
-            continue;
-        }
-        width += 1;
+        width += char_display_width(ch);
     }
     width
 }
@@ -1275,56 +1394,87 @@ fn pad_visible(s: &str, width: usize) -> String {
     }
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn truncate_chars(s: &str, max_cells: usize) -> String {
+    if max_cells == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
+    if visible_width(s) <= max_cells {
         return s.to_owned();
     }
-    if max_chars == 1 {
+    if max_cells == 1 {
         return "…".to_owned();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let limit = max_cells - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
     out.push('…');
     out
 }
 
 fn truncate_ansi(s: &str, max_visible: usize) -> String {
+    if max_visible == 0 {
+        return String::new();
+    }
+    let limit = max_visible.saturating_sub(1);
     let mut out = String::with_capacity(s.len());
     let mut vis = 0usize;
-    let mut in_esc = false;
-    for ch in s.chars() {
-        if in_esc {
-            out.push(ch);
-            if ch == 'm' {
-                in_esc = false;
-            }
-            continue;
-        }
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            in_esc = true;
             out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
+                if next == '[' {
+                    for c in chars.by_ref() {
+                        out.push(c);
+                        if is_csi_final(c) {
+                            break;
+                        }
+                    }
+                }
+            }
             continue;
         }
-        if vis + 1 >= max_visible {
-            if max_visible > 0 {
-                out.push('…');
-            }
+        let w = char_display_width(ch);
+        if vis + w > limit {
+            out.push('…');
             break;
         }
         out.push(ch);
-        vis += 1;
+        vis += w;
     }
     out
 }
 
-fn read_key(stdin: &mut impl Read) -> Key {
+fn read_key(stdin: &mut impl Read, fast_eof_count: &mut u8) -> Key {
     let mut first = [0u8; 1];
+    let started = Instant::now();
     match stdin.read(&mut first) {
-        Ok(0) => Key::Tick,
-        Ok(_) => decode_key_bytes(first[0], stdin),
+        Ok(0) => {
+            // With `stty min 0 time 2` (200ms timeout), a genuine timeout waits
+            // ~200ms, while a closed PTY / SSH EOF returns Ok(0) immediately.
+            if started.elapsed() < Duration::from_millis(25) {
+                *fast_eof_count = fast_eof_count.saturating_add(1);
+                if *fast_eof_count >= 3 {
+                    return Key::Quit;
+                }
+            } else {
+                *fast_eof_count = 0;
+            }
+            Key::Tick
+        }
+        Ok(_) => {
+            *fast_eof_count = 0;
+            decode_key_bytes(first[0], stdin)
+        }
         Err(_) => Key::Quit,
     }
 }
@@ -1345,32 +1495,52 @@ fn decode_key_bytes(b: u8, rest: &mut impl Read) -> Key {
         b'r' | b'R' => Key::Refresh,
         b'?' => Key::Help,
         0x1b => {
-            let mut seq = [0u8; 2];
-            if rest.read(&mut seq[0..1]).ok() != Some(1) {
+            let mut next = [0u8; 1];
+            if rest.read(&mut next).ok() != Some(1) {
                 return Key::Quit;
             }
-            if seq[0] != b'[' {
-                return Key::Quit;
-            }
-            if rest.read(&mut seq[1..2]).ok() != Some(1) {
-                return Key::Other;
-            }
-            match seq[1] {
-                b'A' => Key::Up,
-                b'B' => Key::Down,
-                b'C' => Key::TabNext,
-                b'D' | b'Z' => Key::TabPrev,
-                b'H' => Key::Home,
-                b'5' => {
-                    let mut tilde = [0u8; 1];
-                    let _ = rest.read(&mut tilde);
-                    Key::PageUp
+            match next[0] {
+                b'O' => {
+                    // SS3 sequences (`Home`, `End`, application-mode arrows, F1-F4).
+                    let mut final_b = [0u8; 1];
+                    if rest.read(&mut final_b).ok() != Some(1) {
+                        return Key::Other;
+                    }
+                    match final_b[0] {
+                        b'A' => Key::Up,
+                        b'B' => Key::Down,
+                        b'C' => Key::TabNext,
+                        b'D' => Key::TabPrev,
+                        b'H' => Key::Home,
+                        _ => Key::Other,
+                    }
                 }
-                b'6' => {
-                    let mut tilde = [0u8; 1];
-                    let _ = rest.read(&mut tilde);
-                    Key::PageDown
+                b'[' => {
+                    // Drain full CSI sequence (`0x20..=0x3f` params until `0x40..=0x7e` final byte)
+                    // so multi-byte sequences (e.g. `\x1b[1;5A`, `\x1b[15~`) never leak digits as hotkeys.
+                    let mut seq = Vec::with_capacity(8);
+                    for _ in 0..16 {
+                        let mut byte = [0u8; 1];
+                        if rest.read(&mut byte).ok() != Some(1) {
+                            break;
+                        }
+                        seq.push(byte[0]);
+                        if (0x40..=0x7e).contains(&byte[0]) {
+                            break;
+                        }
+                    }
+                    match seq.as_slice() {
+                        [b'A'] => Key::Up,
+                        [b'B'] => Key::Down,
+                        [b'C'] => Key::TabNext,
+                        [b'D' | b'Z'] => Key::TabPrev,
+                        [b'H'] | [b'1' | b'7', b'~'] => Key::Home,
+                        [b'5', b'~'] => Key::PageUp,
+                        [b'6', b'~'] => Key::PageDown,
+                        _ => Key::Other,
+                    }
                 }
+                // `Alt+<char>` or other ESC prefix: never accidentally quit.
                 _ => Key::Other,
             }
         }
@@ -1392,6 +1562,9 @@ fn terminal_size() -> Option<(usize, usize)> {
     let mut parts = text.split_whitespace();
     let rows: usize = parts.next()?.parse().ok()?;
     let cols: usize = parts.next()?.parse().ok()?;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
     Some((cols, rows))
 }
 
@@ -1410,15 +1583,25 @@ impl TerminalGuard {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty());
+        // Use cbreak (`-icanon -echo`) rather than `raw` so kernel `opost`/`onlcr`
+        // (preventing stair-stepping) and `isig` (`Ctrl-C` signal delivery) remain intact.
         let ok = Command::new("stty")
-            .args(["raw", "-echo", "min", "0", "time", "1"])
+            .args(["-icanon", "-echo", "min", "0", "time", "2"])
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            return Err(io::Error::other("stty raw -echo failed"));
+            if let Some(ref prev) = saved {
+                let _ = Command::new("stty")
+                    .arg(prev)
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            return Err(io::Error::other("stty -icanon -echo failed"));
         }
         let mut stdout = io::stdout().lock();
         let _ = write!(stdout, "\x1b[?1049h\x1b[?25l");
@@ -1486,10 +1669,11 @@ mod tests {
 
     #[test]
     fn renders_all_tabs_cleanly_without_ansi_when_no_color() {
-        let data = sample_data();
+        let mut data = sample_data();
+        data.branch = Some("feat/🚀-日本語\x1b[31m-evil".to_owned());
         for color in [false, true] {
             let palette = Palette { color };
-            for width in [64usize, 80, 100, 140] {
+            for width in [44usize, 64, 80, 100, 140] {
                 for tab in UiTab::ALL {
                     let state = UiState {
                         tab,
@@ -1497,7 +1681,7 @@ mod tests {
                         show_help: true,
                         full_scan: false,
                     };
-                    let frame = render_frame(&data, &state, width, 30, palette, false);
+                    let (frame, _) = render_frame(&data, &state, width, 30, palette, false);
                     assert!(frame.contains("GitGo v"), "missing header on {tab:?}");
                     if !color {
                         assert!(
@@ -1519,6 +1703,26 @@ mod tests {
     }
 
     #[test]
+    fn interactive_frame_matches_exact_viewport_rows_without_trailing_newline() {
+        let data = sample_data();
+        let palette = Palette { color: true };
+        for show_help in [false, true] {
+            let state = UiState {
+                tab: UiTab::Overview,
+                scroll: 0,
+                show_help,
+                full_scan: false,
+            };
+            let (frame, _) = render_frame(&data, &state, 90, 24, palette, true);
+            assert!(
+                !frame.ends_with('\n'),
+                "interactive frame must omit final newline so row 1 does not scroll off-screen"
+            );
+            assert_eq!(frame.lines().count(), 24);
+        }
+    }
+
+    #[test]
     fn pad_visible_ignores_ansi_sequences() {
         let colored = "\x1b[32m✓ registered\x1b[0m";
         let padded = pad_visible(colored, 20);
@@ -1527,7 +1731,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_navigation_and_escape_keys() {
+    fn decodes_navigation_ss3_modified_csi_and_eof_safely() {
         let mut empty = io::Cursor::new(Vec::<u8>::new());
         assert_eq!(decode_key_bytes(b'q', &mut empty), Key::Quit);
         assert_eq!(
@@ -1537,17 +1741,49 @@ mod tests {
         assert_eq!(decode_key_bytes(b'\t', &mut empty), Key::TabNext);
         assert_eq!(decode_key_bytes(b'r', &mut empty), Key::Refresh);
 
+        // Standalone Esc quits, whereas Alt+x and SS3 Home/arrows must NOT quit.
+        let mut bare_esc = io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(decode_key_bytes(0x1b, &mut bare_esc), Key::Quit);
+        let mut alt_x = io::Cursor::new(b"x".to_vec());
+        assert_eq!(decode_key_bytes(0x1b, &mut alt_x), Key::Other);
+        let mut ss3_home = io::Cursor::new(b"OH".to_vec());
+        assert_eq!(decode_key_bytes(0x1b, &mut ss3_home), Key::Home);
+        let mut ss3_up = io::Cursor::new(b"OA".to_vec());
+        assert_eq!(decode_key_bytes(0x1b, &mut ss3_up), Key::Up);
+
+        // Standard CSI arrows & Shift-Tab
         let mut up = io::Cursor::new(b"[A".to_vec());
         assert_eq!(decode_key_bytes(0x1b, &mut up), Key::Up);
         let mut down = io::Cursor::new(b"[B".to_vec());
         assert_eq!(decode_key_bytes(0x1b, &mut down), Key::Down);
         let mut shift_tab = io::Cursor::new(b"[Z".to_vec());
         assert_eq!(decode_key_bytes(0x1b, &mut shift_tab), Key::TabPrev);
+
+        // Multi-byte modified CSI (`\x1b[1;5A` followed by `q`): must drain `;5A`
+        // completely without leaking `5` as SelectTab(Auth)!
+        let mut mod_csi = io::Cursor::new(b"[1;5Aq".to_vec());
+        assert_eq!(decode_key_bytes(0x1b, &mut mod_csi), Key::Other);
+        let mut next = [0u8; 1];
+        assert_eq!(mod_csi.read(&mut next).unwrap(), 1);
+        assert_eq!(next[0], b'q');
+
+        // Repeated immediate 0-byte reads (closed PTY / EOF) must terminate with Key::Quit.
+        let mut eof_stream = io::Cursor::new(Vec::<u8>::new());
+        let mut fast_eof = 0u8;
+        assert_eq!(read_key(&mut eof_stream, &mut fast_eof), Key::Tick);
+        assert_eq!(read_key(&mut eof_stream, &mut fast_eof), Key::Tick);
+        assert_eq!(read_key(&mut eof_stream, &mut fast_eof), Key::Quit);
     }
 
     #[test]
-    fn truncate_chars_handles_multibyte_safely() {
+    fn truncate_chars_handles_multibyte_and_wide_chars_safely() {
         assert_eq!(truncate_chars("héllo 🌍 world", 6), "héllo…");
+        let trunc_10 = truncate_chars("feat/🚀-日本語", 10);
+        assert_eq!(trunc_10, "feat/🚀-…");
+        assert!(visible_width(&trunc_10) <= 10);
+        let trunc_11 = truncate_chars("feat/🚀-日本語", 11);
+        assert_eq!(trunc_11, "feat/🚀-日…");
+        assert_eq!(visible_width(&trunc_11), 11);
         assert_eq!(truncate_chars("short", 10), "short");
     }
 }

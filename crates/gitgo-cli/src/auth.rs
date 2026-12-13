@@ -70,8 +70,10 @@ enum AuthCommand {
     #[command(after_help = LOGIN_AFTER_HELP)]
     Login {
         /// GitGo API origin (`https://...` or `http://localhost:...` for local dev).
-        #[arg(long, default_value = DEFAULT_API_URL, env = "GITGO_API_URL")]
-        url: String,
+        /// Defaults to `GITGO_API_URL` or `https://gitgo.dev` (for `--from-agent`,
+        /// uses that agent config's own server and refuses cross-server forwarding).
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
         /// Read the API key from stdin (for scripts, password managers, and CI).
         #[arg(long, conflicts_with = "from_agent")]
         api_key_stdin: bool,
@@ -124,7 +126,7 @@ pub(crate) fn run(args: &AuthArgs) -> Result<ExitCode, CliError> {
             json,
             no_verify,
         } => login(&LoginOptions {
-            raw_url: url,
+            explicit_url: url.as_deref(),
             api_key_stdin: *api_key_stdin,
             from_agent: *from_agent,
             storage: *storage,
@@ -151,7 +153,7 @@ pub(crate) fn run(args: &AuthArgs) -> Result<ExitCode, CliError> {
     reason = "independent CLI flags for login mode, headless, json, and verification"
 )]
 struct LoginOptions<'a> {
-    raw_url: &'a str,
+    explicit_url: Option<&'a str>,
     api_key_stdin: bool,
     from_agent: bool,
     storage: StorageArg,
@@ -162,6 +164,40 @@ struct LoginOptions<'a> {
 
 fn developers_url(api_url: &str) -> String {
     format!("{}/dashboard/developers", api_url.trim_end_matches('/'))
+}
+
+/// Resolves the validated API URL when importing an agent MCP key.
+/// Never reads ambient `GITGO_API_URL` (so an untrusted `.envrc` cannot redirect
+/// a trusted agent key), and refuses an explicit `--url` pointing at a different
+/// server than the agent config owns.
+fn resolve_agent_import_url(
+    explicit_cli_url: Option<&str>,
+    agent_source: &str,
+    agent_url: Option<&str>,
+) -> Result<String, String> {
+    let target = validate_api_url(agent_url.unwrap_or(DEFAULT_API_URL))?;
+    if let Some(raw_cli) = explicit_cli_url {
+        let cli_url = validate_api_url(raw_cli)?;
+        if !same_server(&cli_url, &target) {
+            return Err(format!(
+                "refusing to send {agent_source}'s API key to {cli_url}: that key belongs to {target}. Pass a key for {cli_url} via `--api-key-stdin` or interactive prompt instead."
+            ));
+        }
+        return Ok(cli_url);
+    }
+    Ok(target)
+}
+
+fn resolve_non_agent_url(explicit_cli_url: Option<&str>) -> Result<String, String> {
+    if let Some(raw) = explicit_cli_url {
+        return validate_api_url(raw);
+    }
+    if let Ok(env_url) = std::env::var("GITGO_API_URL")
+        && !env_url.trim().is_empty()
+    {
+        return validate_api_url(&env_url);
+    }
+    validate_api_url(DEFAULT_API_URL)
 }
 
 fn first_valid_agent_key() -> Option<McpClientKey> {
@@ -178,7 +214,6 @@ fn first_valid_agent_key() -> Option<McpClientKey> {
     reason = "handles stdin, --from-agent, env, and interactive/headless terminal login paths"
 )]
 fn login(opts: &LoginOptions<'_>) -> Result<ExitCode, CliError> {
-    let mut url = validate_api_url(opts.raw_url).map_err(CliError::Model)?;
     let headless_mode = opts.headless || is_headless_env();
     let effective_storage = match opts.storage {
         StorageArg::Auto if headless_mode => CredStorage::File,
@@ -186,33 +221,43 @@ fn login(opts: &LoginOptions<'_>) -> Result<ExitCode, CliError> {
     };
 
     let mut imported_from: Option<&'static str> = None;
-    let (raw_key, key_source) = if opts.api_key_stdin {
+    let (url, raw_key, key_source) = if opts.api_key_stdin {
+        let url = resolve_non_agent_url(opts.explicit_url).map_err(CliError::Model)?;
         let mut buf = String::new();
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| CliError::Model(format!("cannot read API key from stdin: {e}")))?;
-        (buf, CredSource::Input)
+        (url, buf, CredSource::Input)
     } else if opts.from_agent {
+        let fallback_url = resolve_non_agent_url(opts.explicit_url).map_err(CliError::Model)?;
         let agent = first_valid_agent_key().ok_or_else(|| {
             CliError::Model(format!(
                 "no GitGo API key found in Claude Code, Codex, Cursor, Windsurf, or Gemini CLI MCP config; create one at {} and run `gitgo auth login`",
-                developers_url(&url)
+                developers_url(&fallback_url)
             ))
         })?;
-        if same_server(&url, DEFAULT_API_URL)
-            && let Some(agent_url) = agent.api_url.clone()
-        {
-            url = agent_url;
-        }
+        let url =
+            resolve_agent_import_url(opts.explicit_url, agent.source, agent.api_url.as_deref())
+                .map_err(CliError::Model)?;
         imported_from = Some(agent.source);
-        (agent.api_key, CredSource::AgentConfig)
+        (url, agent.api_key, CredSource::AgentConfig)
     } else if let Ok(env_key) = std::env::var("GITGO_API_KEY")
         && !env_key.trim().is_empty()
         && !is_key_placeholder(&env_key)
     {
-        (env_key, CredSource::Env)
+        let url = resolve_non_agent_url(opts.explicit_url).map_err(CliError::Model)?;
+        (url, env_key, CredSource::Env)
     } else if io::stdin().is_terminal() {
-        let detected_agent = first_valid_agent_key();
+        let url = resolve_non_agent_url(opts.explicit_url).map_err(CliError::Model)?;
+        // Only offer Enter-to-reuse when the detected agent key belongs to the
+        // same server (or no explicit `--url` was passed and ambient env didn't
+        // redirect elsewhere), preventing cross-server key forwarding.
+        let detected_agent = first_valid_agent_key().filter(|a| {
+            let agent_target = a.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
+            opts.explicit_url.is_none_or(|raw| {
+                validate_api_url(raw).is_ok_and(|u| same_server(&u, agent_target))
+            })
+        });
         let dev_url = developers_url(&url);
         if headless_mode {
             eprintln!("Headless terminal login (no browser required):");
@@ -222,10 +267,12 @@ fn login(opts: &LoginOptions<'_>) -> Result<ExitCode, CliError> {
             eprintln!("Create or copy an API key at: {dev_url}");
         }
         if let Some(ref agent) = detected_agent {
+            let agent_origin = agent.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
             eprint!(
-                "Found existing key in {} ({}). Press Enter to reuse it, or paste a new key: ",
+                "Found existing key in {} ({}) for {}. Press Enter to reuse it, or paste a new key: ",
                 agent.source,
-                mask_key(&agent.api_key)
+                mask_key(&agent.api_key),
+                crate::render::clean(agent_origin),
             );
         } else {
             eprint!("Paste your GitGo API key: ");
@@ -244,17 +291,16 @@ fn login(opts: &LoginOptions<'_>) -> Result<ExitCode, CliError> {
         if line.trim().is_empty()
             && let Some(agent) = detected_agent
         {
-            if same_server(&url, DEFAULT_API_URL)
-                && let Some(agent_url) = agent.api_url
-            {
-                url = agent_url;
-            }
+            let agent_url =
+                resolve_agent_import_url(opts.explicit_url, agent.source, agent.api_url.as_deref())
+                    .map_err(CliError::Model)?;
             imported_from = Some(agent.source);
-            (agent.api_key, CredSource::AgentConfig)
+            (agent_url, agent.api_key, CredSource::AgentConfig)
         } else {
-            (line, CredSource::Input)
+            (url, line, CredSource::Input)
         }
     } else {
+        let url = resolve_non_agent_url(opts.explicit_url).map_err(CliError::Model)?;
         let agent_tip = first_valid_agent_key().map_or_else(String::new, |a| {
             format!(
                 " (or run `gitgo auth login --from-agent` to import your {} key)",
@@ -2374,6 +2420,45 @@ mod tests {
         assert_eq!(
             gitgo_mcp::CredStorage::from(super::StorageArg::Keychain),
             gitgo_mcp::CredStorage::Keychain
+        );
+    }
+
+    #[test]
+    fn agent_import_url_never_redirects_to_different_server() {
+        assert_eq!(
+            super::resolve_agent_import_url(None, "Claude Code", None).unwrap(),
+            DEFAULT_API_URL
+        );
+        assert_eq!(
+            super::resolve_agent_import_url(None, "Claude Code", Some("https://staging.example"))
+                .unwrap(),
+            "https://staging.example"
+        );
+        assert_eq!(
+            super::resolve_agent_import_url(
+                Some("https://staging.example/"),
+                "Claude Code",
+                Some("https://staging.example")
+            )
+            .unwrap(),
+            "https://staging.example"
+        );
+        let err =
+            super::resolve_agent_import_url(Some("https://attacker.example"), "Claude Code", None)
+                .unwrap_err();
+        assert!(
+            err.contains("refusing to send Claude Code's API key"),
+            "{err}"
+        );
+        let err2 = super::resolve_agent_import_url(
+            Some(DEFAULT_API_URL),
+            "Claude Code",
+            Some("https://staging.example"),
+        )
+        .unwrap_err();
+        assert!(
+            err2.contains("belongs to https://staging.example"),
+            "{err2}"
         );
     }
 }

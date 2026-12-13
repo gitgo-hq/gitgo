@@ -720,7 +720,7 @@ fn strip_source_comments_into(
 ) {
     out.clear();
     let bytes = raw_line.as_bytes();
-    out.reserve(bytes.len().saturating_sub(out.capacity()));
+    out.reserve(bytes.len());
 
     if !*in_block_comment {
         let trimmed = raw_line.trim_start();

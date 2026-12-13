@@ -1,21 +1,15 @@
-//! Cases ported from the GraphQL engine the `GitGo` sentinel carried before
-//! `gitgo-graphql` replaced it (`src/graphql.rs`, `src/graphql/*.rs` and
-//! `tests/graphql.rs` there). Each test names the case it comes from. Cases
-//! that only exercised sentinel plumbing (HTTP polling, conditional GET, the
-//! store, worker dispatch) are not here; the parts of mixed cases that pin
-//! engine behaviour are.
+//! Regression suite covering Shopify Admin GraphQL schema evolution and
+//! semantic diff classification across real-world schema versions.
 //!
-//! Where the two engines model a change differently, these tests assert what
-//! a user upgrading an API version needs:
+//! Where schema changes affect API consumers upgrading versions, these tests
+//! assert the exact rules, severities, and coordinates:
 //!
 //! * Addressing: every change sits on `POST /graphql` with its owning type as
 //!   `schema` and `operation_id`, and the field path `$.field` or
-//!   `$.field.argument`. [`coordinate`] rebuilds the sentinel's schema
-//!   coordinate (`Order.lineItems(first:)`) from that, so the old tables still
-//!   read the same.
+//!   `$.field.argument`. [`coordinate`] formats schema coordinates
+//!   (`Order.lineItems(first:)`) consistently for assertion tables.
 //! * Rule ids follow `gitgo-graphql`'s naming (property kinds for arguments,
-//!   `response-`/`request-` scopes on enum values and union members) where it
-//!   means the same thing as the sentinel's.
+//!   `response-`/`request-` scopes on enum values and union members).
 //! * A deprecation is `Risky`, not `Info`: `gitgo_core::Severity::Risky` lists
 //!   deprecations, the `OpenAPI` engine scores them `Risky`, and the fixtures
 //!   show why (`Order.totalPrice`, deprecated in 2025-07, is gone in 2025-10).
@@ -23,7 +17,7 @@
 //!   has a default, but explicit `null` that was valid is now rejected: it is
 //!   `request-became-non-nullable` and breaking, not "became required".
 //! * A new object implementing an existing interface is a risky change to the
-//!   interface (`gitgo-graphql` reports it; the sentinel did not).
+//!   interface.
 //! * Built-in scalars are part of the model but not of the printed SDL.
 
 use std::collections::BTreeMap;

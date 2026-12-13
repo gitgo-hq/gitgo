@@ -568,13 +568,19 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
         } else {
             None
         };
-        let inv = inv_handle.and_then(|h| h.join().ok());
+        let inv = match inv_handle {
+            Some(h) => Some(
+                h.join()
+                    .map_err(|_| CliError::Model("inventory scanner worker panicked".into()))?,
+            ),
+            None => None,
+        };
         let conformance_res = conf_handle.map(|h| {
             h.join()
                 .unwrap_or_else(|_| Err(CliError::Model("API conformance worker panicked".into())))
         });
-        (sec_res, inv, conformance_res)
-    });
+        Ok::<_, CliError>((sec_res, inv, conformance_res))
+    })?;
 
     if let Some(res) = sec_res {
         let (n, mut sec_findings, sec_notes) = res?;
@@ -714,67 +720,101 @@ pub(crate) fn evaluate(args: &CheckArgs) -> Result<CheckReport, CliError> {
 }
 
 /// Detect external API vendors strictly from staged (`:0:<path>`) or committed
-/// (`HEAD:<path>`) blobs for scoped `--staged` / `--base` checks, avoiding both
-/// a full-repository directory walk and working-tree content leaks.
+/// (`HEAD:<path>`) regular-file blobs for scoped `--staged` / `--base` checks,
+/// avoiding both a full-repository directory walk and working-tree content leaks.
+#[allow(
+    clippy::too_many_lines,
+    reason = "filters git regular-file modes, prioritizes manifests/lockfiles up to 2 MiB, and strips Rust #[cfg(test)] on source samples"
+)]
 fn detect_scoped_vendors(
     root: &Path,
     toplevel: Option<&Path>,
     args: &CheckArgs,
     staged_only: Option<&HashSet<String>>,
 ) -> Vec<gitgo_inventory::DetectedVendor> {
+    const MAX_SCOPED_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_SCOPED_SOURCE_BYTES: u64 = 64 * 1024;
+
     let Some(top) = toplevel else {
         return Vec::new();
     };
     let sub = scope_prefix(root, top);
-    let (mut pairs, rev_prefix): (Vec<(String, String)>, &str) = if let Some(staged) = staged_only {
-        let items = staged
-            .iter()
-            .map(|rel| (rel.clone(), to_repo_rel(sub.as_deref(), rel)))
-            .collect();
-        (items, ":0")
+    let (entries, rev_prefix) = if args.staged {
+        let Ok(raw) = git_staged_changed_entries(top) else {
+            return Vec::new();
+        };
+        (raw, ":0")
     } else if let Some(base) = args.base.as_deref() {
         let mb = merge_base(top, base).unwrap_or_else(|| base.to_owned());
         let range = format!("{mb}..HEAD");
-        let items = git_range_changed_paths(top, &range)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(full, status)| {
-                if status == 'D' {
-                    return None;
-                }
-                let rel = sub
-                    .as_deref()
-                    .map_or_else(|| Some(full.clone()), |prefix| within_scope(&full, prefix))?;
-                Some((rel, full))
-            })
-            .collect();
-        (items, "HEAD")
+        let Ok(raw) = git_range_changed_entries(top, &range) else {
+            return Vec::new();
+        };
+        (raw, "HEAD")
     } else {
         return Vec::new();
     };
+
+    let mut pairs: Vec<(String, String)> = entries
+        .into_iter()
+        .filter_map(|(full, status, is_regular)| {
+            if status == 'D' || !is_regular {
+                return None;
+            }
+            let rel = sub
+                .as_deref()
+                .map_or_else(|| Some(full.clone()), |prefix| within_scope(&full, prefix))?;
+            if let Some(staged) = staged_only
+                && !staged.contains(&rel)
+            {
+                return None;
+            }
+            Some((rel, full))
+        })
+        .collect();
     if pairs.is_empty() {
         return Vec::new();
     }
     pairs.sort();
     pairs.dedup();
 
+    // Prioritize manifests & lockfiles ahead of source samples so large diffs
+    // never starve manifest/lockfile vendor detection behind 400 source files.
+    let mut manifest_pairs = Vec::new();
+    let mut source_pairs = Vec::new();
+    for (rel, full) in pairs {
+        let is_manifest_or_lock = lockfile_kind(&rel).is_some()
+            || matches!(
+                gitgo_inventory::basename(&rel),
+                "Cargo.toml"
+                    | "package.json"
+                    | "pyproject.toml"
+                    | "go.mod"
+                    | "composer.json"
+                    | "Gemfile"
+            );
+        if is_manifest_or_lock {
+            manifest_pairs.push((rel, full));
+        } else {
+            source_pairs.push((rel, full));
+        }
+    }
+
     let mut manifests = Vec::new();
     let mut packages = Vec::new();
     let mut source_samples: Vec<(String, String)> = Vec::new();
 
-    for (rel, full) in pairs.into_iter().take(400) {
+    for (rel, full) in manifest_pairs.into_iter().take(100) {
         let spec = format!("{rev_prefix}:{full}");
-        let Ok(Blob::Bytes(bytes)) = git_read_blob_bounded(top, &spec) else {
+        let Ok(Blob::Bytes(bytes)) = git_read_blob_limit(top, &spec, MAX_SCOPED_MANIFEST_BYTES)
+        else {
             continue;
         };
-        if bytes.is_empty() {
+        if bytes.is_empty() || bytes.contains(&0) {
             continue;
         }
-        let len = bytes.len();
         let text = decode_text_lossy(&bytes).text;
-        if len <= 2 * 1024 * 1024
-            && let Some(kind) = lockfile_kind(&rel)
-        {
+        if let Some(kind) = lockfile_kind(&rel) {
             if let Ok((pkgs, _)) = parse_lockfile_distinct(&rel, &text) {
                 packages.extend(pkgs);
             }
@@ -785,26 +825,30 @@ fn detect_scoped_vendors(
             }
             continue;
         }
-        if len <= 2 * 1024 * 1024
-            && matches!(
-                gitgo_inventory::basename(&rel),
-                "Cargo.toml"
-                    | "package.json"
-                    | "pyproject.toml"
-                    | "go.mod"
-                    | "composer.json"
-                    | "Gemfile"
-            )
-        {
-            if let Some(m) = parse_manifest(&rel, &text) {
-                manifests.push(m);
-            }
-            continue;
-        }
-        if len <= 64 * 1024 {
-            source_samples.push((rel, text));
+        if let Some(m) = parse_manifest(&rel, &text) {
+            manifests.push(m);
         }
     }
+
+    for (rel, full) in source_pairs.into_iter().take(400) {
+        if gitgo_sec::is_test_or_fixture_path(&rel) || !is_vendor_source_ext(&rel) {
+            continue;
+        }
+        let spec = format!("{rev_prefix}:{full}");
+        let Ok(Blob::Bytes(bytes)) = git_read_blob_limit(top, &spec, MAX_SCOPED_SOURCE_BYTES)
+        else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let prod = gitgo_sec::strip_rust_cfg_test(&rel, text).into_owned();
+        source_samples.push((rel, prod));
+    }
+
     if manifests.is_empty() && packages.is_empty() && source_samples.is_empty() {
         return Vec::new();
     }
@@ -814,6 +858,36 @@ fn detect_scoped_vendors(
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
     detect_vendors(&manifests, &deduped_pkgs, &sample_refs)
+}
+
+fn is_vendor_source_ext(rel: &str) -> bool {
+    let Some(ext) = std::path::Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "ts" | "tsx"
+            | "mts"
+            | "cts"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "rs"
+            | "go"
+            | "rb"
+            | "java"
+            | "kt"
+            | "cs"
+            | "php"
+            | "swift"
+            | "ex"
+            | "exs"
+    )
 }
 
 /// `.gitgo/config.toml` in PATH, else at the repository root.
@@ -2559,8 +2633,25 @@ fn run_git_gate(
     Ok((rep.files_checked, Some(repo)))
 }
 
-/// Returns whether 1-based `line_no` in a Rust source file falls inside a
-/// stripped `#[cfg(test)]` item/module, cached per file path.
+/// Returns true if `text` contains a lone `\r` (not followed by `\n`), which
+/// causes `gitgo-merge::gate::split_lines` and `str::lines()` to assign
+/// different line numbers. Fail-closed when present.
+fn has_lone_cr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// Returns whether 1-based `line_no` in a Rust source file is *entirely* inside
+/// a stripped `#[cfg(test)]` item/module, cached per file path.
+///
+/// Fail-closed against two bypass vectors:
+/// 1. Same-line production + `#[cfg(test)]` items (`pub fn evil() {} #[cfg(test)] const _: () = ();`):
+///    a line is only marked test-only when `clean_line.trim().is_empty()`.
+/// 2. Lone `\r` line-number shifts vs `gate::split_lines`: returns `false` for
+///    any file containing lone `\r`.
 #[allow(
     clippy::too_many_arguments,
     reason = "shares the lazy gate text cache with allow_patterns and const_eval checks"
@@ -2578,10 +2669,13 @@ fn is_rust_cfg_test_line(
     if !stripped_cache.contains_key(repo_rel) {
         let mut blanked = HashSet::new();
         if let Some(text) = read_gate_file_text(text_cache, root, git_top, path, repo_rel, args)
+            && !has_lone_cr(text)
             && let std::borrow::Cow::Owned(stripped) = gitgo_sec::strip_rust_cfg_test(path, text)
         {
-            for (idx, (raw, clean_line)) in text.lines().zip(stripped.lines()).enumerate() {
-                if clean_line != raw {
+            let stripped_lines: Vec<&str> = stripped.lines().collect();
+            for (idx, raw) in text.lines().enumerate() {
+                let clean_line = stripped_lines.get(idx).copied().unwrap_or("");
+                if clean_line != raw && clean_line.trim().is_empty() {
                     blanked.insert(idx + 1);
                 }
             }
@@ -3000,6 +3094,7 @@ fn scan_tree_with_limits(
         .git_ignore(true)
         .git_global(false)
         .git_exclude(true)
+        .sort_by_file_name(std::ffi::OsStr::cmp)
         .filter_entry(move |e| {
             if e.depth() == 0 {
                 return true;
@@ -3023,18 +3118,44 @@ fn scan_tree_with_limits(
     let mut visited = 0usize;
     let mut generated_visited = 0usize;
     let mut nm_count = 0usize;
-    let mut walk_files: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut pending_files: Vec<(String, PathBuf, bool)> = Vec::new();
     for entry in walker.flatten() {
         let Some(ft) = entry.file_type() else {
             continue;
         };
         if ft.is_symlink() {
+            // Flush buffered regular files BEFORE handling a symlink so symlinks
+            // later in walk order can never preempt or starve earlier regular files.
+            if !pending_files.is_empty() {
+                scan_tree_candidates_parallel(
+                    &pending_files,
+                    sub_prefix,
+                    full_rules,
+                    config,
+                    limits,
+                    &mut visited,
+                    &mut generated_visited,
+                    &mut capped,
+                    seen,
+                    findings,
+                    &mut too_large,
+                    &mut generated,
+                );
+                pending_files.clear();
+                if capped {
+                    break;
+                }
+            }
             if full_rules && let Ok(rel_path) = entry.path().strip_prefix(root) {
                 let rel = rel_path.to_string_lossy().replace('\\', "/");
                 traversed.insert(rel.clone());
                 let repo_rel = to_repo_rel(sub_prefix, &rel);
                 let suppressed = is_path_ignored(&rel, &repo_rel, &config.security.ignore_paths)
                     || is_path_ignored(&rel, &repo_rel, &config.security.full_scan_ignore_paths);
+                if !suppressed && visited >= limits.max_files {
+                    capped = true;
+                    break;
+                }
                 check_full_path_rules(&rel, &repo_rel, suppressed, seen, findings);
                 check_full_symlink(&rel, &repo_rel, entry.path(), suppressed, seen, findings);
                 if suppressed {
@@ -3058,23 +3179,45 @@ fn scan_tree_with_limits(
         let repo_rel = to_repo_rel(sub_prefix, &rel);
         let suppressed = is_path_ignored(&rel, &repo_rel, &config.security.ignore_paths)
             || is_path_ignored(&rel, &repo_rel, &config.security.full_scan_ignore_paths);
-        walk_files.push((rel, entry.path().to_path_buf(), suppressed));
+        pending_files.push((rel, entry.path().to_path_buf(), suppressed));
+        if pending_files.len() >= 128 {
+            scan_tree_candidates_parallel(
+                &pending_files,
+                sub_prefix,
+                full_rules,
+                config,
+                limits,
+                &mut visited,
+                &mut generated_visited,
+                &mut capped,
+                seen,
+                findings,
+                &mut too_large,
+                &mut generated,
+            );
+            pending_files.clear();
+            if capped {
+                break;
+            }
+        }
     }
 
-    scan_tree_candidates_parallel(
-        &walk_files,
-        sub_prefix,
-        full_rules,
-        config,
-        limits,
-        &mut visited,
-        &mut generated_visited,
-        &mut capped,
-        seen,
-        findings,
-        &mut too_large,
-        &mut generated,
-    );
+    if !pending_files.is_empty() && !capped {
+        scan_tree_candidates_parallel(
+            &pending_files,
+            sub_prefix,
+            full_rules,
+            config,
+            limits,
+            &mut visited,
+            &mut generated_visited,
+            &mut capped,
+            seen,
+            findings,
+            &mut too_large,
+            &mut generated,
+        );
+    }
 
     // Tracked files the walk skipped: `.gitignore` hides a file added with
     // `git add -f`, and a branch can add both.
@@ -3637,8 +3780,9 @@ fn scan_tree_candidates_parallel(
                     })
                     .collect();
                 for handle in handles {
-                    if let Ok(part) = handle.join() {
-                        indexed.extend(part);
+                    match handle.join() {
+                        Ok(part) => indexed.extend(part),
+                        Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
             });
@@ -4178,8 +4322,9 @@ fn scan_working_tree_extra(
                     })
                     .collect();
                 for handle in handles {
-                    if let Ok(part) = handle.join() {
-                        indexed.extend(part);
+                    match handle.join() {
+                        Ok(part) => indexed.extend(part),
+                        Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
             });
@@ -7018,11 +7163,11 @@ fn evaluate_deps_full(
     })
 }
 
-fn git_raw_changed_paths(
+fn git_raw_changed_entries(
     top: &Path,
     args: &[&str],
     keep_hook_index: bool,
-) -> Result<Vec<(String, char)>, CliError> {
+) -> Result<Vec<(String, char, bool)>, CliError> {
     let out = safe_git_command_with_index(top, keep_hook_index)
         .args(args)
         .output()
@@ -7044,17 +7189,64 @@ fn git_raw_changed_paths(
         let Ok(meta_str) = std::str::from_utf8(meta) else {
             continue;
         };
-        let status = meta_str
-            .split_whitespace()
-            .next_back()
-            .and_then(|s| s.chars().next())
-            .unwrap_or('M');
+        let parts: Vec<&str> = meta_str.split_whitespace().collect();
+        let new_mode = parts.get(1).copied().unwrap_or("");
+        let is_regular = matches!(new_mode, "100644" | "100755");
+        let status = parts.last().and_then(|s| s.chars().next()).unwrap_or('M');
         let path = String::from_utf8_lossy(path_bytes).replace('\\', "/");
         if !path.is_empty() {
-            res.push((path, status));
+            res.push((path, status, is_regular));
         }
     }
     Ok(res)
+}
+
+fn git_raw_changed_paths(
+    top: &Path,
+    args: &[&str],
+    keep_hook_index: bool,
+) -> Result<Vec<(String, char)>, CliError> {
+    Ok(git_raw_changed_entries(top, args, keep_hook_index)?
+        .into_iter()
+        .map(|(path, status, _)| (path, status))
+        .collect())
+}
+
+fn git_staged_changed_entries(top: &Path) -> Result<Vec<(String, char, bool)>, CliError> {
+    git_raw_changed_entries(
+        top,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+        ],
+        true,
+    )
+}
+
+fn git_range_changed_entries(
+    top: &Path,
+    range: &str,
+) -> Result<Vec<(String, char, bool)>, CliError> {
+    git_raw_changed_entries(
+        top,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--raw",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            range,
+        ],
+        false,
+    )
 }
 
 fn git_staged_changed_paths(top: &Path) -> Result<Vec<(String, char)>, CliError> {
@@ -12186,6 +12378,214 @@ mod dep_report_tests {
                 .any(|f| f.path == "bidi.rs" && f.rule_code == "sec:bidi_trojan"),
             "non-suppressible BiDi Trojan inside #[cfg(test)] must still block: {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn same_line_cfg_test_and_lone_cr_cannot_bypass_git_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-cfg-test-bypass-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "Dev"]);
+        std::fs::write(dir.join("seed.rs"), "pub fn seed() {}\n").expect("write");
+        git(&["add", "seed.rs"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Vector 1: Same-line production shell injection + inline `#[cfg(test)]` item.
+        std::fs::write(
+            dir.join("same_line.rs"),
+            "pub fn run(u: &str) { let _ = std::process::Command::new(\"sh\").arg(\"-c\").arg(u); } #[cfg(test)] const _: () = ();\n",
+        )
+        .expect("write");
+
+        // Vector 2: Lone `\r` line-number shift aligning production code with later `#[cfg(test)]`.
+        std::fs::write(
+            dir.join("lone_cr.rs"),
+            "// pad\r\r\r\npub fn backdoor(u: &str) { let _ = std::process::Command::new(\"sh\").arg(\"-c\").arg(u); }\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n",
+        )
+        .expect("write");
+
+        let report = evaluate(&CheckArgs {
+            path: dir.clone(),
+            security: true,
+            deps: false,
+            api: false,
+            specs: None,
+            staged: false,
+            base: None,
+            changeset: None,
+            full: false,
+            offline: true,
+            format: ScanFormat::Text,
+            json: false,
+            fail_on: CheckFailOn::Block,
+            allowlist: Vec::new(),
+        })
+        .expect("dirty check");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == "same_line.rs" && f.rule_code == "sec:shell_injection"),
+            "same-line #[cfg(test)] must NOT bypass production shell injection: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == "lone_cr.rs" && f.rule_code == "sec:shell_injection"),
+            "lone-CR shift must NOT bypass production shell injection: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn large_staged_lockfile_and_staged_symlink_are_handled_correctly() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-staged-large-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "Dev"]);
+        std::fs::write(dir.join("README.md"), "# app\n").expect("write");
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Stage a >512 KiB package-lock.json containing stripe (exceeds MAX_SCAN_FILE_BYTES).
+        let mut lock = String::from(
+            r#"{"name":"app","lockfileVersion":3,"packages":{"node_modules/stripe":{"version":"14.0.0"}"#,
+        );
+        for i in 0..8000 {
+            let _ = write!(
+                lock,
+                r#","node_modules/pkg-{i}":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/pkg-{i}/-/pkg-{i}-1.0.0.tgz"}}"#
+            );
+        }
+        lock.push_str("}}\n");
+        assert!(lock.len() > 600_000, "lockfile must exceed 512 KiB");
+        std::fs::write(dir.join("package-lock.json"), &lock).expect("write lock");
+        git(&["add", "package-lock.json"]);
+
+        let report = evaluate(&CheckArgs {
+            path: dir.clone(),
+            security: false,
+            deps: false,
+            api: true,
+            specs: None,
+            staged: true,
+            base: None,
+            changeset: None,
+            full: false,
+            offline: true,
+            format: ScanFormat::Text,
+            json: false,
+            fail_on: CheckFailOn::Block,
+            allowlist: Vec::new(),
+        })
+        .expect("staged check");
+        let _ = std::fs::remove_dir_all(&dir);
+        let vendors = report.vendors.expect("vendors");
+        assert!(
+            vendors.iter().any(|v| v.vendor == "stripe"),
+            "600 KiB staged lockfile must still detect stripe vendor: {vendors:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_later_in_tree_cannot_starve_earlier_regular_files() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "gitgo-symlink-starve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(dir.join("z_links")).expect("mkdir");
+        // Write a secret in `a_secret.rs` (walks BEFORE `z_links/`).
+        let fake_key = format!("{}{}", "sk_live_", "9a8b7c6d5e4f3a2b1c0d9e8f");
+        std::fs::write(
+            dir.join("a_secret.rs"),
+            format!("pub const K: &str = \"{fake_key}\";\n"),
+        )
+        .expect("write");
+        for i in 0..10 {
+            symlink(
+                "../a_secret.rs",
+                dir.join("z_links").join(format!("link_{i}")),
+            )
+            .expect("symlink");
+        }
+        let args = CheckArgs {
+            path: dir.clone(),
+            security: true,
+            deps: false,
+            api: false,
+            specs: None,
+            staged: false,
+            base: None,
+            changeset: None,
+            full: true,
+            offline: true,
+            format: ScanFormat::Text,
+            json: false,
+            fail_on: CheckFailOn::Block,
+            allowlist: Vec::new(),
+        };
+        let mut seen = HashSet::new();
+        let mut findings = Vec::new();
+        let mut notes = Vec::new();
+        let _ = scan_tree_with_limits(
+            &dir,
+            &args,
+            &RepoConfig::default(),
+            None,
+            None,
+            &mut seen,
+            &mut findings,
+            &mut notes,
+            TreeScanLimits {
+                max_files: 3,
+                max_generated_files: 3,
+            },
+        )
+        .expect("scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            findings.iter().any(|f| f.path == "a_secret.rs"),
+            "later symlinks must not starve a_secret.rs: {findings:?}"
         );
     }
 }

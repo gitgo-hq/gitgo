@@ -177,8 +177,9 @@ pub(crate) fn inspect_worktrees(
                 })
                 .collect();
             for handle in handles {
-                if let Ok(part) = handle.join() {
-                    results.extend(part);
+                match handle.join() {
+                    Ok(part) => results.extend(part),
+                    Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
         });
@@ -202,6 +203,10 @@ pub(crate) fn inspect_worktrees(
     })
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "enforces prunable, cap, and scan-budget gates before detached inspection and git status"
+)]
 fn inspect_one_worktree(
     repo: &Repo,
     w: &WorktreeEntry,
@@ -242,19 +247,19 @@ fn inspect_one_worktree(
 
     let mut detached_committed_files = Vec::new();
     let mut detached_base = None;
-    if detached && let Some(head_oid) = status.head.clone() {
-        populate_detached_info(
-            repo,
-            &head_oid,
-            target_tip,
-            run_detached_merge_tree,
-            &mut status,
-            &mut detached_committed_files,
-            &mut detached_base,
-        );
-    }
 
     if w.prunable {
+        if detached && let Some(head_oid) = status.head.clone() {
+            populate_detached_info(
+                repo,
+                &head_oid,
+                target_tip,
+                run_detached_merge_tree,
+                &mut status,
+                &mut detached_committed_files,
+                &mut detached_base,
+            );
+        }
         if w.locked.is_some() {
             status.error = Some("locked worktree directory is missing".to_owned());
         }
@@ -277,6 +282,18 @@ fn inspect_one_worktree(
         ));
         return empty_inspected(status, None, detached_committed_files, detached_base);
     };
+
+    if detached && let Some(head_oid) = status.head.clone() {
+        populate_detached_info(
+            repo,
+            &head_oid,
+            target_tip,
+            run_detached_merge_tree,
+            &mut status,
+            &mut detached_committed_files,
+            &mut detached_base,
+        );
+    }
 
     let wt = match open_verified_worktree(repo, &w.path, remaining.min(PER_WORKTREE_TIMEOUT)) {
         Ok(wt) => wt,
@@ -849,10 +866,13 @@ pub(crate) fn compute_dirty_overlaps_with_hunks(
                     })
                     .collect();
                 for handle in handles {
-                    if let Ok(part) = handle.join() {
-                        for (idx, res) in part {
-                            hunk_results[idx] = res;
+                    match handle.join() {
+                        Ok(part) => {
+                            for (idx, res) in part {
+                                hunk_results[idx] = res;
+                            }
                         }
+                        Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
             });

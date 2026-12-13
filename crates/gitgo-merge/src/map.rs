@@ -421,17 +421,26 @@ fn worktree_health_inner(
 
     if let Some(ref target_tip) = target_tip {
         let wt_by_branch = index_branch_worktrees(&scan.items);
+        let has_dirty_worktrees = scan.items.iter().any(|w| w.status.total_dirty_files > 0);
         let candidate_branches: Vec<BranchRef> = repo
             .branches()?
             .into_iter()
             .filter(|b| b.name != policy.target && policy.excluded(&b.name).is_none())
             .collect();
 
-        let branch_results =
-            parallel_health_branches(repo, target_tip, &candidate_branches, &wt_by_branch)?;
+        let branch_results = parallel_health_branches(
+            repo,
+            target_tip,
+            &candidate_branches,
+            &wt_by_branch,
+            has_dirty_worktrees,
+        );
 
         let mut branch_ahead_behind: HashMap<String, (usize, usize)> = HashMap::new();
         for (b, res) in candidate_branches.into_iter().zip(branch_results) {
+            let Some(res) = res else {
+                continue;
+            };
             if res.is_merged {
                 if let Some(wt) = wt_by_branch.get(b.name.as_str()) {
                     if (wt.total_dirty_files > 0 || wt.error.is_some())
@@ -527,9 +536,10 @@ fn inspect_health_branch(
     target_tip: &Oid,
     b: &BranchRef,
     has_worktree: bool,
-) -> Result<HealthBranchResult, Error> {
+    need_open_files: bool,
+) -> Option<HealthBranchResult> {
     if b.tip == *target_tip {
-        return Ok(HealthBranchResult {
+        return Some(HealthBranchResult {
             is_merged: true,
             ahead_behind: has_worktree.then_some((0, 0)),
             open_files: None,
@@ -537,22 +547,27 @@ fn inspect_health_branch(
     }
     // One `rev-list --left-right --count` + optional merge-base replaces
     // separate `is_ancestor`, `ahead_behind_base`, and `merge_bases` calls.
-    let (behind, ahead, base) = ahead_behind_base(repo, target_tip, &b.tip)?;
+    // Degrade gracefully per-branch on partial clones / missing objects so a
+    // single broken branch never aborts `gitgo doctor` or `worktree_health`.
+    let (behind, ahead, base) = ahead_behind_base(repo, target_tip, &b.tip).ok()?;
     if ahead == 0 {
-        return Ok(HealthBranchResult {
+        return Some(HealthBranchResult {
             is_merged: true,
             ahead_behind: has_worktree.then_some((0, behind)),
             open_files: None,
         });
     }
-    let open_files = match base {
-        Some(base_oid) => {
-            let files = changed_files(repo, &base_oid, &b.tip)?;
-            Some((base_oid, files))
+    let open_files = if need_open_files {
+        match base {
+            Some(base_oid) => changed_files(repo, &base_oid, &b.tip)
+                .ok()
+                .map(|files| (base_oid, files)),
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
-    Ok(HealthBranchResult {
+    Some(HealthBranchResult {
         is_merged: false,
         ahead_behind: has_worktree.then_some((ahead, behind)),
         open_files,
@@ -564,7 +579,8 @@ fn parallel_health_branches(
     target_tip: &Oid,
     branches: &[BranchRef],
     wt_by_branch: &HashMap<&str, &WorktreeStatus>,
-) -> Result<Vec<HealthBranchResult>, Error> {
+    need_open_files: bool,
+) -> Vec<Option<HealthBranchResult>> {
     let workers = worker_count(branches.len());
     if workers <= 1 {
         return branches
@@ -575,13 +591,13 @@ fn parallel_health_branches(
                     target_tip,
                     b,
                     wt_by_branch.contains_key(b.name.as_str()),
+                    need_open_files,
                 )
             })
             .collect();
     }
     let next = AtomicUsize::new(0);
-    let mut results: Vec<(usize, Result<HealthBranchResult, Error>)> =
-        Vec::with_capacity(branches.len());
+    let mut results: Vec<(usize, Option<HealthBranchResult>)> = Vec::with_capacity(branches.len());
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -599,6 +615,7 @@ fn parallel_health_branches(
                             target_tip,
                             b,
                             wt_by_branch.contains_key(b.name.as_str()),
+                            need_open_files,
                         );
                         local.push((idx, res));
                     }
@@ -607,8 +624,9 @@ fn parallel_health_branches(
             })
             .collect();
         for handle in handles {
-            if let Ok(part) = handle.join() {
-                results.extend(part);
+            match handle.join() {
+                Ok(part) => results.extend(part),
+                Err(payload) => std::panic::resume_unwind(payload),
             }
         }
     });
@@ -652,8 +670,9 @@ fn parallel_ahead_behind(
             })
             .collect();
         for handle in handles {
-            if let Ok(part) = handle.join() {
-                results.extend(part);
+            match handle.join() {
+                Ok(part) => results.extend(part),
+                Err(payload) => std::panic::resume_unwind(payload),
             }
         }
     });
@@ -713,8 +732,9 @@ fn parallel_branch_statuses(
             })
             .collect();
         for handle in handles {
-            if let Ok(part) = handle.join() {
-                results.extend(part);
+            match handle.join() {
+                Ok(part) => results.extend(part),
+                Err(payload) => std::panic::resume_unwind(payload),
             }
         }
     });
@@ -841,10 +861,16 @@ pub(crate) fn ahead_behind_base(
         "--count",
         &format!("{target}...{tip}"),
     ])?;
-    let mut it = counts
-        .split_whitespace()
-        .map(|n| n.parse::<usize>().unwrap_or(0));
-    let (behind, ahead) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+    let mut it = counts.split_whitespace();
+    let (Some(behind), Some(ahead)) = (
+        it.next().and_then(|n| n.parse::<usize>().ok()),
+        it.next().and_then(|n| n.parse::<usize>().ok()),
+    ) else {
+        return Err(Error::Git(format!(
+            "unexpected `git rev-list --left-right --count` output: {}",
+            counts.trim()
+        )));
+    };
     let base = if ahead == 0 {
         Some(tip.clone())
     } else if behind == 0 {
@@ -1141,8 +1167,9 @@ fn overlaps(
                 })
                 .collect();
             for handle in handles {
-                if let Ok(part) = handle.join() {
-                    results.extend(part);
+                match handle.join() {
+                    Ok(part) => results.extend(part),
+                    Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
         });
